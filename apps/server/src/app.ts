@@ -17,6 +17,7 @@ import { globalErrorHandler } from './errors.js';
 import { bootstrapDatabase } from './db.js';
 import { authPlugin, type AuthPluginOptions } from './plugins/auth.js';
 import { hostsPlugin } from './plugins/hosts.js';
+import { operationsPlugin } from './plugins/operations.js';
 import { projectsPlugin } from './plugins/projects.js';
 import { terminalsPlugin } from './plugins/terminals.js';
 
@@ -55,6 +56,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   await app.register(hostsPlugin, database);
   await app.register(projectsPlugin, database);
   await app.register(terminalsPlugin, database);
+  await app.register(operationsPlugin, database);
 
   app.get(`/api/${WORKDECK_API_VERSION}/health`, async () => ({
     status: 'ok',

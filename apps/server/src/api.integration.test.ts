@@ -17,7 +17,7 @@ import type { FastifyInstance } from 'fastify';
 import type { LightMyRequestResponse } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from './app.js';
-import type { ErrorBody, Host, Project, Terminal } from '@workdeck/shared';
+import type { ErrorBody, Host, Operation, Project, Terminal } from '@workdeck/shared';
 
 const execFileAsync = promisify(execFile);
 
@@ -506,13 +506,33 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
   const createTerminal = (
     projectId: string,
     payload: object,
+    options: { idempotencyKey?: string } = {},
   ): Promise<LightMyRequestResponse> =>
     test.app.inject({
       method: 'POST',
       url: `/api/v1/projects/${projectId}/terminals`,
-      headers: authHeaders(session),
+      headers: {
+        ...authHeaders(session),
+        ...(options.idempotencyKey === undefined
+          ? {}
+          : { 'idempotency-key': options.idempotencyKey }),
+      },
       payload,
     });
+
+  /** Create and unwrap the 202 Operation envelope (result = Terminal). */
+  const createTerminalEnvelope = async (
+    projectId: string,
+    payload: object,
+    options: { idempotencyKey?: string } = {},
+  ): Promise<Operation> => {
+    const response = await createTerminal(projectId, payload, options);
+    expect(response.statusCode).toBe(202);
+    const operation = response.json() as Operation;
+    expect(operation.state).toBe('succeeded');
+    expect(operation.result).toBeDefined();
+    return operation;
+  };
 
   const rootShellBody = (name: string): object => ({
     name,
@@ -552,10 +572,14 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     cleanupTestDir(rootDir);
   });
 
-  it('creates a root/shell terminal row without spawning a process', async () => {
+  it('creates a root/shell terminal as a 202 Operation without spawning a process', async () => {
     const response = await createTerminal(projectA.id, rootShellBody('Main shell'));
-    expect(response.statusCode).toBe(201);
-    const terminal = response.json() as Terminal;
+    expect(response.statusCode).toBe(202);
+    const operation = response.json() as Operation;
+    expect(operation.id).toBeTypeOf('string');
+    expect(operation.id.length).toBeGreaterThan(0);
+    expect(operation.state).toBe('succeeded');
+    const terminal = operation.result as Terminal;
     expect(terminal.projectId).toBe(projectA.id);
     expect(terminal.name).toBe('Main shell');
     expect(terminal.directoryMode).toBe('root');
@@ -573,7 +597,8 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
   });
 
   it('fetches the terminal scoped to its project', async () => {
-    const created = (await (await createTerminal(projectA.id, rootShellBody('Fetch shell'))).json()) as Terminal;
+    const operation = await createTerminalEnvelope(projectA.id, rootShellBody('Fetch shell'));
+    const created = operation.result as Terminal;
     const response = await test.app.inject({
       method: 'GET',
       url: `/api/v1/projects/${projectA.id}/terminals/${created.id}`,
@@ -653,7 +678,8 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
   });
 
   it('treats another project’s terminal as TERMINAL_NOT_FOUND', async () => {
-    const foreign = (await (await createTerminal(projectB.id, rootShellBody('Beta shell'))).json()) as Terminal;
+    const operation = await createTerminalEnvelope(projectB.id, rootShellBody('Beta shell'));
+    const foreign = operation.result as Terminal;
     expect(foreign.projectId).toBe(projectB.id);
 
     const response = await test.app.inject({
@@ -669,5 +695,78 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
       headers: { cookie: session.jar.header() },
     });
     expectErrorBody(randomTerminal, 404, 'TERMINAL_NOT_FOUND');
+  });
+
+  it('round-trips the operation via GET /operations/:id', async () => {
+    const operation = await createTerminalEnvelope(projectA.id, rootShellBody('Op shell'));
+
+    const response = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/operations/${operation.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(response.statusCode).toBe(200);
+    const roundtrip = response.json() as Operation;
+    expect(roundtrip.id).toBe(operation.id);
+    expect(roundtrip.state).toBe('succeeded');
+    const result = roundtrip.result as Terminal;
+    expect(result.name).toBe('Op shell');
+    expect(result.projectId).toBe(projectA.id);
+
+    const unauthorized = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/operations/${operation.id}`,
+    });
+    expectErrorBody(unauthorized, 401, 'AUTH_REQUIRED');
+
+    const missing = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/operations/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      headers: { cookie: session.jar.header() },
+    });
+    expectErrorBody(missing, 404, 'OPERATION_NOT_FOUND');
+  });
+
+  it('replays an idempotent create without duplicating the terminal', async () => {
+    const body = rootShellBody('Idem shell');
+    const first = await createTerminalEnvelope(projectA.id, body, {
+      idempotencyKey: 'test-idem-replay',
+    });
+    const secondResponse = await createTerminal(projectA.id, body, {
+      idempotencyKey: 'test-idem-replay',
+    });
+    expect(secondResponse.statusCode).toBe(202);
+    const second = secondResponse.json() as Operation;
+    expect(second.id).toBe(first.id);
+
+    const detail = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    const detailBody = detail.json() as { project: Project; terminals: Terminal[] };
+    // Exactly one terminal row exists for the replayed request.
+    expect(detailBody.terminals.filter((t) => t.name === 'Idem shell')).toHaveLength(1);
+  });
+
+  it('rejects an idempotency key reused with a different body (409)', async () => {
+    const first = await createTerminalEnvelope(projectA.id, rootShellBody('Conflict A'), {
+      idempotencyKey: 'test-idem-conflict',
+    });
+    expect(first.state).toBe('succeeded');
+
+    const second = await createTerminal(projectA.id, rootShellBody('Conflict B'), {
+      idempotencyKey: 'test-idem-conflict',
+    });
+    const body = expectErrorBody(second, 409, 'IDEMPOTENCY_CONFLICT');
+    expect(body.error.message).toBeTypeOf('string');
+
+    // The original operation is untouched and still pollable.
+    const original = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/operations/${first.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(original.statusCode).toBe(200);
   });
 });

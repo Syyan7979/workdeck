@@ -8,14 +8,22 @@ import os from 'node:os';
 import type {
   ConnectionState,
   DirectoryMode,
+  ErrorObject,
   FontPxValue,
   GitInfo,
   Host,
+  Operation,
+  OperationState,
   Project,
   Runtime,
   Terminal,
 } from '@workdeck/shared';
-import type { Host as HostRow, Project as ProjectRow, Terminal as TerminalRow } from '@workdeck/database';
+import type {
+  Host as HostRow,
+  Operation as OperationRow,
+  Project as ProjectRow,
+  Terminal as TerminalRow,
+} from '@workdeck/database';
 
 export interface ProjectCounts {
   terminalCount: number;
@@ -84,4 +92,20 @@ export function toProjectDTO(
     attentionCount: counts.attentionCount,
     lastOpenedAt: row.lastOpenedAt,
   };
+}
+
+/**
+ * Operation DTO (reference contract: 202 responses and GET /operations/:id).
+ * `result` is the live resource DTO for succeeded operations (the caller
+ * re-reads it from the DB); `error` is the stored safe error for failed ones.
+ */
+export function toOperationDTO(row: OperationRow, terminal?: Terminal): Operation {
+  const operation: Operation = { id: row.id, state: row.state as OperationState };
+  if (row.state === 'succeeded' && row.resultRef !== null && terminal !== undefined) {
+    operation.result = terminal;
+  }
+  if (row.state === 'failed' && row.safeError !== null) {
+    operation.error = JSON.parse(row.safeError) as ErrorObject;
+  }
+  return operation;
 }

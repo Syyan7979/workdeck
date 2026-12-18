@@ -1,0 +1,57 @@
+/*
+ * Layout-only additions for the G1 minimal web client. No restyling: these
+ * rules only position elements on top of the sanctioned byte-copy
+ * original.css, reusing its tokens (var(--terminal), var(--page), …) and its
+ * existing component classes (.terminal-pane, .notice, .error, …).
+ */
+
+/* The xterm host fills the .terminal-pane (original.css) column. */
+.wd-term-pane {
+  position: relative;
+}
+.wd-term-host {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Connecting / read-only overlays sit above the xterm canvas. */
+.wd-term-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  z-index: 3;
+}
+.wd-term-dim {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+/* Server `error` control frames surface inside the pane, not as a restyle. */
+.wd-term-error {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 4;
+}
+
+/* Harness control column above the pane; the pane takes the remaining room. */
+.wd-harness-controls {
+  flex: 0 1 auto;
+  max-height: 46%;
+  overflow: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wd-harness-controls h1 {
+  font-size: 19px;
+  margin: 0;
+}
+.wd-harness-controls p {
+  margin: 0;
+}
+.wd-harness-controls form .row {
+  align-items: flex-end;
+}

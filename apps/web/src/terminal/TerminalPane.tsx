@@ -1,0 +1,276 @@
+import { FitAddon } from '@xterm/addon-fit';
+import { Terminal } from '@xterm/xterm';
+import '@xterm/xterm/css/xterm.css';
+import { useEffect, useRef, useState } from 'react';
+import { WsServerFrameSchema, type Terminal as TerminalModel, type WsClientFrame } from '@workdeck/shared';
+import { ApiError, requestAttachTicket } from '../api/client';
+
+declare global {
+  interface Window {
+    /**
+     * Dev-only test hook for the G1 e2e spec: the live xterm instance of the
+     * currently open pane (set in dev mode only, never in production builds).
+     */
+    __wdTerm?: Terminal;
+  }
+}
+
+export interface TerminalPaneProps {
+  projectId: string;
+  terminal: TerminalModel;
+}
+
+type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error';
+
+const PING_INTERVAL_MS = 30_000;
+const RECONNECT_BASE_MS = 1_000;
+const RECONNECT_MAX_MS = 10_000;
+/** Term environment announced by the terminal (xterm-256color semantics). */
+const XTERM_THEME = {
+  // --terminal token from the approved baseline, with its text color.
+  background: '#111111',
+  foreground: '#d0d0d0',
+  cursor: '#d0d0d0',
+};
+
+/**
+ * Real terminal pane (docs/API-CONTRACTS.md "Terminal byte stream"):
+ * POST attach-ticket (mode write) → WSS /terminal-stream → first TEXT
+ * control frame {type:'attach'} → xterm on `ready`. Binary frames carry raw
+ * terminal bytes both ways; JSON control frames carry resize/ping. Abnormal
+ * closes reconnect with a fresh single-use ticket and exponential backoff.
+ */
+export default function TerminalPane({ projectId, terminal }: TerminalPaneProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState<PaneStatus>('connecting');
+  const [revoked, setRevoked] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (host === null) {
+      return;
+    }
+    const encoder = new TextEncoder();
+
+    const term = new Terminal({
+      fontSize: terminal.fontPx,
+      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
+      scrollback: 4000,
+      cursorBlink: true,
+      theme: XTERM_THEME,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    try {
+      fit.fit();
+    } catch {
+      // Zero-sized until layout settles; the ResizeObserver refits.
+    }
+    if (import.meta.env.DEV) {
+      window.__wdTerm = term;
+    }
+
+    let disposed = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingTimer: ReturnType<typeof setInterval> | undefined;
+    let attempt = 0;
+    let revokedWriter = false;
+    let reattached = false;
+    let lastCols = term.cols;
+    let lastRows = term.rows;
+
+    const sendControl = (frame: WsClientFrame): void => {
+      if (socket !== null && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify(frame));
+      }
+    };
+    const stopPing = (): void => {
+      if (pingTimer !== undefined) {
+        clearInterval(pingTimer);
+        pingTimer = undefined;
+      }
+    };
+    const sendResize = (): void => {
+      if (term.cols === lastCols && term.rows === lastRows) {
+        return;
+      }
+      lastCols = term.cols;
+      lastRows = term.rows;
+      sendControl({ type: 'resize', cols: term.cols, rows: term.rows });
+    };
+
+    const dataSubscription = term.onData((data) => {
+      if (revokedWriter || socket === null || socket.readyState !== WebSocket.OPEN) {
+        return; // observers never send input; writer-revoked panes go quiet
+      }
+      socket.send(encoder.encode(data)); // raw keystroke bytes as a BINARY frame
+    });
+
+    const scheduleReconnect = (): void => {
+      if (disposed || reconnectTimer !== undefined) {
+        return;
+      }
+      attempt += 1;
+      // Exponential backoff 1s→10s with jitter; every retry needs a fresh
+      // single-use ticket, requested inside attach().
+      const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** (attempt - 1));
+      const delay = base + Math.random() * RECONNECT_BASE_MS;
+      setStatus('reconnecting');
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        void attach();
+      }, delay);
+    };
+
+    const attach = async (): Promise<void> => {
+      if (disposed) {
+        return;
+      }
+      try {
+        // Tickets are single-use: a fresh one on every attempt.
+        const ticket = await requestAttachTicket(projectId, terminal.id, {
+          cols: term.cols > 0 ? term.cols : 80,
+          rows: term.rows > 0 ? term.rows : 24,
+          mode: 'write',
+        });
+        if (disposed) {
+          return;
+        }
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${protocol}//${window.location.host}/terminal-stream`);
+        socket = ws;
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {
+          sendControl({ type: 'attach', ticket: ticket.ticket });
+        };
+        ws.onmessage = (event: MessageEvent) => {
+          if (typeof event.data === 'string') {
+            // TEXT frames are JSON control; raw terminal bytes are BINARY.
+            const parsed = WsServerFrameSchema.safeParse(JSON.parse(event.data));
+            if (!parsed.success) {
+              return; // unknown or malformed control frame: ignore safely
+            }
+            switch (parsed.data.type) {
+              case 'ready': {
+                attempt = 0;
+                revokedWriter = !parsed.data.writer;
+                setRevoked(revokedWriter);
+                if (reattached) {
+                  // Server resync "redraw": start from a clean screen.
+                  term.clear();
+                }
+                reattached = true;
+                setStatus('attached');
+                try {
+                  fit.fit();
+                } catch {
+                  // container may still be unsized; ResizeObserver refits
+                }
+                sendResize();
+                stopPing();
+                pingTimer = setInterval(() => sendControl({ type: 'ping' }), PING_INTERVAL_MS);
+                break;
+              }
+              case 'writer-revoked':
+                revokedWriter = true;
+                setRevoked(true);
+                break;
+              case 'error':
+                setStatus('error');
+                setErrorMessage(parsed.data.message);
+                break;
+              case 'state':
+                break; // terminal state surface arrives with the G2 workspace UI
+              case 'pong':
+                break;
+            }
+          } else {
+            term.write(new Uint8Array(event.data));
+          }
+        };
+        ws.onclose = (event: CloseEvent) => {
+          if (disposed) {
+            return;
+          }
+          socket = null;
+          stopPing();
+          if (event.code === 1000 || event.code === 1001) {
+            return; // intentional close; stop/restart is REST, never inferred
+          }
+          scheduleReconnect();
+        };
+      } catch (error) {
+        if (disposed) {
+          return;
+        }
+        if (error instanceof ApiError) {
+          // Terminal/project not found, policy rejection, …: visible error,
+          // no blind retry (401s already routed to /login via apiFetch).
+          setStatus('error');
+          setErrorMessage(error.message);
+          return;
+        }
+        scheduleReconnect(); // network-level failure: retry with backoff
+      }
+    };
+
+    const observer = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      sendResize();
+    });
+    observer.observe(host);
+
+    void attach();
+
+    return () => {
+      disposed = true;
+      stopPing();
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+      }
+      observer.disconnect();
+      dataSubscription.dispose();
+      try {
+        // Detach cleanly: the tmux session survives, only this socket ends.
+        if (socket !== null && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'detach' } satisfies WsClientFrame));
+        }
+      } catch {
+        // socket already closing
+      }
+      socket?.close(1000);
+      if (import.meta.env.DEV && window.__wdTerm === term) {
+        delete window.__wdTerm;
+      }
+      term.dispose();
+    };
+  }, [projectId, terminal.id, terminal.fontPx]);
+
+  return (
+    <div className="terminal-pane wd-term-pane" data-wd-status={status} data-wd-terminal-id={terminal.id}>
+      <div ref={hostRef} className="wd-term-host" />
+      {status === 'connecting' || status === 'reconnecting' ? (
+        <div className="wd-term-overlay" aria-live="polite">
+          <span className="muted">{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</span>
+        </div>
+      ) : null}
+      {revoked ? (
+        <div className="wd-term-overlay wd-term-dim" role="status">
+          <div className="notice">Read-only — another writer took over</div>
+        </div>
+      ) : null}
+      {errorMessage !== null ? (
+        <div className="error wd-term-error" role="alert">
+          {errorMessage}
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -1,32 +1,77 @@
-// Minimal REAL shell for G0, built from the reference's classes and tokens
-// (design/reference/v1.1/frontend/): charcoal --page background, brand
-// topbar, "Sessions" heading and the honest empty state. No mock data, no
-// router — React Router wiring arrives with the real UI in G2.
-const terminalIcon = (
-  <svg className="ico" viewBox="0 0 24 24" aria-hidden="true">
-    <path d="m4 6 6 6-6 6m9 0h7" />
-  </svg>
-);
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useEffect, useState, type ReactElement } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
+import { fetchSession } from './api/client';
+import HarnessView from './views/HarnessView';
+import LoginView from './views/LoginView';
+
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+});
+
+type SessionState = 'unknown' | 'authenticated' | 'anonymous';
+
+/** Probe GET /auth/session once; 401 means anonymous (no redirect here). */
+function useSessionProbe(): SessionState {
+  const [state, setState] = useState<SessionState>('unknown');
+  useEffect(() => {
+    let cancelled = false;
+    void fetchSession()
+      .then((session) => {
+        if (!cancelled) {
+          setState(session !== null ? 'authenticated' : 'anonymous');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setState('anonymous');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return state;
+}
+
+/** / — redirect by real session state: authenticated → /harness, else /login. */
+function RootRedirect() {
+  const session = useSessionProbe();
+  if (session === 'unknown') {
+    return null;
+  }
+  return <Navigate to={session === 'authenticated' ? '/harness' : '/login'} replace />;
+}
+
+function RequireAuth({ children }: { children: ReactElement }) {
+  const session = useSessionProbe();
+  if (session === 'unknown') {
+    return null;
+  }
+  if (session === 'anonymous') {
+    return <Navigate to="/login" replace />;
+  }
+  return children;
+}
 
 export default function App() {
   return (
-    <div className="layout">
-      <header className="topbar landing">
-        <div className="row grow">
-          <div className="brand">
-            <span className="brand-mark">{terminalIcon}</span>
-            workdeck
-          </div>
-        </div>
-      </header>
-      <main className="home">
-        <div className="home-head">
-          <h1>Sessions</h1>
-        </div>
-        <div className="session-grid">
-          <div className="home-empty">No sessions yet.</div>
-        </div>
-      </main>
-    </div>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/login" element={<LoginView />} />
+          <Route
+            path="/harness"
+            element={
+              <RequireAuth>
+                <HarnessView />
+              </RequireAuth>
+            }
+          />
+          <Route path="/" element={<RootRedirect />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </QueryClientProvider>
   );
 }

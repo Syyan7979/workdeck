@@ -1,0 +1,280 @@
+/**
+ * Fetch wrapper for the Workdeck REST API under /api/v1
+ * (design/reference/v1.1/docs/API-CONTRACTS.md "Auth and host browsing").
+ *
+ * Same-origin credentials on every call; the CSRF token from
+ * GET /auth/session is replayed as the `x-csrf-token` header on all
+ * state-changing requests. A 401 anywhere else routes the app to /login.
+ */
+import {
+  CreateProjectBodySchema,
+  CreateTerminalBodySchema,
+  ErrorBodySchema,
+  HostSchema,
+  OperationSchema,
+  ProjectSchema,
+  TerminalSchema,
+  AttachTicketBodySchema,
+  type CreateProjectBody,
+  type CreateTerminalBody,
+  type Host,
+  type Operation,
+  type Project,
+  type Terminal,
+} from '@workdeck/shared';
+
+const API_BASE = '/api/v1';
+
+/** Typed API failure: safe server message, never raw stderr. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly requestId: string | undefined;
+  readonly field: string | undefined;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: { retryable?: boolean; requestId?: string | undefined; field?: string | undefined } = {},
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.retryable = details.retryable ?? false;
+    this.requestId = details.requestId;
+    this.field = details.field;
+  }
+}
+
+/** GET /auth/session response (401 when there is no session). */
+export interface SessionResponse {
+  userId: string;
+  csrfToken: string;
+}
+
+let csrfToken: string | null = null;
+
+/** Route taken on any 401 outside the session probe; replaceable in tests. */
+let unauthorizedHandler: () => void = () => {
+  window.location.assign('/login');
+};
+
+export function setUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
+
+export interface ApiFetchOptions {
+  method?: string;
+  /** JSON request body; sends `content-type: application/json`. */
+  body?: unknown;
+  headers?: Record<string, string>;
+  /**
+   * Set false to observe a 401 instead of routing to /login (used by the
+   * session probe and the login form itself).
+   */
+  redirectOn401?: boolean;
+}
+
+async function toApiError(response: Response): Promise<ApiError> {
+  let code = 'HTTP_ERROR';
+  let message = `Request failed (${response.status}).`;
+  let retryable = false;
+  let requestId: string | undefined;
+  let field: string | undefined;
+  try {
+    const body = ErrorBodySchema.parse(await response.json());
+    code = body.error.code;
+    message = body.error.message;
+    retryable = body.error.retryable;
+    requestId = body.error.requestId;
+    field = body.error.field;
+  } catch {
+    // Non-JSON or malformed error body: fall back to the generic message.
+  }
+  return new ApiError(response.status, code, message, { retryable, requestId, field });
+}
+
+/**
+ * Authenticated same-origin request. Throws ApiError on any failure;
+ * a 401 (by default) routes the app to /login.
+ */
+export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
+  const method = options.method ?? 'GET';
+  const headers: Record<string, string> = { ...options.headers };
+  if (options.body !== undefined) {
+    headers['content-type'] = 'application/json';
+  }
+  if (csrfToken !== null && method !== 'GET' && method !== 'HEAD') {
+    headers['x-csrf-token'] = csrfToken;
+  }
+
+  const response = await window.fetch(`${API_BASE}${path}`, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: options.body !== undefined ? JSON.stringify(options.body) : null,
+  });
+
+  if (response.status === 401) {
+    csrfToken = null;
+    if (options.redirectOn401 !== false) {
+      unauthorizedHandler();
+    }
+    throw await toApiError(response);
+  }
+  if (!response.ok) {
+    throw await toApiError(response);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const text = await response.text();
+  return (text.length > 0 ? (JSON.parse(text) as T) : (undefined as T));
+}
+
+/**
+ * Probe the session (GET /auth/session). Returns null when unauthenticated —
+ * without triggering the /login redirect, so route guards can navigate
+ * themselves.
+ */
+export async function fetchSession(): Promise<SessionResponse | null> {
+  try {
+    const session = await apiFetch<SessionResponse>('/auth/session', { redirectOn401: false });
+    csrfToken = session.csrfToken;
+    return session;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** POST /auth/login with the single-user password; stores the CSRF token. */
+export async function login(password: string): Promise<void> {
+  await apiFetch('/auth/login', { method: 'POST', body: { password }, redirectOn401: false });
+  const session = await fetchSession();
+  if (session === null) {
+    throw new ApiError(401, 'AUTH_REQUIRED', 'Sign-in succeeded but no session was established.');
+  }
+}
+
+/** An Operation finished in state `failed`; carries the safe error object. */
+export class OperationError extends Error {
+  constructor(readonly operation: Operation) {
+    super(operation.error?.message ?? `Operation ${operation.id} failed.`);
+    this.name = 'OperationError';
+  }
+}
+
+/**
+ * Poll GET /operations/:id (202 returns an eventual resource in `result`)
+ * until it succeeds or fails. REST remains the source of truth — never
+ * infer state from socket closes.
+ */
+export async function awaitOperation(
+  operationId: string,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<Operation> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const intervalMs = options.intervalMs ?? 300;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const operation = OperationSchema.parse(await apiFetch<unknown>(`/operations/${operationId}`));
+    if (operation.state === 'succeeded') {
+      return operation;
+    }
+    if (operation.state === 'failed') {
+      throw new OperationError(operation);
+    }
+    if (Date.now() >= deadline) {
+      throw new ApiError(0, 'OPERATION_TIMEOUT', `Operation ${operationId} did not finish in time.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Typed endpoint helpers (no behavior beyond the contract)
+// ---------------------------------------------------------------------------
+
+export function listHosts(): Promise<Host[]> {
+  return apiFetch<unknown>('/hosts').then((body) => HostSchema.array().parse(body));
+}
+
+export function listProjects(): Promise<Project[]> {
+  return apiFetch<unknown>('/projects').then((body) => ProjectSchema.array().parse(body));
+}
+
+export function createProject(body: CreateProjectBody): Promise<Project> {
+  return apiFetch<unknown>('/projects', {
+    method: 'POST',
+    body: CreateProjectBodySchema.parse(body),
+    headers: { 'idempotency-key': crypto.randomUUID() },
+  }).then((body) => ProjectSchema.parse(body));
+}
+
+/** GET /projects/:id — "Project + Terminal[]". */
+export async function fetchProjectDetail(projectId: string): Promise<{ project: Project; terminals: Terminal[] }> {
+  const body = (await apiFetch<Record<string, unknown>>(`/projects/${projectId}`)) ?? {};
+  const projectRaw = ('project' in body ? body['project'] : body) as Record<string, unknown>;
+  const project = ProjectSchema.parse(projectRaw);
+  const terminalsRaw = 'terminals' in body ? body['terminals'] : [];
+  const terminals = TerminalSchema.array().parse(terminalsRaw);
+  return { project, terminals };
+}
+
+/** POST /projects/:id/terminals — 202 Operation. */
+export async function createTerminal(
+  projectId: string,
+  body: CreateTerminalBody,
+): Promise<Operation> {
+  const operation = await apiFetch<unknown>(`/projects/${projectId}/terminals`, {
+    method: 'POST',
+    body: CreateTerminalBodySchema.parse(body),
+    headers: { 'idempotency-key': crypto.randomUUID() },
+  });
+  return OperationSchema.parse(operation);
+}
+
+/**
+ * Extract the created Terminal from a succeeded operation result. The
+ * contract says 202s "return eventual resource in result"; accept both a
+ * bare Terminal and a wrapped {terminal} shape.
+ */
+export function extractTerminal(operationResult: unknown): Terminal {
+  const candidate =
+    operationResult !== null &&
+    typeof operationResult === 'object' &&
+    'terminal' in (operationResult as Record<string, unknown>)
+      ? (operationResult as Record<string, unknown>)['terminal']
+      : operationResult;
+  return TerminalSchema.parse(candidate);
+}
+
+export interface AttachTicketResponse {
+  ticket: string;
+  expiresAt: string;
+  wsUrl: string;
+}
+
+/** POST /projects/:id/terminals/:tid/attach-ticket — one-use, short-lived. */
+export async function requestAttachTicket(
+  projectId: string,
+  terminalId: string,
+  body: { cols: number; rows: number; mode: 'write' | 'observe'; takeover?: boolean },
+): Promise<AttachTicketResponse> {
+  const response = await apiFetch<unknown>(`/projects/${projectId}/terminals/${terminalId}/attach-ticket`, {
+    method: 'POST',
+    body: AttachTicketBodySchema.parse(body),
+  });
+  const ticket = (response ?? {}) as Record<string, unknown>;
+  return {
+    ticket: String(ticket['ticket']),
+    expiresAt: String(ticket['expiresAt']),
+    wsUrl: String(ticket['wsUrl']),
+  };
+}

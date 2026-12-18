@@ -40,3 +40,27 @@ No estimates imply guaranteed dates. This is a proposed implementation sequence 
 ## Artifact-specific review
 
 Apply ARTIFACTS.md and API-CONTRACTS.md acceptance in G4A. Preserve v8 icon-only header with final overlap. G5 includes mobile artifact list/preview/download and artifact push deep links, G6 includes authorization, symlink/traversal, large streaming and retention checks. Workdeck never automatically sends files to third parties.
+
+## Implementation status (2026-12-19)
+
+Status of the gates above against the actual repository. The gate table earlier in this
+document remains the authoritative acceptance contract; this section only records how far
+implementation has progressed and does not modify any exit evidence.
+
+- **G0 — Freeze & initialize: COMPLETE** (all exit criteria met).
+  - Approved reference committed untouched (`design/reference/v1.1`, SHA256SUMS 16/16 OK).
+  - Production skeleton: pnpm workspace (`apps/web` Vite + React 19 with the reference CSS reused byte-for-byte, `apps/server` Fastify 5 + health endpoint, `packages/shared`, `packages/database` with WAL/foreign_keys/busy_timeout), docs baseline, CI workflow, private GitHub repo created and pushed.
+  - Typed interfaces and migrations completed by commits `3840119` (zod API contracts, 34 error codes with HTTP mapping, WS control frames, SSE envelope; 74/74 tests) and `12e8c16` (full Drizzle schema — 10 tables per docs/ARCHITECTURE.md — plus generated migration and 15/15 constraint tests).
+  - Decision records D1–D6 in docs/DECISIONS.md; stack pinned; auth choice recorded (D1); immutable visual baseline at exactly 1440×810 and 390×844.
+  - Combined integration verify passed: `pnpm install --frozen-lockfile && pnpm -r typecheck && pnpm lint && pnpm -r build && pnpm test` on Node v26.13.0.
+  - Details, commands and outcomes in docs/WORKLOG.md.
+- **G1 — Terminal foundation: NOT STARTED — active next gate.**
+- **G2 — Project and terminal lifecycle: not started.**
+- **G3 — SSH and Git/worktrees: not started.**
+- **G4 — Activity/runtime integration: not started.**
+- **G4A — Artifacts: not started.**
+- **G5 — Mobile/PWA/notifications: not started.**
+- **G6 — Deploy/reliability: not started.**
+
+Nothing beyond G0 has been implemented or verified; no capability listed in
+G1–G6/G4A exists in production code yet, and no untested capability is claimed.

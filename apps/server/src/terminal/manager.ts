@@ -1,0 +1,211 @@
+/**
+ * tmux session manager — one isolated tmux server per project
+ * (`tmux -L wd-<projectId>`), one session per terminal (`wd-t-<terminalId>`).
+ *
+ * Every tmux invocation uses explicit argv: `tmux -L <socket> -f
+ * <WORKDECK_DATA_DIR>/tmux.conf <args>` — never a shell string. The `-f`
+ * config is Workdeck's own and only ever applies to these `-L` servers;
+ * the user's default tmux server and config are never touched.
+ */
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX } from '@workdeck/shared';
+import { AppError } from './errors.js';
+
+/** Minimal project reference needed to address a project's tmux server. */
+export interface TmuxProjectRef {
+  readonly id: string;
+}
+
+/** Minimal terminal reference needed to address (and create) its session. */
+export interface TmuxTerminalRef {
+  readonly id: string;
+  readonly cwd: string;
+}
+
+/** Workdeck's dedicated tmux config (applies only to Workdeck `-L` servers). */
+const TMUX_CONF = [
+  'set -g status off',
+  'set -g remain-on-exit on',
+  'set -g escape-time 10',
+  'set -g default-terminal "xterm-256color"',
+].join('\n');
+
+/** Socket name for a project's isolated tmux server. */
+export function tmuxSocketName(projectId: string): string {
+  return `${TMUX_SOCKET_PREFIX}${projectId}`;
+}
+
+/** Session name for a terminal inside its project's tmux server. */
+export function tmuxSessionName(terminalId: string): string {
+  return `${TMUX_SESSION_PREFIX}${terminalId}`;
+}
+
+/** Resolve WORKDECK_DATA_DIR (default ./data, matching .env.example). */
+export function resolveDataDir(): string {
+  const fromEnv = process.env['WORKDECK_DATA_DIR'];
+  return fromEnv !== undefined && fromEnv !== '' ? fromEnv : './data';
+}
+
+interface TmuxResult {
+  /** 0 on success, the process exit code otherwise. */
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function execTmux(
+  socket: string,
+  confPath: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<TmuxResult> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'tmux',
+      ['-L', socket, '-f', confPath, ...args],
+      { encoding: 'utf8', windowsHide: true, env },
+      (error, stdout, stderr) => {
+        if (error !== null && typeof error.code !== 'number') {
+          // Spawn failure (e.g. ENOENT): tmux itself is unavailable.
+          reject(new AppError('TMUX_UNAVAILABLE', 'tmux is not available'));
+          return;
+        }
+        resolve({ code: error === null ? 0 : (error.code as number), stdout, stderr });
+      },
+    );
+  });
+}
+
+/** The user's default shell, with a safe fallback. */
+function defaultShell(): string {
+  const shell = process.env['SHELL'];
+  if (shell !== undefined && shell !== '' && fs.existsSync(shell)) return shell;
+  return '/bin/bash';
+}
+
+/** UTF-8 capable environment for the session's shell. */
+function sessionEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color' };
+  if (!env['LC_ALL'] && !env['LANG']) env['LC_ALL'] = 'C.UTF-8';
+  return env;
+}
+
+/** tmux stderr when no server is running for the requested socket. */
+function isNoServer(stderr: string): boolean {
+  return /no server running|error connecting to/i.test(stderr);
+}
+
+export class TmuxManager {
+  private readonly confPath: string;
+
+  constructor(readonly dataDir: string) {
+    this.confPath = path.join(dataDir, 'tmux.conf');
+  }
+
+  /** argv prefix shared by every Workdeck tmux invocation. */
+  private baseArgs(projectId: string): string[] {
+    return ['-L', tmuxSocketName(projectId), '-f', this.confPath];
+  }
+
+  /** Explicit argv for `tmux attach` against a terminal's session. */
+  attachArgs(projectId: string, terminalId: string): string[] {
+    return [...this.baseArgs(projectId), 'attach', '-t', tmuxSessionName(terminalId)];
+  }
+
+  /** Create the data dir and Workdeck's own tmux config if missing. */
+  private ensureConf(): void {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    if (!fs.existsSync(this.confPath)) {
+      fs.writeFileSync(this.confPath, `${TMUX_CONF}\n`, { mode: 0o600 });
+    }
+  }
+
+  /** Does the terminal's session exist in the project's tmux server? */
+  async hasSession(projectId: string, terminalId: string): Promise<boolean> {
+    const result = await execTmux(tmuxSocketName(projectId), this.confPath, [
+      'has-session',
+      '-t',
+      tmuxSessionName(terminalId),
+    ]);
+    return result.code === 0;
+  }
+
+  /**
+   * Session names currently live in the project's tmux server (for
+   * reconcile). Empty when no server is running for the socket.
+   */
+  async sessionList(projectId: string): Promise<string[]> {
+    const result = await execTmux(tmuxSocketName(projectId), this.confPath, [
+      'list-sessions',
+      '-F',
+      '#{session_name}',
+    ]);
+    if (result.code === 0) {
+      return result.stdout.split('\n').filter((line) => line !== '');
+    }
+    if (isNoServer(result.stderr)) return [];
+    throw new AppError('TMUX_UNAVAILABLE', 'failed to list tmux sessions');
+  }
+
+  /**
+   * Idempotently make sure the terminal's session exists, creating it with
+   * the resolved cwd and initial grid if missing. A repeat call never
+   * duplicates the shell: existence is probed first and a lost creation
+   * race is detected instead of producing a second session.
+   */
+  async ensureSession(
+    project: TmuxProjectRef,
+    terminal: TmuxTerminalRef,
+    cols: number,
+    rows: number,
+  ): Promise<void> {
+    if (!Number.isInteger(cols) || cols < 1 || cols > 500) {
+      throw new AppError('VALIDATION_ERROR', 'terminal columns out of range');
+    }
+    if (!Number.isInteger(rows) || rows < 1 || rows > 500) {
+      throw new AppError('VALIDATION_ERROR', 'terminal rows out of range');
+    }
+    if (terminal.cwd === '') {
+      throw new AppError('DIRECTORY_NOT_FOUND', 'terminal working directory is empty');
+    }
+    let isDirectory: boolean;
+    try {
+      isDirectory = fs.statSync(terminal.cwd).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new AppError('DIRECTORY_NOT_FOUND', 'terminal working directory does not exist');
+    }
+
+    this.ensureConf();
+    if (await this.hasSession(project.id, terminal.id)) return;
+
+    const result = await execTmux(
+      tmuxSocketName(project.id),
+      this.confPath,
+      [
+        'new-session',
+        '-d',
+        '-s',
+        tmuxSessionName(terminal.id),
+        '-c',
+        terminal.cwd,
+        '-x',
+        String(cols),
+        '-y',
+        String(rows),
+        defaultShell(),
+      ],
+      sessionEnv(),
+    );
+    if (result.code !== 0) {
+      // A concurrent creator may have won the check-then-create race; the
+      // session existing now still means success.
+      if (await this.hasSession(project.id, terminal.id)) return;
+      throw new AppError('TMUX_UNAVAILABLE', 'failed to create tmux session');
+    }
+  }
+}

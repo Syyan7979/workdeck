@@ -20,6 +20,8 @@ import { hostsPlugin } from './plugins/hosts.js';
 import { operationsPlugin } from './plugins/operations.js';
 import { projectsPlugin } from './plugins/projects.js';
 import { terminalsPlugin } from './plugins/terminals.js';
+import { registerAttachTicketRoute } from './terminal/attachments.js';
+import { registerTerminalStream } from './terminal/stream.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
@@ -29,6 +31,8 @@ export interface CreateAppOptions {
   sessionSecret?: string;
   /** First-run bootstrap password; defaults to WORKDECK_INITIAL_PASSWORD. */
   initialPassword?: string;
+  /** Global per-IP rate limit per minute; defaults to 30 (production). */
+  rateLimitMax?: number;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -51,6 +55,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     ...database,
     sessionSecret: options.sessionSecret ?? process.env['WORKDECK_SESSION_SECRET'] ?? '',
     initialPassword: options.initialPassword ?? process.env['WORKDECK_INITIAL_PASSWORD'],
+    rateLimitMax: options.rateLimitMax,
   };
   await app.register(authPlugin, authOptions);
   await app.register(hostsPlugin, database);
@@ -62,6 +67,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     status: 'ok',
     service: 'workdeck-server',
   }));
+
+  // G1 terminal engine: short-lived attach tickets + the /terminal-stream
+  // WSS byte relay; the terminal rows they bind to come from the terminal
+  // REST plugin above (202 Operation create, lazy tmux attach).
+  await registerAttachTicketRoute(app);
+  await registerTerminalStream(app);
 
   // Same-origin static serving of the built web app. Only registered when the
   // build output exists; in G0 the Vite dev server (port 5173 proxy) is the

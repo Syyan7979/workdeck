@@ -55,6 +55,8 @@ export interface AuthPluginOptions extends ServerDatabase {
   sessionSecret: string;
   /** First-run-only bootstrap password (WORKDECK_INITIAL_PASSWORD). */
   initialPassword?: string | undefined;
+  /** Global per-IP requests/minute; defaults to 30. Tests raise it. */
+  rateLimitMax?: number | undefined;
 }
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -231,7 +233,7 @@ const authPluginBody: FastifyPluginAsync<AuthPluginOptions> = async (fastify, op
 
   await fastify.register(rateLimit, {
     global: true,
-    max: 30,
+    max: options.rateLimitMax ?? 30,
     timeWindow: 60_000,
     errorResponseBuilder: (_request, context) =>
       new AppError(ERROR_CODES.RATE_LIMITED, `Rate limit exceeded; retry after ${context.after}.`),

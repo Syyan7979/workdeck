@@ -1,0 +1,352 @@
+/**
+ * /terminal-stream — the WSS byte relay (docs/API-CONTRACTS.md "Terminal byte
+ * stream"). One WS connection = one node-pty attachment process running
+ * `tmux -L wd-<projectId> -f <conf> attach -t wd-t-<terminalId>`; the tmux
+ * session itself lives in the project's tmux server and survives both WS
+ * disconnects and backend restarts.
+ *
+ * Wire protocol: TEXT frames carry JSON control frames (@workdeck/shared ws
+ * schemas), BINARY frames carry raw VT bytes in both directions — no
+ * transformation. Close codes per the reference contract: 1008 policy/auth,
+ * 1011 server failure, 1013 overload.
+ */
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import websocket from '@fastify/websocket';
+import { spawn, type IPty } from 'node-pty';
+import { ERROR_CODES, WsClientFrameSchema, type WsClientFrame } from '@workdeck/shared';
+import { consumeAttachTicket } from './attachments.js';
+import { isAppError } from './errors.js';
+import { TmuxManager, resolveDataDir } from './manager.js';
+import { verifySession } from './session-check.js';
+
+/** Bounded wait for the first control frame after connect. */
+const ATTACH_WINDOW_MS = 10_000;
+/** Per-connection pending output cap; overflow closes 1013 (overload). */
+const MAX_PENDING_OUTPUT_BYTES = 2 * 1024 * 1024;
+/** Input frame bound; larger binary frames are policy failures (1008). */
+const MAX_INPUT_FRAME_BYTES = 64 * 1024;
+/** ws readyState "open". */
+const WS_OPEN = 1;
+
+/**
+ * Structural slice of the ws socket this module uses (avoids importing ws
+ * types directly; @fastify/websocket provides the concrete instance).
+ */
+interface WsSocket {
+  readonly readyState: number;
+  readonly bufferedAmount: number;
+  send(data: Buffer | string, cb?: (error?: Error) => void): void;
+  send(data: Buffer | string, options: { binary?: boolean }, cb?: (error?: Error) => void): void;
+  close(code?: number, reason?: string): void;
+  on(event: 'message', listener: (data: unknown, isBinary: boolean) => void): void;
+  on(event: 'close', listener: (code: number, reason: Buffer) => void): void;
+  on(event: 'error', listener: (error: Error) => void): void;
+  off(event: 'message', listener: (data: unknown, isBinary: boolean) => void): void;
+  off(event: 'close', listener: (code: number, reason: Buffer) => void): void;
+}
+
+/** At most one writer per terminal, tracked per backend process. */
+interface TerminalConnection {
+  readonly socket: WsSocket;
+  readonly projectId: string;
+  readonly terminalId: string;
+  /** Current writer flag — revoked writers become observers in place. */
+  isWriter: boolean;
+  closed: boolean;
+  observerWarned: boolean;
+}
+
+const writers = new Map<string, TerminalConnection>();
+
+function writerKey(projectId: string, terminalId: string): string {
+  return `${projectId}:${terminalId}`;
+}
+
+function sendText(socket: WsSocket, frame: Record<string, unknown>): void {
+  if (socket.readyState === WS_OPEN) socket.send(JSON.stringify(frame));
+}
+
+function sendErrorFrame(socket: WsSocket, code: string, message: string): void {
+  sendText(socket, { type: 'error', code, message });
+}
+
+/** ws RawData (nodebuffer default) normalized to a Buffer. */
+function normalizeBinary(data: unknown): Buffer | null {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (Array.isArray(data) && data.every((chunk) => Buffer.isBuffer(chunk))) {
+    return Buffer.concat(data);
+  }
+  return null;
+}
+
+interface AttachAttempt {
+  ok: boolean;
+  ticket?: string;
+}
+
+/** Wait (bounded) for the FIRST TEXT frame: {"type":"attach","ticket":...}. */
+function waitForFirstAttach(socket: WsSocket, timeoutMs: number): Promise<AttachAttempt> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (attempt: AttachAttempt): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off('message', onMessage);
+      socket.off('close', onClose);
+      resolve(attempt);
+    };
+    const timer = setTimeout(() => finish({ ok: false }), timeoutMs);
+    const onClose = (): void => finish({ ok: false });
+    const onMessage = (data: unknown, isBinary: boolean): void => {
+      if (isBinary) {
+        finish({ ok: false });
+        return;
+      }
+      try {
+        const parsed = WsClientFrameSchema.safeParse(JSON.parse(String(data)));
+        if (parsed.success && parsed.data.type === 'attach') {
+          finish({ ok: true, ticket: parsed.data.ticket });
+        } else {
+          finish({ ok: false });
+        }
+      } catch {
+        finish({ ok: false });
+      }
+    };
+    socket.on('message', onMessage);
+    socket.on('close', onClose);
+  });
+}
+
+/** UTF-8 capable environment for the tmux attachment client. */
+function attachEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color' };
+  if (!env['LC_ALL'] && !env['LANG']) env['LC_ALL'] = 'C.UTF-8';
+  return env;
+}
+
+async function handleConnection(
+  socket: WsSocket,
+  request: FastifyRequest,
+  manager: TmuxManager,
+): Promise<void> {
+  // Strict Origin check: when the browser sends Origin it must be
+  // same-origin with the request Host; anything else is a policy failure.
+  const origin = request.headers.origin;
+  if (typeof origin === 'string' && origin !== '') {
+    let originHost: string | null;
+    try {
+      originHost = new URL(origin).host.toLowerCase();
+    } catch {
+      originHost = null;
+    }
+    const host = (request.headers.host ?? '').toLowerCase();
+    if (originHost === null || host === '' || originHost !== host) {
+      socket.close(1008, 'origin not allowed');
+      return;
+    }
+  }
+
+  // Same stateless session cookie the REST API authenticates with.
+  const session = verifySession(request);
+  if (session === null) {
+    socket.close(1008, 'authentication required');
+    return;
+  }
+
+  const attempt = await waitForFirstAttach(socket, ATTACH_WINDOW_MS);
+  if (!attempt.ok || attempt.ticket === undefined) {
+    socket.close(1008, 'attach frame required');
+    return;
+  }
+
+  // Tickets are single-use and bound to the issuing user; any mismatch,
+  // reuse or expiry is an auth failure.
+  const record = consumeAttachTicket(attempt.ticket, session.userId);
+  if (record === null) {
+    sendErrorFrame(socket, ERROR_CODES.AUTH_REQUIRED, 'invalid or expired attach ticket');
+    socket.close(1008, 'invalid attach ticket');
+    return;
+  }
+
+  const key = writerKey(record.projectId, record.terminalId);
+  const wantsWriter = record.mode === 'write';
+  if (wantsWriter) {
+    const prior = writers.get(key);
+    if (prior !== undefined && !prior.closed && record.takeover !== true) {
+      sendErrorFrame(socket, ERROR_CODES.WRITER_CONFLICT, 'another writer is attached');
+      socket.close(1008, 'writer conflict');
+      return;
+    }
+    if (prior !== undefined && !prior.closed) {
+      // Explicit takeover: revoke the prior writer, demote it to observer.
+      prior.isWriter = false;
+      sendText(prior.socket, { type: 'writer-revoked' });
+    }
+  }
+
+  // Lazy session creation is the agreed seam with the terminal CRUD task:
+  // attaching is what guarantees the tmux session exists (idempotently).
+  try {
+    await manager.ensureSession(
+      { id: record.projectId },
+      { id: record.terminalId, cwd: record.cwd },
+      record.cols,
+      record.rows,
+    );
+  } catch (error) {
+    if (isAppError(error)) {
+      sendErrorFrame(socket, error.code, error.message);
+      socket.close(error.code === ERROR_CODES.TMUX_UNAVAILABLE ? 1011 : 1008, 'attach failed');
+    } else {
+      socket.close(1011, 'attach failed');
+    }
+    return;
+  }
+
+  // The attachment process only; the tmux session lives in the project's
+  // tmux server and outlives this connection.
+  let pty: IPty;
+  try {
+    pty = spawn('tmux', manager.attachArgs(record.projectId, record.terminalId), {
+      name: 'xterm-256color',
+      cols: record.cols,
+      rows: record.rows,
+      cwd: record.cwd,
+      env: attachEnv(),
+    });
+  } catch {
+    socket.close(1011, 'failed to attach to tmux session');
+    return;
+  }
+
+  const conn: TerminalConnection = {
+    socket,
+    projectId: record.projectId,
+    terminalId: record.terminalId,
+    isWriter: wantsWriter,
+    closed: false,
+    observerWarned: false,
+  };
+  if (wantsWriter) writers.set(key, conn);
+
+  const cleanupWriter = (): void => {
+    if (writers.get(key) === conn) writers.delete(key);
+  };
+
+  // Raw VT output → binary WS frames, with a per-connection pending-output
+  // cap: a stalled consumer never exhausts backend memory.
+  pty.onData((chunk: string) => {
+    if (conn.closed || socket.readyState !== WS_OPEN) return;
+    if (socket.bufferedAmount >= MAX_PENDING_OUTPUT_BYTES) {
+      conn.closed = true;
+      cleanupWriter();
+      try {
+        pty.kill();
+      } catch {
+        // already gone
+      }
+      socket.close(1013, 'output backlog overflow');
+      return;
+    }
+    socket.send(Buffer.from(chunk, 'utf8'), { binary: true });
+  });
+
+  pty.onExit(() => {
+    if (conn.closed) return;
+    conn.closed = true;
+    cleanupWriter();
+    if (socket.readyState === WS_OPEN) socket.close(1011, 'tmux attachment ended');
+  });
+
+  socket.on('message', (data: unknown, isBinary: boolean) => {
+    if (conn.closed) return;
+    if (isBinary) {
+      const input = normalizeBinary(data);
+      if (input === null) return;
+      if (input.byteLength > MAX_INPUT_FRAME_BYTES) {
+        sendErrorFrame(socket, ERROR_CODES.VALIDATION_ERROR, 'input frame too large');
+        socket.close(1008, 'input frame too large');
+        return;
+      }
+      if (!conn.isWriter) {
+        // Observers never reach the session; one notice per connection.
+        if (!conn.observerWarned) {
+          conn.observerWarned = true;
+          sendErrorFrame(socket, ERROR_CODES.FORBIDDEN, 'observers cannot send terminal input');
+        }
+        return;
+      }
+      pty.write(input);
+      return;
+    }
+
+    let frame: WsClientFrame | null = null;
+    try {
+      const parsed = WsClientFrameSchema.safeParse(JSON.parse(String(data)));
+      if (parsed.success) frame = parsed.data;
+    } catch {
+      frame = null;
+    }
+    if (frame === null) {
+      sendErrorFrame(socket, ERROR_CODES.VALIDATION_ERROR, 'invalid control frame');
+      socket.close(1008, 'invalid control frame');
+      return;
+    }
+    switch (frame.type) {
+      case 'attach':
+        // Already attached; a repeat attach is ignored.
+        return;
+      case 'resize':
+        pty.resize(frame.cols, frame.rows);
+        return;
+      case 'ping':
+        sendText(socket, { type: 'pong' });
+        return;
+      case 'detach':
+        socket.close(1000, 'detach');
+        return;
+    }
+  });
+
+  socket.on('close', () => {
+    conn.closed = true;
+    cleanupWriter();
+    // Disconnect detaches only — the pty attachment process is killed, the
+    // tmux session keeps running for the next attach.
+    try {
+      pty.kill();
+    } catch {
+      // already gone
+    }
+  });
+
+  socket.on('error', () => {
+    // ws emits 'error' then 'close'; cleanup happens in the close handler.
+  });
+
+  sendText(socket, {
+    type: 'ready',
+    terminalId: record.terminalId,
+    writer: wantsWriter,
+    resync: 'redraw',
+  });
+}
+
+export interface TerminalStreamOptions {
+  /** Data dir holding Workdeck's tmux.conf (default: WORKDECK_DATA_DIR). */
+  dataDir?: string;
+}
+
+export async function registerTerminalStream(
+  app: FastifyInstance,
+  options: TerminalStreamOptions = {},
+): Promise<void> {
+  const manager = new TmuxManager(options.dataDir ?? resolveDataDir());
+  await app.register(websocket);
+  app.get('/terminal-stream', { websocket: true }, (socket, request) => {
+    void handleConnection(socket, request, manager);
+  });
+}

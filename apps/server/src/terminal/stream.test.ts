@@ -1,0 +1,481 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import type { FastifyInstance } from 'fastify';
+import type { LightMyRequestResponse } from 'fastify';
+import WebSocket from 'ws';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { openSqlite, type WorkdeckSqlite } from '@workdeck/database';
+import { createApp } from '../app.js';
+import { issueAttachTicket } from './attachments.js';
+import { tmuxSessionName } from './manager.js';
+
+/**
+ * End-to-end /terminal-stream tests over the real wiring: REST ticket +
+ * real HTTP listener + real `ws` clients + real node-pty attachments +
+ * real tmux sessions. No mocks of tmux/pty/network/auth: since the auth
+ * plugin landed, the suite logs in through POST /auth/login and GET
+ * /auth/session and carries the real session cookie + CSRF token.
+ */
+const SECRET = 'wd-test-session-secret';
+const INITIAL_PASSWORD = 'wd-stream-test-password';
+
+interface TrackedSocket {
+  socket: WebSocket;
+  frames: Array<{ type: string } & Record<string, unknown>>;
+  output(): string;
+  closeCode(): Promise<number>;
+}
+
+interface AuthedSession {
+  cookieHeader: string;
+  userId: string;
+  csrfToken: string;
+}
+
+function absorbCookies(response: LightMyRequestResponse, jar: Map<string, string>): void {
+  for (const cookie of response.cookies) {
+    jar.set(cookie.name, cookie.value);
+  }
+}
+
+function cookieHeader(jar: Map<string, string>): string {
+  return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+/** Real login flow: session cookie + CSRF double-submit token. */
+async function login(app: FastifyInstance): Promise<AuthedSession> {
+  const loginResponse = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/login',
+    payload: { password: INITIAL_PASSWORD },
+  });
+  expect(loginResponse.statusCode).toBe(200);
+  const jar = new Map<string, string>();
+  absorbCookies(loginResponse, jar);
+  const sessionResponse = await app.inject({
+    method: 'GET',
+    url: '/api/v1/auth/session',
+    headers: { cookie: cookieHeader(jar) },
+  });
+  expect(sessionResponse.statusCode).toBe(200);
+  absorbCookies(sessionResponse, jar);
+  const body = sessionResponse.json() as { userId: string; csrfToken: string };
+  return { cookieHeader: cookieHeader(jar), userId: body.userId, csrfToken: body.csrfToken };
+}
+
+const sockets: WebSocket[] = [];
+let baseUrl: string;
+let sqlite: WorkdeckSqlite;
+let session: AuthedSession;
+let projectId: string;
+let cwd: string;
+let confPath: string;
+let tempDir: string;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() > deadline) throw new Error('timed out waiting for terminal state');
+    await sleep(25);
+  }
+}
+
+/** Authenticated request headers for the ticket REST route. */
+function authed(): Record<string, string> {
+  return { cookie: session.cookieHeader, 'x-csrf-token': session.csrfToken };
+}
+
+function insertTerminal(terminalId: string): string {
+  const now = new Date().toISOString();
+  sqlite
+    .prepare(
+      `INSERT INTO terminals (id, project_id, name, directory_mode, cwd, runtime,
+        tmux_session_name, desired_state, lifecycle, created_at, updated_at)
+        VALUES (?, ?, 'fixture terminal', 'root', ?, 'shell', ?, 'running', 'active', ?, ?)`,
+    )
+    .run(terminalId, projectId, cwd, tmuxSessionName(terminalId), now, now);
+  return terminalId;
+}
+
+interface TicketOptions {
+  mode?: 'write' | 'observe';
+  takeover?: boolean;
+  cols?: number;
+  rows?: number;
+}
+
+async function issueTicket(terminalId: string, options: TicketOptions = {}): Promise<string> {
+  const response = await app.inject({
+    method: 'POST',
+    url: `/api/v1/projects/${projectId}/terminals/${terminalId}/attach-ticket`,
+    headers: authed(),
+    payload: {
+      cols: options.cols ?? 80,
+      rows: options.rows ?? 24,
+      mode: options.mode ?? 'write',
+      takeover: options.takeover,
+    },
+  });
+  expect(response.statusCode).toBe(200);
+  return (response.json() as { ticket: string }).ticket;
+}
+
+let app: Awaited<ReturnType<typeof createApp>>;
+
+function track(socket: WebSocket): TrackedSocket {
+  const frames: TrackedSocket['frames'] = [];
+  let output = '';
+  let closeResolve!: (code: number) => void;
+  const closePromise = new Promise<number>((resolve) => {
+    closeResolve = resolve;
+  });
+  socket.on('message', (data: Buffer, isBinary: boolean) => {
+    if (isBinary) {
+      output += data.toString('utf8');
+    } else {
+      try {
+        frames.push(JSON.parse(data.toString('utf8')) as TrackedSocket['frames'][number]);
+      } catch {
+        // malformed control frame; ignore
+      }
+    }
+  });
+  socket.on('close', (code: number) => {
+    closeResolve(code);
+  });
+  return { socket, frames, output: () => output, closeCode: () => closePromise };
+}
+
+interface ConnectOptions {
+  cookie?: string;
+  origin?: string;
+}
+
+/** Open a real WS connection against the real listener. */
+async function openWs(options: ConnectOptions = {}): Promise<TrackedSocket> {
+  const socket = new WebSocket(baseUrl, {
+    headers: options.cookie === undefined ? {} : { cookie: options.cookie },
+    origin: options.origin,
+  });
+  sockets.push(socket);
+  const tracked = track(socket);
+  await new Promise<void>((resolve, reject) => {
+    socket.once('open', () => resolve());
+    socket.once('error', (error: Error) => reject(error));
+  });
+  return tracked;
+}
+
+async function attachWith(ticket: string, options: ConnectOptions = {}): Promise<TrackedSocket> {
+  const tracked = await openWs({ cookie: session.cookieHeader, ...options });
+  tracked.socket.send(JSON.stringify({ type: 'attach', ticket }));
+  return tracked;
+}
+
+function sendBinary(tracked: TrackedSocket, data: string): void {
+  tracked.socket.send(Buffer.from(data, 'utf8'), { binary: true });
+}
+
+async function readyWriter(tracked: TrackedSocket): Promise<void> {
+  await waitUntil(() =>
+    tracked.frames.some((frame) => frame.type === 'ready' && frame['writer'] === true),
+  );
+}
+
+/** Direct tmux invocation, independent of the manager under test. */
+function tmux(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      'tmux',
+      ['-L', `wd-${projectId}`, '-f', confPath, ...args],
+      { encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error === null ? 0 : ((error as { code?: number }).code ?? 1),
+          stdout,
+          stderr,
+        });
+      },
+    );
+  });
+}
+
+function hasSessionDirect(terminalId: string): Promise<boolean> {
+  return tmux(['has-session', '-t', tmuxSessionName(terminalId)]).then((r) => r.code === 0);
+}
+
+function listSessionsDirect(): Promise<string[]> {
+  return tmux(['list-sessions', '-F', '#{session_name}']).then((r) =>
+    r.code === 0 ? r.stdout.split('\n').filter((l) => l !== '') : [],
+  );
+}
+
+function sessionGrid(terminalId: string): Promise<string> {
+  return tmux([
+    'display-message',
+    '-p',
+    '-t',
+    tmuxSessionName(terminalId),
+    '#{window_width}x#{window_height}',
+  ]).then((r) => r.stdout.trim());
+}
+
+beforeAll(async () => {
+  fs.mkdirSync('/tmp/opencode', { recursive: true });
+  tempDir = fs.mkdtempSync(path.join('/tmp/opencode', 'wd-stream-'));
+  const tmuxTmpDir = fs.mkdtempSync(path.join(tempDir, 'tmux-'));
+  cwd = fs.mkdtempSync(path.join(tempDir, 'cwd-'));
+
+  process.env['WORKDECK_SESSION_SECRET'] = SECRET;
+  process.env['WORKDECK_DATA_DIR'] = tempDir;
+  const dbPath = path.join(tempDir, 'workdeck.sqlite');
+  process.env['WORKDECK_DB_PATH'] = dbPath;
+  // Isolate every tmux socket these tests create.
+  process.env['TMUX_TMPDIR'] = tmuxTmpDir;
+  confPath = path.join(tempDir, 'tmux.conf');
+
+  // The merged createApp applies the migrations and ensures the local host
+  // row at boot; fixture rows are inserted on a second sqlite handle
+  // after. This suite drives real pty/tmux traffic, so the per-IP rate
+  // limit is raised well above production's 30/min to keep the many
+  // ticket + WS requests in one window honest but unhindered.
+  app = await createApp({
+    logger: false,
+    dbPath,
+    sessionSecret: SECRET,
+    initialPassword: INITIAL_PASSWORD,
+    rateLimitMax: 1000,
+  });
+  await app.ready();
+
+  sqlite = openSqlite(dbPath);
+  const host = sqlite.prepare('SELECT id FROM hosts').get() as { id: string } | undefined;
+  if (host === undefined) {
+    throw new Error('expected createApp to ensure the local host row');
+  }
+  const now = new Date().toISOString();
+  projectId = `proj-${randomUUID()}`;
+  sqlite
+    .prepare(
+      `INSERT INTO projects (id, host_id, name, root_path, tmux_namespace, created_at, updated_at)
+       VALUES (?, ?, 'stream fixture', ?, ?, ?, ?)`,
+    )
+    .run(projectId, host.id, cwd, `wd-${projectId}`, now, now);
+
+  session = await login(app);
+
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address() as AddressInfo;
+  baseUrl = `ws://127.0.0.1:${address.port}/terminal-stream`;
+});
+
+afterEach(async () => {
+  for (const socket of sockets) {
+    if (socket.readyState === WebSocket.OPEN) socket.close(1000, 'test teardown');
+  }
+  sockets.length = 0;
+  // Let the pty detach handlers run before killing the throwaway server.
+  await sleep(150);
+  await tmux(['kill-server']);
+});
+
+afterAll(async () => {
+  sqlite.close();
+  await app.close();
+  fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('/terminal-stream', () => {
+  it('attaches with a valid ticket and relays raw bytes', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+    const tracked = await attachWith(ticket);
+
+    await readyWriter(tracked);
+    const ready = tracked.frames.find((frame) => frame.type === 'ready');
+    expect(ready).toMatchObject({ terminalId, writer: true, resync: 'redraw' });
+
+    sendBinary(tracked, 'echo wd-g1-tmux-ok\n');
+    await waitUntil(() => tracked.output().includes('wd-g1-tmux-ok'));
+
+    tracked.socket.send(JSON.stringify({ type: 'ping' }));
+    await waitUntil(() => tracked.frames.some((frame) => frame.type === 'pong'));
+    tracked.socket.close(1000);
+    await tracked.closeCode();
+  }, 30_000);
+
+  it('allows a same-origin connection when the Origin header is present', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    // Same origin as the listener's own host:port.
+    const origin = baseUrl.replace(/^ws/, 'http').replace(/\/terminal-stream$/, '');
+    const tracked = await attachWith(await issueTicket(terminalId), { origin });
+    await readyWriter(tracked);
+  }, 30_000);
+
+  it('closes unauthenticated connections with 1008', async () => {
+    const tracked = await openWs({});
+    expect(await tracked.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('closes cross-origin connections with 1008', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+    const tracked = await attachWith(ticket, { origin: 'http://evil.example' });
+    expect(await tracked.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('rejects a non-attach first frame with 1008', async () => {
+    const tracked = await openWs({ cookie: session.cookieHeader });
+    tracked.socket.send(Buffer.from('not-json', 'utf8'), { binary: true });
+    expect(await tracked.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('honors tickets exactly once (single-use)', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+
+    const first = await attachWith(ticket);
+    await readyWriter(first);
+
+    const second = await attachWith(ticket);
+    await waitUntil(() =>
+      second.frames.some((frame) => frame.type === 'error' && frame['code'] === 'AUTH_REQUIRED'),
+    );
+    expect(await second.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('rejects an expired ticket', async () => {
+    const terminalId = `term-${randomUUID()}`;
+    // Minted through the real store with a tiny TTL, no fake clock.
+    const { ticket } = issueAttachTicket(
+      {
+        userId: session.userId,
+        projectId,
+        terminalId,
+        cwd,
+        mode: 'write',
+        takeover: false,
+        cols: 80,
+        rows: 24,
+      },
+      25,
+    );
+    await sleep(60);
+
+    const tracked = await attachWith(ticket);
+    await waitUntil(() =>
+      tracked.frames.some((frame) => frame.type === 'error' && frame['code'] === 'AUTH_REQUIRED'),
+    );
+    expect(await tracked.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('drops input from observers', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const writer = await attachWith(await issueTicket(terminalId, { mode: 'write' }));
+    await readyWriter(writer);
+
+    const observer = await attachWith(await issueTicket(terminalId, { mode: 'observe' }));
+    await waitUntil(() =>
+      observer.frames.some((frame) => frame.type === 'ready' && frame['writer'] === false),
+    );
+
+    // If this wrongly reached the session, its echo would appear in the
+    // output every attached client sees.
+    sendBinary(observer, 'echo WD-OBSERVER-LEAK\n');
+    await waitUntil(() =>
+      observer.frames.some((frame) => frame.type === 'error' && frame['code'] === 'FORBIDDEN'),
+    );
+
+    sendBinary(writer, 'echo wd-writer-marker\n');
+    await waitUntil(() => writer.output().includes('wd-writer-marker'));
+
+    expect(writer.output().includes('WD-OBSERVER-LEAK')).toBe(false);
+    expect(observer.output().includes('WD-OBSERVER-LEAK')).toBe(false);
+  }, 30_000);
+
+  it('refuses a second writer without takeover (WRITER_CONFLICT, 1008)', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const first = await attachWith(await issueTicket(terminalId));
+    await readyWriter(first);
+
+    const second = await attachWith(await issueTicket(terminalId));
+    await waitUntil(() =>
+      second.frames.some((frame) => frame.type === 'error' && frame['code'] === 'WRITER_CONFLICT'),
+    );
+    expect(await second.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('takeover revokes the prior writer and ignores its input afterwards', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const prior = await attachWith(await issueTicket(terminalId));
+    await readyWriter(prior);
+    sendBinary(prior, 'echo wd-pre-takeover\n');
+    await waitUntil(() => prior.output().includes('wd-pre-takeover'));
+
+    const taker = await attachWith(await issueTicket(terminalId, { takeover: true }));
+    await readyWriter(taker);
+    await waitUntil(() => prior.frames.some((frame) => frame.type === 'writer-revoked'));
+
+    // The revoked writer's keys must never reach the session again.
+    sendBinary(prior, 'echo WD-REVOKED-IGNORED\n');
+    sendBinary(taker, 'echo wd-after-takeover\n');
+    await waitUntil(() => taker.output().includes('wd-after-takeover'));
+
+    expect(prior.output().includes('WD-REVOKED-IGNORED')).toBe(false);
+    expect(taker.output().includes('WD-REVOKED-IGNORED')).toBe(false);
+  }, 30_000);
+
+  it('applies resize control frames to the session grid', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const tracked = await attachWith(await issueTicket(terminalId));
+    await readyWriter(tracked);
+
+    tracked.socket.send(JSON.stringify({ type: 'resize', cols: 101, rows: 33 }));
+    await waitUntil(async () => (await sessionGrid(terminalId)) === '101x33', 10_000);
+  }, 30_000);
+
+  it('keeps the tmux session alive after the WS closes', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const tracked = await attachWith(await issueTicket(terminalId));
+    await readyWriter(tracked);
+    sendBinary(tracked, 'echo wd-still-alive\n');
+    await waitUntil(() => tracked.output().includes('wd-still-alive'));
+
+    tracked.socket.close(1000);
+    await tracked.closeCode();
+    // The pty attachment process is gone; the tmux session is not.
+    expect(await hasSessionDirect(terminalId)).toBe(true);
+    expect(await listSessionsDirect()).toEqual([tmuxSessionName(terminalId)]);
+  }, 30_000);
+
+  it('reattaches to the same session with no duplicate shell', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+
+    const first = await attachWith(await issueTicket(terminalId));
+    await readyWriter(first);
+    sendBinary(first, 'echo wd-first-session\n');
+    await waitUntil(() => first.output().includes('wd-first-session'));
+    first.socket.close(1000);
+    await first.closeCode();
+
+    // "Backend restart": a brand-new attachment must reattach to the very
+    // same tmux session, not spawn a second shell.
+    const second = await attachWith(await issueTicket(terminalId));
+    await readyWriter(second);
+    sendBinary(second, 'echo wd-second-session\n');
+    await waitUntil(() => second.output().includes('wd-second-session'));
+
+    expect(await listSessionsDirect()).toEqual([tmuxSessionName(terminalId)]);
+  }, 30_000);
+});

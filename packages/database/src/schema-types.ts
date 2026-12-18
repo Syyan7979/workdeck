@@ -4,6 +4,7 @@
 import type { InferInsertModel, InferSelectModel } from 'drizzle-orm';
 import type {
   activity,
+  appConfig,
   artifactRoots,
   artifacts,
   hosts,
@@ -14,6 +15,9 @@ import type {
   terminals,
   worktrees,
 } from './schema.js';
+
+export type AppConfigEntry = InferSelectModel<typeof appConfig>;
+export type NewAppConfigEntry = InferInsertModel<typeof appConfig>;
 
 export type Host = InferSelectModel<typeof hosts>;
 export type NewHost = InferInsertModel<typeof hosts>;

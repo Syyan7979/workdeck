@@ -1,24 +1,60 @@
+/**
+ * Fastify application factory.
+ *
+ * Boot order: error handler → SQLite bootstrap (migrations + local host row)
+ * → cookie → auth (session/CSRF/rate-limit hooks at root scope) → domain
+ * plugins (hosts, projects, terminal REST). The terminal byte-stream WSS
+ * plugin attaches separately (G1 tmux manager).
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyLoggerOptions } from 'fastify';
 import cookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import { WORKDECK_API_VERSION } from '@workdeck/shared';
+import { resolveDbPath } from '@workdeck/database';
+import { globalErrorHandler } from './errors.js';
+import { bootstrapDatabase } from './db.js';
+import { authPlugin, type AuthPluginOptions } from './plugins/auth.js';
+import { hostsPlugin } from './plugins/hosts.js';
+import { projectsPlugin } from './plugins/projects.js';
+import { terminalsPlugin } from './plugins/terminals.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
+  /** SQLite file; defaults to WORKDECK_DB_PATH / ${WORKDECK_DATA_DIR}/workdeck.sqlite. */
+  dbPath?: string;
+  /** Session cookie HMAC secret; defaults to WORKDECK_SESSION_SECRET. */
+  sessionSecret?: string;
+  /** First-run bootstrap password; defaults to WORKDECK_INITIAL_PASSWORD. */
+  initialPassword?: string;
 }
 
-// The only real endpoint in G0: an honest health check. All domain routes
-// (auth, hosts, projects, terminals, git, activity, artifacts) arrive with
-// their gates — see src/plugins/.
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
     logger:
       options.logger !== undefined ? options.logger : { level: process.env['WORKDECK_LOG_LEVEL'] ?? 'info' },
   });
 
+  app.setErrorHandler(globalErrorHandler);
+
+  // DB bootstrap: migrations first, then the persistent local host row.
+  const database = bootstrapDatabase(options.dbPath ?? resolveDbPath());
+  app.addHook('onClose', async () => {
+    database.sqlite.close();
+  });
+
   await app.register(cookie);
+
+  const authOptions: AuthPluginOptions = {
+    ...database,
+    sessionSecret: options.sessionSecret ?? process.env['WORKDECK_SESSION_SECRET'] ?? '',
+    initialPassword: options.initialPassword ?? process.env['WORKDECK_INITIAL_PASSWORD'],
+  };
+  await app.register(authPlugin, authOptions);
+  await app.register(hostsPlugin, database);
+  await app.register(projectsPlugin, database);
+  await app.register(terminalsPlugin, database);
 
   app.get(`/api/${WORKDECK_API_VERSION}/health`, async () => ({
     status: 'ok',

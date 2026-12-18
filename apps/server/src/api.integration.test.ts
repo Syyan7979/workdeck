@@ -1,0 +1,673 @@
+/**
+ * G1 integration tests: real Fastify instances (fastify.inject) against a
+ * temporary WORKDECK_DATA_DIR/SQLite database — no mocks, no fake signals.
+ *
+ * Covered: password bootstrap + login flow, wrong-password 401, session
+ * roundtrip, tampered cookie, logout, central CSRF enforcement on POST,
+ * hosts list, project create validation (valid/missing/relative/realpath),
+ * terminal create scope (root/shell happy path, auto/custom/claude/opencode
+ * rejected 422) and per-ID authorization (404 on random ids, cross-project
+ * terminal → TERMINAL_NOT_FOUND, anonymous access → 401).
+ */
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { FastifyInstance } from 'fastify';
+import type { LightMyRequestResponse } from 'fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from './app.js';
+import type { ErrorBody, Host, Project, Terminal } from '@workdeck/shared';
+
+const execFileAsync = promisify(execFile);
+
+const TEMP_ROOT = '/tmp/opencode';
+fs.mkdirSync(TEMP_ROOT, { recursive: true });
+
+const SESSION_SECRET = 'integration-test-session-secret-0123456789';
+const INITIAL_PASSWORD = 'correct horse battery staple';
+const WRONG_PASSWORD = 'definitely not the password';
+
+interface TestApp {
+  app: FastifyInstance;
+  dir: string;
+  dbPath: string;
+}
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(TEMP_ROOT, prefix));
+}
+
+async function buildApp(options: { dbPath?: string } = {}): Promise<TestApp> {
+  const dir = makeTempDir('workdeck-server-');
+  const dbPath = options.dbPath ?? path.join(dir, 'workdeck.sqlite');
+  const app = await createApp({
+    logger: false,
+    dbPath,
+    sessionSecret: SESSION_SECRET,
+    initialPassword: INITIAL_PASSWORD,
+  });
+  return { app, dir, dbPath };
+}
+
+function cleanupTestDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/** Minimal cookie jar over light-my-request responses. */
+class CookieJar {
+  private readonly cookies = new Map<string, string>();
+
+  absorb(response: LightMyRequestResponse): void {
+    for (const cookie of response.cookies) {
+      this.cookies.set(cookie.name, cookie.value);
+    }
+  }
+
+  header(): string {
+    return [...this.cookies.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+  }
+
+  get(name: string): string | undefined {
+    return this.cookies.get(name);
+  }
+}
+
+interface AuthedSession {
+  jar: CookieJar;
+  userId: string;
+  csrfToken: string;
+}
+
+async function login(app: FastifyInstance, password: string): Promise<LightMyRequestResponse> {
+  return app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { password } });
+}
+
+/** Login + GET /auth/session → cookie jar with session and CSRF token. */
+async function openSession(app: FastifyInstance, password = INITIAL_PASSWORD): Promise<AuthedSession> {
+  const loginResponse = await login(app, password);
+  expect(loginResponse.statusCode).toBe(200);
+  const jar = new CookieJar();
+  jar.absorb(loginResponse);
+  const sessionResponse = await app.inject({
+    method: 'GET',
+    url: '/api/v1/auth/session',
+    headers: { cookie: jar.header() },
+  });
+  expect(sessionResponse.statusCode).toBe(200);
+  jar.absorb(sessionResponse);
+  const body = sessionResponse.json() as { userId: string; csrfToken: string };
+  return { jar, userId: body.userId, csrfToken: body.csrfToken };
+}
+
+function authHeaders(session: AuthedSession, options: { csrf?: boolean } = {}): Record<string, string> {
+  return {
+    cookie: session.jar.header(),
+    ...(options.csrf === false ? {} : { 'x-csrf-token': session.csrfToken }),
+  };
+}
+
+function expectErrorBody(response: LightMyRequestResponse, status: number, code: string): ErrorBody {
+  expect(response.statusCode).toBe(status);
+  const body = response.json() as ErrorBody;
+  expect(body.error.code).toBe(code);
+  expect(body.error.message).toBeTypeOf('string');
+  expect(body.error.message.length).toBeGreaterThan(0);
+  expect(body.error.requestId).toBeTypeOf('string');
+  expect(body.error.retryable).toBeTypeOf('boolean');
+  return body;
+}
+
+/** First host of a hosts list (the G1 local host). */
+function firstHost(response: LightMyRequestResponse): Host {
+  const hosts = response.json() as Host[];
+  const first = hosts[0];
+  if (first === undefined) {
+    throw new Error('expected the local host to be listed');
+  }
+  return first;
+}
+
+// ---------------------------------------------------------------------------
+// Auth: bootstrap, login, session, logout, CSRF
+// ---------------------------------------------------------------------------
+
+describe('auth: bootstrap, login, session, logout and CSRF', () => {
+  let test: TestApp;
+
+  beforeAll(async () => {
+    test = await buildApp();
+  });
+
+  afterAll(async () => {
+    await test.app.close();
+    cleanupTestDir(test.dir);
+  });
+
+  it('rejects anonymous access to protected resources with 401 AUTH_REQUIRED', async () => {
+    const response = await test.app.inject({ method: 'GET', url: '/api/v1/projects' });
+    expectErrorBody(response, 401, 'AUTH_REQUIRED');
+  });
+
+  it('rejects a wrong bootstrap password without consuming the bootstrap', async () => {
+    const response = await login(test.app, WRONG_PASSWORD);
+    const body = expectErrorBody(response, 401, 'AUTH_REQUIRED');
+    // Generic message: never echoes or hints at the initial password.
+    expect(body.error.message).not.toContain(INITIAL_PASSWORD);
+    expect(response.cookies.some((cookie) => cookie.name === 'wd_session')).toBe(false);
+
+    // The bootstrap is still pending: the correct password must still work.
+    const retry = await login(test.app, INITIAL_PASSWORD);
+    expect(retry.statusCode).toBe(200);
+  });
+
+  it('bootstraps with the initial password and issues a session cookie', async () => {
+    const jar = new CookieJar();
+    const loginResponse = await login(test.app, INITIAL_PASSWORD);
+    expect(loginResponse.statusCode).toBe(200);
+    jar.absorb(loginResponse);
+
+    const setCookie = loginResponse.headers['set-cookie'] ?? '';
+    expect(setCookie).toContain('wd_session=');
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Lax');
+
+    const sessionResponse = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/session',
+      headers: { cookie: jar.header() },
+    });
+    expect(sessionResponse.statusCode).toBe(200);
+    const body = sessionResponse.json() as { userId: string; csrfToken: string };
+    expect(body.userId).toBeTypeOf('string');
+    expect(body.userId.length).toBeGreaterThan(0);
+    expect(body.csrfToken).toBeTypeOf('string');
+    expect(body.csrfToken.length).toBeGreaterThan(0);
+  });
+
+  it('verifies against the stored argon2 hash after a restart', async () => {
+    // Second app instance over the same database file = persisted state.
+    const restart = await buildApp({ dbPath: test.dbPath });
+    try {
+      const again = await login(restart.app, INITIAL_PASSWORD);
+      expect(again.statusCode).toBe(200);
+      const wrong = await login(restart.app, WRONG_PASSWORD);
+      expectErrorBody(wrong, 401, 'AUTH_REQUIRED');
+    } finally {
+      await restart.app.close();
+      cleanupTestDir(restart.dir);
+    }
+  });
+
+  it('rejects a tampered session cookie and requires a session for GET /auth/session', async () => {
+    const anonymous = await test.app.inject({ method: 'GET', url: '/api/v1/auth/session' });
+    expectErrorBody(anonymous, 401, 'AUTH_REQUIRED');
+
+    const jar = new CookieJar();
+    jar.absorb(await login(test.app, INITIAL_PASSWORD));
+    const value = jar.get('wd_session');
+    expect(value).toBeDefined();
+    const forged = `${(value as string).slice(0, -4)}dead`;
+    const tampered = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/session',
+      headers: { cookie: `wd_session=${forged}` },
+    });
+    expectErrorBody(tampered, 401, 'AUTH_REQUIRED');
+  });
+
+  it('logs out, clears the cookie and ends the session', async () => {
+    const session = await openSession(test.app);
+    const logout = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: authHeaders(session),
+    });
+    expect(logout.statusCode).toBe(204);
+    // The cookie is cleared by Set-Cookie deletion; a client honoring it (as
+    // a browser does) drops the session cookie and is anonymous again.
+    expect(String(logout.headers['set-cookie'] ?? '')).toContain('wd_session=');
+    session.jar.absorb(logout);
+
+    const after = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/session',
+      headers: { cookie: session.jar.header() },
+    });
+    expectErrorBody(after, 401, 'AUTH_REQUIRED');
+  });
+
+  it('requires the CSRF header on state-changing requests with a session', async () => {
+    const session = await openSession(test.app);
+    const rootDir = makeTempDir('workdeck-csrf-root-');
+
+    const missing = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: authHeaders(session, { csrf: false }),
+      payload: { name: 'NoToken', connectionId: 'any', rootPath: rootDir },
+    });
+    expectErrorBody(missing, 403, 'FORBIDDEN');
+
+    const wrong = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: { ...authHeaders(session, { csrf: false }), 'x-csrf-token': 'forged-token' },
+      payload: { name: 'WrongToken', connectionId: 'any', rootPath: rootDir },
+    });
+    expectErrorBody(wrong, 403, 'FORBIDDEN');
+
+    // With the correct double-submit pair the request reaches the handler.
+    const hosts = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    const hostId = firstHost(hosts).id;
+    const valid = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: authHeaders(session),
+      payload: { name: 'CsrfOk', connectionId: hostId, rootPath: rootDir },
+    });
+    expect(valid.statusCode).toBe(201);
+    cleanupTestDir(rootDir);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hosts
+// ---------------------------------------------------------------------------
+
+describe('hosts: the persistent local host', () => {
+  let test: TestApp;
+  let session: AuthedSession;
+
+  beforeAll(async () => {
+    test = await buildApp();
+    session = await openSession(test.app);
+  });
+
+  afterAll(async () => {
+    await test.app.close();
+    cleanupTestDir(test.dir);
+  });
+
+  it('lists the local host as connected', async () => {
+    const response = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(response.statusCode).toBe(200);
+    const hosts = response.json() as Host[];
+    expect(hosts).toHaveLength(1);
+    const local = firstHost(response);
+    expect(local).toMatchObject({
+      kind: 'local',
+      label: 'Local machine',
+      connection: 'connected',
+    });
+    expect(local.id).toBeTypeOf('string');
+    expect(local.hostname).toBeTypeOf('string');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+describe('projects: create, validate, search and fetch', () => {
+  let test: TestApp;
+  let session: AuthedSession;
+  let plainDir: string;
+  let repoDir: string;
+
+  async function createProject(
+    name: string,
+    rootPath: string,
+    connectionId?: string,
+  ): Promise<LightMyRequestResponse> {
+    return test.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: authHeaders(session),
+      payload: { name, connectionId: connectionId ?? discoveredHostId, rootPath },
+    });
+  }
+
+  let discoveredHostId = '';
+
+  beforeAll(async () => {
+    test = await buildApp();
+    session = await openSession(test.app);
+    plainDir = makeTempDir('workdeck-plain-');
+    repoDir = makeTempDir('workdeck-repo-');
+
+    const hostsResponse = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    discoveredHostId = firstHost(hostsResponse).id;
+
+    // A real git repository with a real commit for the git probe.
+    await execFileAsync('git', ['init'], { cwd: repoDir });
+    await execFileAsync(
+      'git',
+      ['-c', 'user.email=workdeck@test', '-c', 'user.name=Workdeck Test', 'commit', '--allow-empty', '-m', 'initial'],
+      { cwd: repoDir },
+    );
+  });
+
+  afterAll(async () => {
+    await test.app.close();
+    cleanupTestDir(test.dir);
+    cleanupTestDir(plainDir);
+    cleanupTestDir(repoDir);
+  });
+
+  it('creates a project with the canonical realpath of its root', async () => {
+    // Symlink indirection must be resolved, not stored.
+    const realSub = path.join(plainDir, 'real-subdir');
+    fs.mkdirSync(realSub);
+    const linkPath = path.join(plainDir, 'link-to-real');
+    fs.symlinkSync(realSub, linkPath);
+
+    const response = await createProject('Linked', linkPath);
+    expect(response.statusCode).toBe(201);
+    const project = response.json() as Project;
+    expect(project.rootPath).toBe(realSub);
+    expect(project.name).toBe('Linked');
+    expect(project.id).toBeTypeOf('string');
+    expect(project.selectedTerminalId).toBeNull();
+    expect(project.terminalCount).toBe(0);
+    expect(project.unreadCount).toBe(0);
+    expect(project.workingCount).toBe(0);
+    expect(project.attentionCount).toBe(0);
+    expect(project.lastOpenedAt).toBeNull();
+    expect(project.host.kind).toBe('local');
+  });
+
+  it('reports real git info for a repository root', async () => {
+    const response = await createProject('Repo', repoDir);
+    expect(response.statusCode).toBe(201);
+    const project = response.json() as Project;
+    expect(project.git.available).toBe(true);
+    expect(project.git.isRepo).toBe(true);
+    expect(project.git.currentBranch).toBeTypeOf('string');
+    expect(project.git.head).toMatch(/^[0-9a-f]{40}$/);
+    expect(project.git.worktreeEnabled).toBe(false);
+    expect(project.git.reason).toBeTypeOf('string');
+  });
+
+  it('reports git.available=true, isRepo=false for a plain directory', async () => {
+    const response = await createProject('Plain', plainDir);
+    expect(response.statusCode).toBe(201);
+    const project = response.json() as Project;
+    expect(project.git.isRepo).toBe(false);
+    expect(project.git.currentBranch).toBeNull();
+    expect(project.git.head).toBeNull();
+  });
+
+  it('rejects a missing rootPath with 400 INVALID_PATH', async () => {
+    const response = await createProject('Ghost', path.join(plainDir, 'does-not-exist'));
+    expectErrorBody(response, 400, 'INVALID_PATH');
+  });
+
+  it('rejects a relative rootPath with 400 INVALID_PATH', async () => {
+    const response = await createProject('Relative', 'some/relative/path');
+    expectErrorBody(response, 400, 'INVALID_PATH');
+  });
+
+  it('rejects a rootPath that is not a directory with 400 INVALID_PATH', async () => {
+    const filePath = path.join(plainDir, 'a-file.txt');
+    fs.writeFileSync(filePath, 'not a directory');
+    const response = await createProject('FileRoot', filePath);
+    expectErrorBody(response, 400, 'INVALID_PATH');
+  });
+
+  it('rejects an invalid body with 400 VALIDATION_ERROR', async () => {
+    const response = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      headers: authHeaders(session),
+      payload: { connectionId: discoveredHostId, rootPath: plainDir },
+    });
+    const body = expectErrorBody(response, 400, 'VALIDATION_ERROR');
+    expect(body.error.field).toContain('name');
+  });
+
+  it('rejects a connectionId that is not the local host', async () => {
+    const response = await createProject('Remote-ish', plainDir, '00000000-0000-4000-8000-000000000000');
+    expectErrorBody(response, 400, 'VALIDATION_ERROR');
+  });
+
+  it('searches projects by name, rootPath and host label', async () => {
+    const all = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/projects',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(all.statusCode).toBe(200);
+    const projects = all.json() as Project[];
+    expect(projects.map((p) => p.name)).toContain('Repo');
+
+    const found = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/projects?q=repo',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(found.statusCode).toBe(200);
+    expect((found.json() as Project[]).map((p) => p.name)).toContain('Repo');
+
+    const none = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/projects?q=no-such-project-anywhere',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(none.statusCode).toBe(200);
+    expect(none.json()).toEqual([]);
+  });
+
+  it('fetches a project with its terminals and 404s on random ids', async () => {
+    const created = (await (await createProject('FetchMe', plainDir)).json()) as Project;
+    const response = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${created.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { project: Project; terminals: Terminal[] };
+    expect(body.project.id).toBe(created.id);
+    expect(body.project.terminalCount).toBe(0);
+    expect(body.terminals).toEqual([]);
+
+    const missing = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/projects/11111111-2222-4333-8444-555555555555',
+      headers: { cookie: session.jar.header() },
+    });
+    expectErrorBody(missing, 404, 'PROJECT_NOT_FOUND');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Terminals
+// ---------------------------------------------------------------------------
+
+describe('terminals: G1 root/shell scope and per-ID authorization', () => {
+  let test: TestApp;
+  let session: AuthedSession;
+  let projectA: Project;
+  let projectB: Project;
+  let rootDir: string;
+
+  const createTerminal = (
+    projectId: string,
+    payload: object,
+  ): Promise<LightMyRequestResponse> =>
+    test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/terminals`,
+      headers: authHeaders(session),
+      payload,
+    });
+
+  const rootShellBody = (name: string): object => ({
+    name,
+    directory: { mode: 'root' },
+    launch: { runtime: 'shell' },
+  });
+
+  beforeAll(async () => {
+    test = await buildApp();
+    session = await openSession(test.app);
+    rootDir = makeTempDir('workdeck-terminal-root-');
+
+    const hostsResponse = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    const hostId = firstHost(hostsResponse).id;
+
+    const createProject = async (name: string): Promise<Project> => {
+      const response = await test.app.inject({
+        method: 'POST',
+        url: '/api/v1/projects',
+        headers: authHeaders(session),
+        payload: { name, connectionId: hostId, rootPath: rootDir },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json() as Project;
+    };
+    projectA = await createProject('Alpha');
+    projectB = await createProject('Beta');
+  });
+
+  afterAll(async () => {
+    await test.app.close();
+    cleanupTestDir(test.dir);
+    cleanupTestDir(rootDir);
+  });
+
+  it('creates a root/shell terminal row without spawning a process', async () => {
+    const response = await createTerminal(projectA.id, rootShellBody('Main shell'));
+    expect(response.statusCode).toBe(201);
+    const terminal = response.json() as Terminal;
+    expect(terminal.projectId).toBe(projectA.id);
+    expect(terminal.name).toBe('Main shell');
+    expect(terminal.directoryMode).toBe('root');
+    expect(terminal.cwd).toBe(projectA.rootPath);
+    expect(terminal.runtime).toBe('shell');
+    expect(terminal.fontPx).toBe(14);
+    expect(terminal.transport).toBe('unknown');
+    expect(terminal.process).toBe('starting');
+    expect(terminal.activity).toBe('unknown');
+    expect(terminal.unreadCount).toBe(0);
+    expect(terminal.branch).toBeNull();
+    expect(terminal.baseRef).toBeNull();
+    expect(terminal.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(terminal.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it('fetches the terminal scoped to its project', async () => {
+    const created = (await (await createTerminal(projectA.id, rootShellBody('Fetch shell'))).json()) as Terminal;
+    const response = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA.id}/terminals/${created.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(response.statusCode).toBe(200);
+    const terminal = response.json() as Terminal;
+    expect(terminal.id).toBe(created.id);
+    expect(terminal.name).toBe('Fetch shell');
+  });
+
+  it('includes the terminal in the project detail list', async () => {
+    const response = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { project: Project; terminals: Terminal[] };
+    expect(body.project.terminalCount).toBeGreaterThanOrEqual(2);
+    expect(body.terminals.map((t) => t.name)).toContain('Main shell');
+  });
+
+  it('rejects directory mode auto with an honest 422', async () => {
+    const response = await createTerminal(projectA.id, {
+      name: 'Auto terminal',
+      directory: { mode: 'auto', branch: 'workdeck/props', planId: 'opaque-plan' },
+      launch: { runtime: 'shell' },
+    });
+    const body = expectErrorBody(response, 422, 'VALIDATION_ERROR');
+    expect(body.error.message).toContain('not supported in this gate');
+  });
+
+  it('rejects directory mode custom with an honest 422', async () => {
+    const response = await createTerminal(projectA.id, {
+      name: 'Custom dir',
+      directory: { mode: 'custom', path: '/tmp' },
+      launch: { runtime: 'shell' },
+    });
+    expectErrorBody(response, 422, 'VALIDATION_ERROR');
+  });
+
+  it('rejects runtime claude and opencode with an honest 422', async () => {
+    const claude = await createTerminal(projectA.id, {
+      name: 'Claude terminal',
+      directory: { mode: 'root' },
+      launch: { runtime: 'claude' },
+    });
+    expectErrorBody(claude, 422, 'VALIDATION_ERROR');
+
+    const opencode = await createTerminal(projectA.id, {
+      name: 'OpenCode terminal',
+      directory: { mode: 'root' },
+      launch: { runtime: 'opencode' },
+    });
+    expectErrorBody(opencode, 422, 'VALIDATION_ERROR');
+  });
+
+  it('rejects a custom command runtime with an honest 422', async () => {
+    const response = await createTerminal(projectA.id, {
+      name: 'Custom run',
+      directory: { mode: 'root' },
+      launch: { runtime: 'custom', command: 'npm run dev' },
+    });
+    expectErrorBody(response, 422, 'VALIDATION_ERROR');
+  });
+
+  it('rejects an empty name with 400 VALIDATION_ERROR', async () => {
+    const response = await createTerminal(projectA.id, rootShellBody(''));
+    const body = expectErrorBody(response, 400, 'VALIDATION_ERROR');
+    expect(body.error.message).toContain('Invalid terminal request body');
+  });
+
+  it('404s on a random project id', async () => {
+    const response = await createTerminal('99999999-8888-4777-a666-555555555555', rootShellBody('Ghost'));
+    expectErrorBody(response, 404, 'PROJECT_NOT_FOUND');
+  });
+
+  it('treats another project’s terminal as TERMINAL_NOT_FOUND', async () => {
+    const foreign = (await (await createTerminal(projectB.id, rootShellBody('Beta shell'))).json()) as Terminal;
+    expect(foreign.projectId).toBe(projectB.id);
+
+    const response = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA.id}/terminals/${foreign.id}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expectErrorBody(response, 404, 'TERMINAL_NOT_FOUND');
+
+    const randomTerminal = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA.id}/terminals/12345678-1234-4123-8123-123456789012`,
+      headers: { cookie: session.jar.header() },
+    });
+    expectErrorBody(randomTerminal, 404, 'TERMINAL_NOT_FOUND');
+  });
+});

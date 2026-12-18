@@ -15,6 +15,7 @@ const T0 = '2026-12-19T00:00:00.000Z';
 const T1 = '2026-12-19T01:00:00.000Z';
 
 const EXPECTED_TABLES = [
+  'app_config',
   'hosts',
   'projects',
   'terminals',
@@ -138,7 +139,7 @@ function insertArtifact(
 }
 
 describe('schema migration', () => {
-  it('creates all ten tables', () => {
+  it('creates all eleven tables', () => {
     const { sqlite } = openMigratedDb();
     const rows = sqlite
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -147,6 +148,27 @@ describe('schema migration', () => {
     for (const table of EXPECTED_TABLES) {
       expect(names).toContain(table);
     }
+  });
+
+  it('enforces the app_config primary key and NOT NULL value', () => {
+    const { sqlite } = openMigratedDb();
+    sqlite
+      .prepare(
+        `INSERT INTO app_config (key, value, updated_at) VALUES ('user.password_hash', 'x', ?)`,
+      )
+      .run(T0);
+    expect(() =>
+      sqlite
+        .prepare(
+          `INSERT INTO app_config (key, value, updated_at) VALUES ('user.password_hash', 'y', ?)`,
+        )
+        .run(T1),
+    ).toThrow(/UNIQUE constraint failed: app_config\.key/);
+    expect(() =>
+      sqlite
+        .prepare(`INSERT INTO app_config (key, value, updated_at) VALUES ('k', NULL, ?)`)
+        .run(T0),
+    ).toThrow(/NOT NULL constraint failed: app_config\.value/);
   });
 
   it('applies schema defaults', () => {

@@ -1,12 +1,21 @@
 // Drizzle schema for Workdeck — the complete logical schema specified in
-// docs/ARCHITECTURE.md § Persistence (hosts, projects, terminals, worktrees,
-// activity, preferences, push_subscriptions, operations, artifact_roots,
-// artifacts) with indexes, NOT NULL and constraints.
+// docs/ARCHITECTURE.md § Persistence (app_config, hosts, projects, terminals,
+// worktrees, activity, preferences, push_subscriptions, operations,
+// artifact_roots, artifacts) with indexes, NOT NULL and constraints.
 //
 // Conventions: snake_case column names, opaque UUID text primary keys,
 // ISO-8601 UTC text timestamps, 0/1 integers for booleans, better-sqlite3.
 import { sql } from 'drizzle-orm';
 import { check, index, integer, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core';
+
+// Single-row-per-key server configuration store (e.g. the argon2 password
+// hash for the single-user login, the stable user id). Values are opaque
+// strings owned by the server; secrets never travel to the browser.
+export const appConfig = sqliteTable('app_config', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
 
 export const hosts = sqliteTable(
   'hosts',

@@ -11,11 +11,16 @@
   },
   "dependencies": {
     "@fastify/cookie": "catalog:",
+    "@fastify/csrf-protection": "catalog:",
+    "@fastify/rate-limit": "catalog:",
     "@fastify/static": "catalog:",
+    "@workdeck/database": "workspace:*",
     "@workdeck/shared": "workspace:*",
     "argon2": "catalog:",
     "dotenv": "catalog:",
+    "drizzle-orm": "catalog:",
     "fastify": "catalog:",
+    "fastify-plugin": "catalog:",
     "pino": "catalog:"
   },
   "devDependencies": {

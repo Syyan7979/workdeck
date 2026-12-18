@@ -1,0 +1,28 @@
+{
+  "name": "workdeck",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "lint": "eslint .",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --if-present test",
+    "dev:server": "pnpm --filter @workdeck/shared build && pnpm --filter @workdeck/server dev",
+    "dev:web": "pnpm --filter @workdeck/web dev",
+    "db:generate": "pnpm --filter @workdeck/database generate",
+    "db:migrate": "pnpm --filter @workdeck/database migrate",
+    "test:visual": "playwright test --config tests/visual/playwright.config.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "catalog:",
+    "@playwright/test": "catalog:",
+    "eslint": "catalog:",
+    "prettier": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:"
+  }
+}

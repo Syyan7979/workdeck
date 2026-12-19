@@ -256,7 +256,10 @@ export default function NewSessionWizard() {
       return;
     }
     if (wizard.step === 1) {
-      // Local is preselected and selectable; SSH is disabled until G3.
+      if (wizard.kind === 'ssh') {
+        setError('SSH setup requires completing connection verification first.');
+        return;
+      }
       goToStep(2);
       return;
     }
@@ -396,14 +399,14 @@ export default function NewSessionWizard() {
               </div>
               <span className="radio" />
             </div>
-            <div className="option unavailable" aria-disabled="true">
+            <button type="button" className={wizard.kind === 'ssh' ? 'option chosen' : 'option'} onClick={() => { patchWizard({ kind: 'ssh', gitProbe: null }); setError(null); }}>
               <Icon name="server" />
               <div className="grow">
                 <strong>Remote SSH</strong>
-                <div className="hint">Connect to a remote development machine. SSH hosts arrive in G3.</div>
+                  <div className="hint">Connect to a remote development machine.</div>
               </div>
               <span className="radio" />
-            </div>
+            </button>
           </div>
         </>
       )}

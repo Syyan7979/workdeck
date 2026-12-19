@@ -10,8 +10,9 @@
  * terminal; no fabricated success, no double submit.
  */
 import { useState } from 'react';
-import type { Project, Terminal } from '@workdeck/shared';
+import type { CreateTerminalBody, Project, Terminal } from '@workdeck/shared';
 import { ApiError } from '../../api/client';
+import { fetchBranches, planWorktree, type WorktreePlan } from '../../api/client';
 import { useCreateTerminal, useDirectories, useUpdateProject, type DirectoryEntry } from '../../api/hooks';
 import Icon from '../../components/Icon';
 import ModalShell from '../../components/ModalShell';
@@ -33,11 +34,19 @@ function parentPath(path: string): string {
 
 export default function NewTerminalModal({ project, onClose, onCreated }: NewTerminalModalProps) {
   const [name, setName] = useState('');
-  const [mode, setMode] = useState<'root' | 'custom'>('root');
+  const [mode, setMode] = useState<'root' | 'auto' | 'custom'>('root');
   const [customPath, setCustomPath] = useState('');
   const [browseOpen, setBrowseOpen] = useState(false);
   const [browseFolder, setBrowseFolder] = useState(project.rootPath);
   const [error, setError] = useState<string | null>(null);
+  const [runtime, setRuntime] = useState<'shell' | 'claude' | 'opencode' | 'custom'>('shell');
+  const [command, setCommand] = useState('');
+  const [branch, setBranch] = useState('');
+  const [branchTouched, setBranchTouched] = useState(false);
+  const [baseRef, setBaseRef] = useState(project.git.currentBranch ?? '');
+  const [branchSearch, setBranchSearch] = useState('');
+  const [plan, setPlan] = useState<WorktreePlan | null>(null);
+  const [confirmedPlan, setConfirmedPlan] = useState<string | null>(null);
 
   const createTerminal = useCreateTerminal();
   const updateProject = useUpdateProject();
@@ -46,6 +55,10 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   const directoriesListed: DirectoryEntry[] = listing?.entries.filter((entry) => entry.isDirectory) ?? [];
 
   const submitting = createTerminal.isPending || updateProject.isPending;
+  const generatedBranch = `workdeck/${(name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal')}`;
+  const branchValue = branchTouched ? branch : generatedBranch;
+  const [branches, setBranches] = useState<{ref:string;label:string}[]>([]);
+  useState(() => { void fetchBranches(project.id).then((result) => { setBranches(result.branches); if (result.currentBranch) setBaseRef(result.currentBranch); }).catch(() => undefined); });
 
   function openBrowse(): void {
     setBrowseFolder(customPath.trim().length > 0 ? customPath.trim() : project.rootPath);
@@ -71,12 +84,22 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
       }
     }
     try {
+      let directory: CreateTerminalBody['directory'];
+      if (mode === 'root') directory = { mode: 'root' };
+      else if (mode === 'custom') directory = { mode: 'custom', path: customPath.trim() };
+      else {
+        const nextPlan = await planWorktree(project.id, { name: trimmed, branch: branchValue, ...(baseRef ? { baseRef } : {}) });
+        if (plan === null || plan.planId !== nextPlan.planId || confirmedPlan !== nextPlan.planId) {
+          setPlan(nextPlan); setConfirmedPlan(null); setError('The worktree plan is ready. Review the actual path and confirm before creating.'); return;
+        }
+        directory = { mode: 'auto', branch: branchValue, ...(baseRef ? { baseRef } : {}), planId: nextPlan.planId };
+      }
       const terminal = await createTerminal.mutateAsync({
         projectId: project.id,
         body: {
           name: trimmed,
-          directory: mode === 'root' ? { mode: 'root' } : { mode: 'custom', path: customPath.trim() },
-          launch: { runtime: 'shell' },
+          directory,
+          launch: runtime === 'custom' ? { runtime, command } : { runtime },
         },
       });
       await updateProject.mutateAsync({ projectId: project.id, body: { selectedTerminalId: terminal.id } });
@@ -94,9 +117,9 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
     ? 'Unavailable: Git is not available on this host.'
     : !project.git.isRepo
       ? 'Unavailable: the session directory is not a Git repository.'
-      : !project.git.worktreeEnabled
-        ? 'Unavailable: this repository does not support worktrees.'
-        : 'Git worktree creation arrives in G3.';
+        : !project.git.worktreeEnabled
+          ? 'Unavailable: this repository does not support worktrees.'
+        : project.git.head === null ? 'Unavailable: repository has no commit (unborn HEAD).' : '';
 
   return (
     <ModalShell
@@ -154,16 +177,21 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
           </div>
           <span className="radio" />
         </button>
-        {/* Disabled per the roadmap: worktree creation is a G3 capability.
-            The reason reflects the project's REAL Git observation. */}
-        <div className="option unavailable" aria-disabled="true">
+        {project.git.worktreeEnabled ? <button type="button" className={mode === 'auto' ? 'option chosen' : 'option'} onClick={() => setMode('auto')}>
           <Icon name="branch" />
           <div className="grow">
             <strong>Automatic worktree</strong>
             <div className="hint">{autoReason}</div>
           </div>
           <span className="radio" />
-        </div>
+        </button> : <div className="option unavailable" aria-disabled="true"><Icon name="branch" /><div className="grow"><strong>Automatic worktree</strong><div className="hint">{autoReason || project.git.reason || 'Unavailable.'}</div></div></div>}
+        {mode === 'auto' && <div className="field">
+          <label htmlFor="wd-worktree-branch">Branch</label><input id="wd-worktree-branch" value={branchValue} onChange={e => { setBranch(e.target.value); setBranchTouched(true); setPlan(null); setConfirmedPlan(null); }} />
+          <button type="button" className="ghost" onClick={() => { setBranchTouched(false); setPlan(null); setConfirmedPlan(null); }}>Reset generated branch</button>
+          <label htmlFor="wd-worktree-base">Base branch</label><input id="wd-worktree-search" aria-label="Search branches" placeholder="Search branches" value={branchSearch} onChange={e => setBranchSearch(e.target.value)} /><select id="wd-worktree-base" value={baseRef} onChange={e => { setBaseRef(e.target.value); setPlan(null); setConfirmedPlan(null); }}><option value="">Select base</option>{branches.filter(b => `${b.label} ${b.ref}`.toLowerCase().includes(branchSearch.toLowerCase())).map(b => <option key={b.ref} value={b.ref}>{b.label}</option>)}</select>
+          <button type="button" onClick={() => void planWorktree(project.id, {name: name.trim(), branch: branchValue, ...(baseRef ? {baseRef} : {})}).then(p => { setPlan(p); setConfirmedPlan(null); setError(null); }).catch(e => setError(e instanceof Error ? e.message : 'Could not plan worktree.'))}>Preview worktree</button>
+          {plan && <div className="hint">Will {plan.action} {plan.branch} at {plan.canonicalPath}{plan.warning ? ` · ${plan.warning}` : ''} <button type="button" onClick={() => setConfirmedPlan(plan.planId)}>Confirm this plan</button></div>}
+        </div>}
         <button
           type="button"
           className={mode === 'custom' ? 'option chosen' : 'option'}
@@ -281,18 +309,18 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
           <button type="button" className="chosen">
             Default shell
           </button>
-          {/* Runtime launches beyond the default shell arrive in G3. */}
-          <button type="button" disabled title="Arrives in G3" aria-label="Claude Code (arrives in G3)">
+          <button type="button" className={runtime === 'claude' ? 'chosen' : ''} onClick={() => setRuntime('claude')} title="Availability is verified by the server at launch">
             Claude Code
           </button>
-          <button type="button" disabled title="Arrives in G3" aria-label="OpenCode (arrives in G3)">
+          <button type="button" className={runtime === 'opencode' ? 'chosen' : ''} onClick={() => setRuntime('opencode')}>
             OpenCode
           </button>
-          <button type="button" disabled title="Arrives in G3" aria-label="Custom command (arrives in G3)">
+          <button type="button" className={runtime === 'custom' ? 'chosen' : ''} onClick={() => setRuntime('custom')}>
             Custom command
           </button>
         </div>
-        <div className="hint">Claude Code, OpenCode and custom commands arrive in G3.</div>
+        {runtime === 'custom' && <div className="field"><label htmlFor="wd-custom-command">Command</label><input id="wd-custom-command" value={command} onChange={e => setCommand(e.target.value)} /></div>}
+        <div className="hint">Runtime availability is verified when the server starts the terminal; missing binaries are reported without substitution.</div>
       </div>
       {error !== null ? (
         <div className="error" role="alert">

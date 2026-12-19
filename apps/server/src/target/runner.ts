@@ -178,6 +178,8 @@ export function sshTargetArgs(
     '-o',
     `UserKnownHostsFile=${knownHostsPath(dataDir)}`,
     '-o',
+    'GlobalKnownHostsFile=/dev/null',
+    '-o',
     'StrictHostKeyChecking=yes',
     '-o',
     'ConnectTimeout=10',

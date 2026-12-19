@@ -99,7 +99,11 @@ describe('real SSH terminal stream', () => {
     return (response.json() as { ticket: string }).ticket;
   }
 
-  async function connect(token: string, origin?: string, cookie = session.jar.header()) {
+  async function connect(
+    token: string,
+    origin: string | null | undefined = wsUrl.replace(/^ws/, 'http').replace(/\/terminal-stream$/, ''),
+    cookie = session.jar.header(),
+  ) {
     const socket = new WebSocket(wsUrl, { headers: cookie ? { cookie } : {}, ...(origin ? { origin } : {}) });
     sockets.push(socket);
     const frames: Array<Record<string, unknown>> = [];

@@ -159,14 +159,16 @@ function track(socket: WebSocket): TrackedSocket {
 
 interface ConnectOptions {
   cookie?: string;
-  origin?: string;
+  origin?: string | null;
 }
 
 /** Open a real WS connection against the real listener. */
 async function openWs(options: ConnectOptions = {}): Promise<TrackedSocket> {
   const socket = new WebSocket(baseUrl, {
     headers: options.cookie === undefined ? {} : { cookie: options.cookie },
-    origin: options.origin,
+    origin: options.origin === undefined
+      ? baseUrl.replace(/^ws/, 'http').replace(/\/terminal-stream$/, '')
+      : options.origin ?? undefined,
   });
   sockets.push(socket);
   const tracked = track(socket);
@@ -333,6 +335,18 @@ describe('/terminal-stream', () => {
     const ticket = await issueTicket(terminalId);
     const tracked = await attachWith(ticket, { origin: 'http://evil.example' });
     expect(await tracked.closeCode()).toBe(1008);
+  }, 30_000);
+
+  it('rejects a missing Origin before consuming the ticket or creating a session', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+    const tracked = await attachWith(ticket, { origin: null });
+    expect(await tracked.closeCode()).toBe(1008);
+    expect(await hasSessionDirect(terminalId)).toBe(false);
+
+    const retry = await attachWith(ticket);
+    await readyWriter(retry);
+    expect(await hasSessionDirect(terminalId)).toBe(true);
   }, 30_000);
 
   it('rejects a non-attach first frame with 1008', async () => {

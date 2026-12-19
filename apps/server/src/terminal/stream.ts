@@ -135,21 +135,22 @@ async function handleConnection(
   request: FastifyRequest,
   manager: TmuxManager,
 ): Promise<void> {
-  // Strict Origin check: when the browser sends Origin it must be
-  // same-origin with the request Host; anything else is a policy failure.
+  // Strict Origin check: the browser must send a same-origin Origin.
   const origin = request.headers.origin;
-  if (typeof origin === 'string' && origin !== '') {
-    let originHost: string | null;
-    try {
-      originHost = new URL(origin).host.toLowerCase();
-    } catch {
-      originHost = null;
-    }
-    const host = (request.headers.host ?? '').toLowerCase();
-    if (originHost === null || host === '' || originHost !== host) {
-      socket.close(1008, 'origin not allowed');
-      return;
-    }
+  if (typeof origin !== 'string' || origin === '') {
+    socket.close(1008, 'origin not allowed');
+    return;
+  }
+  let originHost: string | null;
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    originHost = null;
+  }
+  const requestHost = (request.headers.host ?? '').toLowerCase();
+  if (originHost === null || requestHost === '' || originHost !== requestHost) {
+    socket.close(1008, 'origin not allowed');
+    return;
   }
 
   // Same stateless session cookie the REST API authenticates with.

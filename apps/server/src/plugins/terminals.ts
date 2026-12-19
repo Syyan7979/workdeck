@@ -172,8 +172,8 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
     const remoteMatch = state.branches.find((ref) => ref.kind === 'remote' && ref.label.endsWith(`/${body.branch}`));
     const branchRef = state.branches.find((ref) => ref.ref === localRef) ?? remoteMatch;
     const checkedOut = state.worktrees.find((worktree) => worktree.branch === localRef || (branchRef?.kind === 'remote' && worktree.branch === branchRef.ref));
-    let action: 'create' | 'reuse' = checkedOut ? 'reuse' : 'create';
-    let canonicalPath = checkedOut?.path ?? `${state.root}-worktrees/${slug(body.name)}`;
+    const action: 'create' | 'reuse' = checkedOut ? 'reuse' : 'create';
+    const canonicalPath = checkedOut?.path ?? `${state.root}-worktrees/${slug(body.name)}`;
     let baseCommit = branchRef?.commit ?? state.head;
     let selectedBaseRef: string | undefined;
     if (!branchRef && body.baseRef) {

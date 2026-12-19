@@ -226,7 +226,7 @@ it('sends sequential passphrase/password challenges ephemerally and creates SSH 
   expect(secret?.type).toBe('password');
   await setInputValue(secret!, 'private-passphrase');
   await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
-  await setInputValue(container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, 'private-password');
+  await setInputValue(container!.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, 'private-password');
   await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
   expect(container?.querySelector('.wizard-step.current')?.textContent).toContain('Directory');
   expect(wiz.fetchCalls[0]?.body).toMatchObject({kind:'ssh',authKind:'agent',hostname:'ssh.example.test'});
@@ -271,7 +271,7 @@ it('uses ready SSH draft browse and probe results and retains wizard fields when
   await click(primary());
   await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Accept fingerprint'))!);
   for (const value of ['passphrase-value', 'password-value']) {
-    await setInputValue(container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, value);
+    await setInputValue(container!.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, value);
     await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
   }
   await setInputValue(container?.querySelector<HTMLInputElement>('#wd-wizard-root') ?? document.createElement('input'), '/home/dev/proj');

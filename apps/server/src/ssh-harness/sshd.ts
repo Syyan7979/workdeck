@@ -132,6 +132,36 @@ function waitForPort(port: number, timeoutMs: number): Promise<void> {
   });
 }
 
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  const exited =
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  signalProcessGroup(child, 'SIGTERM');
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    exited,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 2_000);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  if (child.exitCode === null && child.signalCode === null) signalProcessGroup(child, 'SIGKILL');
+  // Reap the direct child before removing files it may still be using.
+  await exited;
+  // sshd can fork connection handlers; they share the harness-only process group.
+  signalProcessGroup(child, 'SIGKILL');
+}
+
 /** Start a genuine sshd. Rejects (never fakes) if it cannot run. */
 export async function startSshd(options: StartSshdOptions): Promise<SshdHarness> {
   assertSshdAvailable();
@@ -143,6 +173,8 @@ export async function startSshd(options: StartSshdOptions): Promise<SshdHarness>
   const passphrasePrivate = path.join(sandboxDir, 'id_passphrase');
   const authorizedKeysPath = path.join(sandboxDir, 'authorized_keys');
 
+  let child: ChildProcess | undefined;
+  try {
   await keygen(['-t', 'ed25519', '-N', '', '-f', hostKeyPath, '-q', '-C', 'workdeck-harness-host']);
   await keygen(['-t', 'ed25519', '-N', '', '-f', plainPrivate, '-q', '-C', 'workdeck-plain']);
   await keygen([
@@ -200,14 +232,14 @@ export async function startSshd(options: StartSshdOptions): Promise<SshdHarness>
   );
 
   const port = await freePort();
-  const child: ChildProcess = spawn(SSHD_BINARY, [
+  child = spawn(SSHD_BINARY, [
     '-D',
     '-e',
     '-f',
     configPath,
     '-p',
     String(port),
-  ]);
+  ], { detached: true });
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer) => {
     stderr += chunk.toString('utf8');
@@ -216,7 +248,7 @@ export async function startSshd(options: StartSshdOptions): Promise<SshdHarness>
   try {
     await waitForPort(port, 10_000);
   } catch (error) {
-    child.kill('SIGKILL');
+    await stopChild(child);
     throw new Error(`sshd failed to start: ${(error as Error).message}\nsshd stderr:\n${stderr}`);
   }
 
@@ -267,19 +299,18 @@ export async function startSshd(options: StartSshdOptions): Promise<SshdHarness>
       };
     },
     stop: async (): Promise<void> => {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL');
-          resolve();
-        }, 2000);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      fs.rmSync(sandboxDir, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      try {
+        await stopChild(child!);
+      } finally {
+        fs.rmSync(sandboxDir, { recursive: true, force: true });
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
     },
   };
+  } catch (error) {
+    if (child) await stopChild(child);
+    fs.rmSync(sandboxDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    throw error;
+  }
 }

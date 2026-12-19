@@ -284,3 +284,139 @@ describe('artifact root client helpers', () => {
     expect(calls[6]?.[1].body).toBe(JSON.stringify({ rootIds: ['r 1'] }));
   });
 });
+
+describe('push subscription client helpers', () => {
+  it('lists, creates and deletes push subscriptions with CSRF and contract parsing', async () => {
+    const record = {
+      id: 'sub/1',
+      endpoint: 'https://push.example/subscription/one',
+      createdAt: '2026-12-19T07:00:00.000Z',
+    };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-push' });
+      }
+      if (url === '/api/v1/push/public-key' && method === 'GET') {
+        return jsonResponse(200, { publicKey: 'AQID' });
+      }
+      if (url === '/api/v1/push/subscriptions' && method === 'GET') {
+        return jsonResponse(200, { items: [record] });
+      }
+      if (url === '/api/v1/push/subscriptions' && method === 'POST') {
+        return jsonResponse(201, record);
+      }
+      if (url === '/api/v1/push/subscriptions/sub%2F1' && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    await expect(api.fetchPushPublicKey()).resolves.toBe('AQID');
+    await expect(api.listPushSubscriptions()).resolves.toEqual([record]);
+    const body = {
+      endpoint: 'https://push.example/subscription/one',
+      expirationTime: null,
+      keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+    };
+    await expect(api.createPushSubscription(body)).resolves.toEqual(record);
+    await expect(api.deletePushSubscription('sub/1')).resolves.toBeUndefined();
+
+    const calls = fetchMock.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls[1]?.[0]).toBe('/api/v1/push/public-key');
+    expect(calls[2]?.[0]).toBe('/api/v1/push/subscriptions');
+    expect(calls[2]?.[1].method).toBe('GET');
+    expect(calls[3]?.[0]).toBe('/api/v1/push/subscriptions');
+    expect(calls[3]?.[1].method).toBe('POST');
+    expect(JSON.parse(String(calls[3]?.[1].body))).toEqual(body);
+    expect((calls[3]?.[1].headers as Record<string, string>)['x-csrf-token']).toBe('csrf-push');
+    expect(calls[4]?.[0]).toBe('/api/v1/push/subscriptions/sub%2F1');
+    expect(calls[4]?.[1].method).toBe('DELETE');
+    expect((calls[4]?.[1].headers as Record<string, string>)['x-csrf-token']).toBe('csrf-push');
+  });
+
+  it('surfaces PUSH_NOT_CONFIGURED and malformed responses safely without leaking data', async () => {
+    let publicKeyConfigured = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/push/public-key') {
+        if (!publicKeyConfigured) {
+          return jsonResponse(503, {
+            error: {
+              code: 'PUSH_NOT_CONFIGURED',
+              message: 'Push notifications are not configured.',
+              retryable: false,
+              requestId: 'req-push',
+            },
+          });
+        }
+        return jsonResponse(200, { publicKey: 'AQID' });
+      }
+      if (url === '/api/v1/push/subscriptions') {
+        return jsonResponse(200, { items: [{ id: 'x', endpoint: 'not-a-url', createdAt: '' }] });
+      }
+      return jsonResponse(404, {});
+    });
+
+    let thrown: unknown;
+    try {
+      await api.fetchPushPublicKey();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(api.ApiError);
+    expect((thrown as ApiErrorInstance).code).toBe('PUSH_NOT_CONFIGURED');
+    publicKeyConfigured = true;
+    await expect(api.fetchPushPublicKey()).resolves.toBe('AQID');
+
+    let malformed: unknown;
+    try {
+      await api.listPushSubscriptions();
+    } catch (error) {
+      malformed = error;
+    }
+    expect(malformed).toBeInstanceOf(api.ApiError);
+    expect((malformed as ApiErrorInstance).code).toBe('INVALID_RESPONSE');
+    expect((malformed as ApiErrorInstance).message).not.toContain('not-a-url');
+
+    await expect(
+      api.createPushSubscription({
+        endpoint: 'not-a-url',
+        keys: {},
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' });
+  });
+});
+
+describe('default unauthorized redirect', () => {
+  it('redirects to /login preserving the current path and query', async () => {
+    vi.resetModules();
+    const assign = vi.fn();
+    const fakeWindow = {
+      location: {
+        pathname: '/projects/p1',
+        search: '?terminal=t2&event=e1',
+      },
+      fetch: fetchMock,
+    };
+    assign.mockImplementation(() => {});
+    (fakeWindow.location as unknown as Record<string, unknown>)['assign'] = assign;
+    vi.stubGlobal('window', fakeWindow);
+    fetchMock.mockResolvedValue(
+      jsonResponse(401, {
+        error: {
+          code: 'AUTH_REQUIRED',
+          message: 'Authentication required.',
+          retryable: false,
+          requestId: 'req-1',
+        },
+      }),
+    );
+    const fresh = await import('./client');
+
+    await expect(fresh.apiFetch<unknown[]>('/projects')).rejects.toBeInstanceOf(fresh.ApiError);
+    expect(assign).toHaveBeenCalledWith(
+      '/login?next=%2Fprojects%2Fp1%3Fterminal%3Dt2%26event%3De1',
+    );
+  });
+});

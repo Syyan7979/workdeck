@@ -8,12 +8,18 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Host, Project, Terminal } from '@workdeck/shared';
+import { ApiError } from '../../api/client';
 import { useUiStore } from '../../store/ui';
 import WorkspacePage from './WorkspacePage';
 import { runtimeLabel, terminalStatus } from './status';
+
+function WorkspaceLocationProbe() {
+  const location = useLocation();
+  return <div data-testid="wd-location">{`${location.pathname}${location.search}`}</div>;
+}
 
 (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
 
@@ -54,7 +60,8 @@ const api = vi.hoisted(() => {
     artifactCounts: Record<string, number>;
     artifactTotalOverride: number | null;
     artifactPreview: unknown;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null };
+    activityReadError: unknown;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -66,6 +73,30 @@ const api = vi.hoisted(() => {
           Object.assign(terminal, body);
         }
       }
+    }
+    if (name === 'updateProject') {
+      const { body } = vars as { body: Record<string, unknown> };
+      if (state.project !== null) {
+        Object.assign(state.project as Record<string, unknown>, body);
+      }
+    }
+    if (name === 'markActivityRead') {
+      if (state.activityReadError !== null) {
+        const error = state.activityReadError;
+        state.activityReadError = null;
+        return Promise.reject(error);
+      }
+      const { eventId } = vars as { eventId: string };
+      const activity = state.activities.find((item) => item.id === eventId);
+      if (activity === undefined) {
+        return Promise.reject(new Error('Activity not found'));
+      }
+      const updated = {
+        ...activity,
+        readAt: activity.readAt ?? '2026-12-19T07:30:00Z',
+      };
+      state.activities = state.activities.map((item) => (item.id === eventId ? updated : item));
+      return Promise.resolve(updated);
     }
     return Promise.resolve(undefined);
   }
@@ -126,6 +157,12 @@ vi.mock('../../api/hooks', async () => {
   useRestartTerminal: () => api.mutation('restartTerminal'),
   useDeleteTerminal: () => api.mutation('deleteTerminal'),
   useActivityEvents: () => undefined,
+  usePreferences: () => ({
+    data: { sounds: true, pushEnabled: false, version: 1 },
+    isPending: false,
+    error: null,
+    refetch: async () => undefined,
+  }),
   useActivity: (_projectId: string, unread: boolean) => ({ data: { items: api.state.activities.filter((item) => !unread || item.readAt === null), unreadCount: api.state.activities.filter((item) => item.readAt === null).length, nextCursor: null }, isPending: false, isError: false }),
   useMarkActivityRead: () => api.mutation('markActivityRead'),
   useMarkAllActivityRead: () => api.mutation('markAllActivityRead'),
@@ -297,16 +334,24 @@ const directoryListing = {
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
-function renderWorkspace(): void {
+function renderWorkspace(initialPath = '/projects/p1'): void {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
   act(() => {
     root?.render(
-      <MemoryRouter initialEntries={['/projects/p1']}>
+      <MemoryRouter initialEntries={[initialPath]}>
         <Routes>
           <Route path="/" element={<div data-testid="wd-home" />} />
-          <Route path="/projects/:id" element={<WorkspacePage />} />
+          <Route
+            path="/projects/:id"
+            element={
+              <>
+                <WorkspacePage />
+                <WorkspaceLocationProbe />
+              </>
+            }
+          />
         </Routes>
       </MemoryRouter>,
     );
@@ -378,6 +423,7 @@ beforeEach(() => {
   api.state.artifactCounts = {};
   api.state.artifactTotalOverride = null;
   api.state.artifactPreview = null;
+  api.state.activityReadError = null;
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -1220,5 +1266,238 @@ describe('mobile flow', () => {
     click([...(container?.querySelectorAll('.kbd-bar button') ?? [])].find((k) => k.textContent === 'Paste'));
     await settle();
     expect(api.sent).toEqual(['pasted-text']);
+  });
+});
+
+// --- push/activity deep links ------------------------------------------------
+
+describe('workspace deep links', () => {
+  function makeActivity(
+    overrides: Partial<{
+      id: string;
+      projectId: string;
+      terminalId: string | null;
+      terminalName: string | null;
+      branch: string | null;
+      kind: string;
+      title: string;
+      detail?: string;
+      observedAt: string;
+      readAt: string | null;
+    }> = {},
+  ) {
+    return {
+      id: 'a1',
+      projectId: 'p1',
+      terminalId: 't2',
+      terminalName: 'Props',
+      branch: 'workdeck/props',
+      kind: 'needs_input',
+      title: 'Needs input',
+      observedAt: '2026-12-19T07:10:00Z',
+      readAt: null,
+      ...overrides,
+    };
+  }
+
+  it('focuses an ordinary event terminal, marks it read even if already read, and cleans the URL', async () => {
+    api.state.activities = [
+      makeActivity({ id: 'a-read', readAt: '2026-12-19T07:11:00Z' }),
+    ];
+    api.state.project = makeProject({ selectedTerminalId: 't1' });
+    renderWorkspace('/projects/p1?terminal=t2&event=a-read');
+    await settle();
+    await settle();
+
+    expect(api.calls).toContainEqual({
+      name: 'markActivityRead',
+      vars: { projectId: 'p1', eventId: 'a-read' },
+    });
+    expect(api.calls).toContainEqual({
+      name: 'updateProject',
+      vars: { projectId: 'p1', body: { selectedTerminalId: 't2' } },
+    });
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+    expect(text('.terminal-header strong')).toBe('Props');
+    const readCalls = api.calls.filter((call) => call.name === 'markActivityRead');
+    expect(readCalls).toHaveLength(1);
+    // URL cleanup / rerenders never replay the event.
+    await settle();
+    expect(api.calls.filter((call) => call.name === 'markActivityRead')).toHaveLength(1);
+  });
+
+  it('opens an artifact notification scoped to its terminal without focusing a shell', async () => {
+    api.state.activities = [
+      makeActivity({
+        id: 'a-artifact',
+        kind: 'artifacts_available',
+        title: 'Artifacts available',
+        terminalId: 't2',
+        readAt: null,
+      }),
+    ];
+    renderWorkspace('/projects/p1?artifact=t2&event=a-artifact');
+    await settle();
+    await settle();
+
+    expect(api.calls).toContainEqual({
+      name: 'markActivityRead',
+      vars: { projectId: 'p1', eventId: 'a-artifact' },
+    });
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
+    expect(useUiStore.getState().workspace.activityOpen).toBe(false);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('opens a project-level artifact notification with scope all', async () => {
+    api.state.activities = [
+      makeActivity({
+        id: 'a-artifact-project',
+        kind: 'artifacts_available',
+        title: 'Artifacts available',
+        terminalId: null,
+        terminalName: null,
+        branch: null,
+        readAt: null,
+      }),
+    ];
+    renderWorkspace('/projects/p1?artifact=all&event=a-artifact-project');
+    await settle();
+    await settle();
+
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('marks a deleted-terminal event unavailable without redirecting or focusing another terminal', async () => {
+    api.state.activities = [
+      makeActivity({ id: 'a-gone', terminalId: 'gone', terminalName: 'Deleted' }),
+    ];
+    renderWorkspace('/projects/p1?terminal=gone&event=a-gone');
+    await settle();
+    await settle();
+
+    expect(api.calls).toContainEqual({
+      name: 'markActivityRead',
+      vars: { projectId: 'p1', eventId: 'a-gone' },
+    });
+    expect(toastText()).toBe('This terminal is no longer available.');
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+    // Selection stayed on the server's current terminal.
+    expect(text('.terminal-header strong')).toBe('Main');
+  });
+
+  it('marks a project-level non-artifact event unavailable honestly', async () => {
+    api.state.activities = [
+      makeActivity({
+        id: 'a-null',
+        kind: 'attention',
+        terminalId: null,
+        terminalName: null,
+        branch: null,
+      }),
+    ];
+    renderWorkspace('/projects/p1?event=a-null');
+    await settle();
+    await settle();
+
+    expect(toastText()).toBe('This activity is not associated with a terminal.');
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('opens artifact scope from an artifact query without an event only for all or an existing terminal', async () => {
+    renderWorkspace('/projects/p1?artifact=t2');
+    await settle();
+    await settle();
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(api.calls.some((call) => call.name === 'markActivityRead')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('opens the project-level artifact scope from artifact=all without an event', async () => {
+    renderWorkspace('/projects/p1?artifact=all');
+    await settle();
+    await settle();
+
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(api.calls.some((call) => call.name === 'markActivityRead')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('rejects an unknown artifact terminal scope without silently redirecting', async () => {
+    renderWorkspace('/projects/p1?artifact=gone');
+    await settle();
+    await settle();
+
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+    expect(toastText()).toBe('This artifact scope is no longer available.');
+    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('reports invalid/forbidden event errors honestly and cleans the URL', async () => {
+    api.state.activityReadError = new ApiError(404, 'ACTIVITY_NOT_FOUND', 'Activity not found.');
+    renderWorkspace('/projects/p1?terminal=t2&event=missing');
+    await settle();
+    await settle();
+
+    expect(toastText()).toBe('Notification could not be opened: Activity not found.');
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+    expect(text('.terminal-header strong')).toBe('Main');
+  });
+
+  it('never follows an event DTO that belongs to another project', async () => {
+    api.state.activities = [
+      makeActivity({ id: 'a-other-project', projectId: 'p2', terminalId: 't2' }),
+    ];
+    renderWorkspace('/projects/p1?terminal=t2&event=a-other-project');
+    await settle();
+    await settle();
+
+    expect(toastText()).toBe('This notification belongs to another project.');
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
+    expect(container?.querySelector('[data-testid="wd-location"]')?.textContent).toBe('/projects/p1');
+  });
+
+  it('opens a deep-linked artifact drawer full-screen state on mobile without shell focus', async () => {
+    api.env.mobile = true;
+    api.state.activities = [
+      makeActivity({
+        id: 'a-mobile-artifact',
+        kind: 'artifacts_available',
+        terminalId: 't2',
+        readAt: null,
+      }),
+    ];
+    renderWorkspace('/projects/p1?artifact=t2&event=a-mobile-artifact');
+    await settle();
+    await settle();
+
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
   });
 });

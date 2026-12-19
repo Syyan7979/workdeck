@@ -33,6 +33,7 @@ import {
   type PatchTerminalBody,
   type PreferencesPatch,
   type Project,
+  type PushSubscriptionBody,
   type Terminal,
   type Activity,
   SseEventSchema,
@@ -43,20 +44,28 @@ import {
   apiFetchBlobResponse,
   awaitOperation,
   createArtifactRoot as createArtifactRootRequest,
+  createPushSubscription as createPushSubscriptionRequest,
   createTerminal as createTerminalRequest,
   deleteArtifactRoot as deleteArtifactRootRequest,
+  deletePushSubscription as deletePushSubscriptionRequest,
   extractTerminal,
   fetchProjectDetail,
+  fetchPushPublicKey,
   fetchSession,
   filenameFromContentDisposition,
   listArtifactRoots,
   listHosts,
+  listPushSubscriptions,
   patchArtifactRoot as patchArtifactRootRequest,
   refreshArtifacts as refreshArtifactsRequest,
   saveBlobFile,
   type SessionResponse,
 } from './client';
 import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree } from './client';
+import {
+  installNotificationSoundUnlock,
+  playNotificationSound,
+} from '../notifications/sound';
 
 export const useCreateHostConnection = () => useMutation({ mutationFn: createHostConnection });
 export const useAnswerHostChallenge = () => useMutation({ mutationFn: ({ id, challengeId, accepted, value }: { id:string; challengeId:string; accepted:boolean; value?:string }) => answerHostChallenge(id, challengeId, { accepted, ...(value === undefined ? {} : { value }) }) });
@@ -606,10 +615,22 @@ export function useMarkAllActivityRead() {
   });
 }
 
-/** Keep activity metadata live; EventSource uses same-origin cookies by default. */
-export function useActivityEvents(projectId: string | null, enabled: boolean) {
+/**
+ * Keep activity metadata live; EventSource uses same-origin cookies by default.
+ * A new activity.created event plays the in-app sound only when the caller
+ * passes the current `sounds` preference as enabled (foreground/audio checks
+ * live in the sound helper). Initial history/resync never plays a sound.
+ */
+export function useActivityEvents(
+  projectId: string | null,
+  enabled: boolean,
+  soundsEnabled = false,
+) {
   const queryClient = useQueryClient();
+  const soundsRef = React.useRef(soundsEnabled);
+  soundsRef.current = soundsEnabled;
   React.useEffect(() => {
+    installNotificationSoundUnlock();
     if (projectId === null || !enabled) return;
     const source = new EventSource('/api/v1/events', { withCredentials: true });
     const handleMessage = (message: MessageEvent<string>) => {
@@ -631,6 +652,15 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
         parsed.data.type === 'artifact.counts'
       ) {
         void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+        return;
+      }
+      if (parsed.data.type === 'project.updated' || parsed.data.type === 'terminal.updated') {
+        // Two-device resume/sync: remote selection, unread counts or terminal
+        // metadata changes refetch the authoritative project detail.
+        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        if (parsed.data.type === 'project.updated') {
+          void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
+        }
         return;
       }
       if (parsed.data.type === 'activity.read') {
@@ -657,6 +687,10 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
       if (parsed.data.type !== 'activity.created') return;
       const activity = ActivitySchema.safeParse(parsed.data.payload);
       if (!activity.success || activity.data.projectId !== projectId) return;
+      const allPage = queryClient.getQueryData<ActivityPage>(activityKey(projectId, false));
+      const wasPresent =
+        allPage?.items.some((item) => item.id === activity.data.id) ??
+        false;
       for (const unreadOnly of [false, true]) {
         queryClient.setQueryData<ActivityPage>(activityKey(projectId, unreadOnly), (previous) => {
           if (previous === undefined) return previous;
@@ -671,6 +705,9 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
           };
         });
       }
+      if (soundsRef.current && activity.data.readAt === null && !wasPresent) {
+        void playNotificationSound();
+      }
       if (activity.data.kind === 'artifacts_available') {
         void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
       }
@@ -684,6 +721,8 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
     source.addEventListener('artifact.updated', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('artifact.availability', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('artifact.counts', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('project.updated', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('terminal.updated', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('resync_required', (message) => handleMessage(message as MessageEvent<string>));
     return () => source.close();
   }, [enabled, projectId, queryClient]);
@@ -1026,6 +1065,47 @@ export function useUpdatePreferences() {
       if (error instanceof ApiError) {
         void queryClient.invalidateQueries({ queryKey: preferencesKey });
       }
+    },
+  });
+}
+
+export const pushKeys = {
+  publicKey: ['push', 'public-key'] as const,
+  subscriptions: ['push', 'subscriptions'] as const,
+};
+
+export function usePushPublicKey(enabled = true) {
+  return useQuery({
+    queryKey: pushKeys.publicKey,
+    queryFn: fetchPushPublicKey,
+    enabled,
+  });
+}
+
+export function usePushSubscriptions(enabled = true) {
+  return useQuery({
+    queryKey: pushKeys.subscriptions,
+    queryFn: listPushSubscriptions,
+    enabled,
+  });
+}
+
+export function useCreatePushSubscription() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: PushSubscriptionBody) => createPushSubscriptionRequest(body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: pushKeys.subscriptions });
+    },
+  });
+}
+
+export function useDeletePushSubscription() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deletePushSubscriptionRequest(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: pushKeys.subscriptions });
     },
   });
 }

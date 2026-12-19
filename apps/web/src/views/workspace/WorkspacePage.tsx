@@ -7,8 +7,8 @@
  * via the UI store), the real activity drawer and the G4A artifact drawer
  * over the live artifact API.
  */
-import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router';
+import { useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router';
 import {
   FONT_SIZES,
   type Activity,
@@ -21,6 +21,8 @@ import {
   useActivityEvents,
   useArtifacts,
   useDeleteTerminal,
+  useMarkActivityRead,
+  usePreferences,
   useProject,
   useRestartTerminal,
   useStopTerminal,
@@ -70,8 +72,10 @@ function failureToast(action: string, error: unknown): void {
 export default function WorkspacePage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const projectId = id === undefined ? null : id;
   const detail = useProject(projectId);
+  const preferencesQuery = usePreferences();
   const isMobile = useMediaQuery('(max-width: 680px)');
 
   const mobileTerminalFocus = useUiStore((state) => state.workspace.mobileTerminalFocus);
@@ -92,7 +96,8 @@ export default function WorkspacePage() {
   const restartTerminal = useRestartTerminal();
   const deleteTerminal = useDeleteTerminal();
   const artifactsQuery = useArtifacts(projectId);
-  useActivityEvents(projectId, true);
+  const markActivityRead = useMarkActivityRead();
+  useActivityEvents(projectId, true, preferencesQuery.data?.sounds === true);
 
   // Navigating to another project (or away) dismisses the temporary drawer.
   useEffect(() => {
@@ -101,6 +106,131 @@ export default function WorkspacePage() {
       closeArtifacts();
     };
   }, [projectId, closeArtifacts]);
+
+  // Push/activity deep links: /projects/:id?terminal=:tid&event=:eventId or
+  // /projects/:id?artifact=:tid|all&event=:eventId (plus artifact without
+  // event). Process exactly once after the authenticated project loads, then
+  // replace to /projects/:id so the query cannot re-trigger.
+  const searchParams = new URLSearchParams(location.search);
+  const deepLinkEventId = searchParams.get('event');
+  const deepLinkArtifact = searchParams.get('artifact');
+  const deepLinkKey =
+    projectId === null
+      ? null
+      : `${projectId}|${deepLinkEventId ?? ''}|${deepLinkArtifact ?? ''}|${location.search}`;
+  const processedDeepLink = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const hasProjectData = detail.data !== undefined;
+  useEffect(() => {
+    if (projectId === null || !hasProjectData || detail.data === undefined) {
+      return;
+    }
+    if (deepLinkEventId === null && deepLinkArtifact === null) {
+      // URL cleanup completed: allow a later push tap to process fresh.
+      processedDeepLink.current = null;
+      return;
+    }
+    if (deepLinkKey === null || processedDeepLink.current === deepLinkKey) {
+      return;
+    }
+    processedDeepLink.current = deepLinkKey;
+    const linkedProject = detail.data.project;
+    const projectTerminals = detail.data.terminals;
+
+    const finishDeepLink = () => {
+      if (!mountedRef.current) {
+        return;
+      }
+      navigate(`/projects/${encodeURIComponent(projectId)}`, { replace: true });
+    };
+
+    const runDeepLink = async () => {
+      try {
+        if (deepLinkEventId !== null) {
+          let activity: Activity | null = null;
+          try {
+            activity = await markActivityRead.mutateAsync({
+              projectId,
+              eventId: deepLinkEventId,
+            });
+          } catch (error) {
+            if (!mountedRef.current) return;
+            showToast(
+              error instanceof ApiError
+                ? `Notification could not be opened: ${error.message}`
+                : 'Notification could not be opened.',
+            );
+            return;
+          }
+          if (!mountedRef.current) return;
+          if (activity === null) {
+            showToast('This notification is no longer available.');
+            return;
+          }
+          if (activity.projectId !== projectId) {
+            showToast('This notification belongs to another project.');
+            return;
+          }
+          if (activity.kind === 'artifacts_available') {
+            // Artifact notifications open the drawer scoped to the source
+            // terminal (or project-wide) without focusing a shell.
+            openArtifacts(activity.terminalId ?? 'all');
+          } else if (activity.terminalId === null) {
+            showToast('This activity is not associated with a terminal.');
+          } else {
+            const terminal = projectTerminals.find(
+              (candidate) => candidate.id === activity.terminalId,
+            );
+            if (terminal === undefined) {
+              showToast('This terminal is no longer available.');
+            } else {
+              closeArtifacts();
+              setActivityOpen(false);
+              setMobileTerminalFocus(true);
+              if (terminal.id !== linkedProject.selectedTerminalId) {
+                updateProject.mutate(
+                  { projectId: linkedProject.id, body: { selectedTerminalId: terminal.id } },
+                  { onError: (error) => failureToast('Selection', error) },
+                );
+              }
+            }
+          }
+        } else if (deepLinkArtifact !== null) {
+          if (deepLinkArtifact === 'all') {
+            openArtifacts('all');
+          } else {
+            const terminal = projectTerminals.find(
+              (candidate) => candidate.id === deepLinkArtifact,
+            );
+            if (terminal === undefined) {
+              showToast('This artifact scope is no longer available.');
+            } else {
+              openArtifacts(terminal.id);
+            }
+          }
+        }
+      } finally {
+        finishDeepLink();
+      }
+    };
+    void runDeepLink();
+    // Primitive identities only: a mark-read invalidation refetches detail
+    // without cancelling or re-triggering the deep link.
+  }, [
+    hasProjectData,
+    deepLinkArtifact,
+    deepLinkEventId,
+    deepLinkKey,
+    location.search,
+    projectId,
+  ]);
 
   const [terminalMenu, setTerminalMenu] = useState<TerminalMenuState | null>(null);
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);

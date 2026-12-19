@@ -17,6 +17,7 @@ import {
   HostSchema,
   OperationSchema,
   ProjectSchema,
+  PushSubscriptionBodySchema,
   TerminalSchema,
   AttachTicketBodySchema,
   type ArtifactRoot,
@@ -27,8 +28,11 @@ import {
   type Host,
   type Operation,
   type Project,
+  type PushSubscriptionBody,
   type Terminal,
 } from '@workdeck/shared';
+import { z } from 'zod';
+import { buildLoginRedirect } from '../auth/returnTo';
 
 const API_BASE = '/api/v1';
 
@@ -72,7 +76,11 @@ let csrfToken: string | null = null;
 
 /** Route taken on any 401 outside the session probe; replaceable in tests. */
 let unauthorizedHandler: () => void = () => {
-  window.location.assign('/login');
+  // Preserve the exact path + query so a login-return/deep link survives
+  // session expiry (`RequireAuth` uses the same redirect builder).
+  window.location.assign(
+    buildLoginRedirect(`${window.location.pathname}${window.location.search}`),
+  );
 };
 
 export function setUnauthorizedHandler(handler: () => void): void {
@@ -433,6 +441,77 @@ export interface AttachTicketResponse {
   ticket: string;
   expiresAt: string;
   wsUrl: string;
+}
+
+// ---------------------------------------------------------------------------
+// Web Push preferences/subscriptions (G5 backend contract)
+// ---------------------------------------------------------------------------
+
+const PushPublicKeySchema = z.object({ publicKey: z.string().min(1) });
+
+const PushSubscriptionRecordSchema = z.object({
+  id: z.string().min(1),
+  endpoint: z.url(),
+  createdAt: z.string().min(1),
+});
+
+const PushSubscriptionListSchema = z.object({
+  items: z.array(PushSubscriptionRecordSchema),
+});
+
+export type PushSubscriptionRecord = z.infer<typeof PushSubscriptionRecordSchema>;
+
+function parsePushResponse<T>(schema: z.ZodType<T>, body: unknown, message: string): T {
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    // Never embed the raw response/endpoint/keys in an error message.
+    throw new ApiError(502, 'INVALID_RESPONSE', message);
+  }
+  return parsed.data;
+}
+
+/** GET /push/public-key → VAPID public key; 503 PUSH_NOT_CONFIGURED when absent. */
+export async function fetchPushPublicKey(): Promise<string> {
+  const body = await apiFetch<unknown>('/push/public-key');
+  return parsePushResponse(
+    PushPublicKeySchema,
+    body,
+    'The server returned an invalid push public key.',
+  ).publicKey;
+}
+
+/** GET /push/subscriptions → active subscriptions owned by the session user. */
+export async function listPushSubscriptions(): Promise<PushSubscriptionRecord[]> {
+  const body = await apiFetch<unknown>('/push/subscriptions');
+  return parsePushResponse(
+    PushSubscriptionListSchema,
+    body,
+    'The server returned an invalid push subscription list.',
+  ).items;
+}
+
+/** POST /push/subscriptions — browser PushSubscriptionJSON-compatible body. */
+export async function createPushSubscription(
+  body: PushSubscriptionBody,
+): Promise<PushSubscriptionRecord> {
+  const parsedBody = PushSubscriptionBodySchema.safeParse(body);
+  if (!parsedBody.success) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'The browser push subscription is invalid.');
+  }
+  const response = await apiFetch<unknown>('/push/subscriptions', {
+    method: 'POST',
+    body: parsedBody.data,
+  });
+  return parsePushResponse(
+    PushSubscriptionRecordSchema,
+    response,
+    'The server returned an invalid push subscription.',
+  );
+}
+
+/** DELETE /push/subscriptions/:id → 204 (own subscriptions only). */
+export async function deletePushSubscription(id: string): Promise<void> {
+  await apiFetch<void>(`/push/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 /** POST /projects/:id/terminals/:tid/attach-ticket — one-use, short-lived. */

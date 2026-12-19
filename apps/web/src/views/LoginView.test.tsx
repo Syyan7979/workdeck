@@ -5,9 +5,14 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import LoginView from './LoginView';
+
+function DeepLinkMarker({ testId }: { testId: string }) {
+  const location = useLocation();
+  return <div data-testid={testId}>{`${location.pathname}${location.search}`}</div>;
+}
 
 (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
 
@@ -22,16 +27,20 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
-function renderLogin(): void {
+function renderLogin(initialEntry = '/login'): void {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
     root.render(
-      <MemoryRouter initialEntries={['/login']}>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <Routes>
           <Route path="/login" element={<LoginView />} />
           <Route path="/" element={<div data-testid="wd-landing-marker" />} />
+          <Route
+            path="/projects/:id"
+            element={<DeepLinkMarker testId="wd-deep-link-marker" />}
+          />
         </Routes>
       </MemoryRouter>,
     );
@@ -114,3 +123,44 @@ it('shows a safe generic error when the server response is malformed', async () 
   // Safe fallback message — never the raw non-JSON response body.
   expect(error?.textContent).toBe('Request failed (500).');
 });
+
+it('returns to a safe same-origin next deep link after login', async () => {
+  fetchMock.mockImplementation(async (url: string) => {
+    if (url === '/api/v1/auth/login') {
+      return jsonResponse(200, { userId: 'u1' });
+    }
+    if (url === '/api/v1/auth/session') {
+      return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-1' });
+    }
+    return jsonResponse(404, {});
+  });
+
+  renderLogin('/login?next=%2Fprojects%2Fp1%3Fterminal%3Dt2%26event%3De1');
+  await submitPassword('g1-test-password');
+
+  expect(container.querySelector('[data-testid="wd-deep-link-marker"]')?.textContent).toBe(
+    '/projects/p1?terminal=t2&event=e1',
+  );
+  expect(container.querySelector('[data-testid="wd-landing-marker"]')).toBeNull();
+});
+
+it.each(['%2F%2Fevil.example%2Fpath', 'https%3A%2F%2Fevil.example%2Fpath'])(
+  'falls back to / for a malicious next value (%s)',
+  async (unsafeNext) => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/auth/login') {
+        return jsonResponse(200, { userId: 'u1' });
+      }
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-1' });
+      }
+      return jsonResponse(404, {});
+    });
+
+    renderLogin(`/login?next=${unsafeNext}`);
+    await submitPassword('g1-test-password');
+
+    expect(container.querySelector('[data-testid="wd-landing-marker"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="wd-deep-link-marker"]')).toBeNull();
+  },
+);

@@ -13,6 +13,16 @@ import * as hooks from './hooks';
 
 (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
 
+const soundMock = vi.hoisted(() => ({
+  play: vi.fn(async () => true),
+  unlock: vi.fn(),
+}));
+
+vi.mock('../notifications/sound', () => ({
+  playNotificationSound: soundMock.play,
+  installNotificationSoundUnlock: soundMock.unlock,
+}));
+
 // --- fixtures: full valid shapes for the shared Zod schemas -------------
 
 const hostFixture = { id: 'h1', kind: 'local', label: 'Workdeck host', connection: 'connected' };
@@ -135,6 +145,8 @@ function callsTo(path: string): Array<[string, RequestInit | undefined]> {
 beforeEach(() => {
   fetchMock = vi.fn(async () => jsonResponse(404, {}));
   vi.stubGlobal('fetch', fetchMock);
+  soundMock.play.mockClear();
+  soundMock.unlock.mockClear();
   // A stray 401 must never navigate while under test.
   setUnauthorizedHandler(() => {});
 });
@@ -217,6 +229,207 @@ describe('queries', () => {
     expect(harness.read()?.unread.data?.unreadCount).toBe(1);
     expect(callsTo('/preferences').length).toBe(0);
     expect(callsTo('/preferences').some(([, init]) => init?.method === 'PATCH')).toBe(false);
+    expect(soundMock.play).not.toHaveBeenCalled();
+    expect(soundMock.unlock).toHaveBeenCalled();
+  });
+
+  it('refetches project state on remote project.updated / terminal.updated SSE events', async () => {
+    const server = { selectedTerminalId: 't1', terminalName: 'Main', detailFetches: 0 };
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1') {
+        server.detailFetches += 1;
+        return jsonResponse(200, {
+          project: { ...projectFixture, selectedTerminalId: server.selectedTerminalId, terminalCount: 1 },
+          terminals: [{ ...terminalFixture, name: server.terminalName }],
+        });
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return hooks.useProject('p1');
+    });
+    await until(() => {
+      expect(harness.read()?.data?.project.selectedTerminalId).toBe('t1');
+    });
+    const initialFetches = server.detailFetches;
+
+    server.selectedTerminalId = 't2';
+    act(() =>
+      listeners.get('project.updated')?.(
+        {
+          type: 'project.updated',
+          data: JSON.stringify({
+            id: 'evt-project-updated',
+            type: 'project.updated',
+            projectId: 'p1',
+            occurredAt: '2026-12-19T07:20:00.000Z',
+            payload: { selectedTerminalId: 't2' },
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    await until(() => {
+      expect(harness.read()?.data?.project.selectedTerminalId).toBe('t2');
+    });
+    expect(server.detailFetches).toBeGreaterThan(initialFetches);
+
+    server.terminalName = 'Renamed remotely';
+    act(() =>
+      listeners.get('terminal.updated')?.(
+        {
+          type: 'terminal.updated',
+          data: JSON.stringify({
+            id: 'evt-terminal-updated',
+            type: 'terminal.updated',
+            projectId: 'p1',
+            occurredAt: '2026-12-19T07:21:00.000Z',
+            payload: { terminalId: 't1' },
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    await until(() => {
+      expect(harness.read()?.data?.terminals[0]?.name).toBe('Renamed remotely');
+    });
+  });
+
+  it('plays the in-app sound only for new matching activity.created when sounds are enabled', async () => {
+    const initialActivity = {
+      id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00.000Z', readAt: null,
+    };
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/v1/projects/p1/activity')) {
+        return jsonResponse(200, { items: [initialActivity], nextCursor: null, unreadCount: 1 });
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, true);
+      return hooks.useActivity('p1', false);
+    });
+    await until(() => expect(harness.read()?.data?.items).toHaveLength(1));
+    soundMock.play.mockClear();
+
+    // Resync never plays a sound.
+    act(() =>
+      listeners.get('resync_required')?.(
+        { type: 'resync_required', data: 'resync_required' } as MessageEvent<string>,
+      ),
+    );
+    expect(soundMock.play).not.toHaveBeenCalled();
+
+    // Another project's activity never plays a sound.
+    act(() =>
+      listeners.get('activity.created')?.(
+        {
+          type: 'activity.created',
+          data: JSON.stringify({
+            id: 'evt-other', type: 'activity.created', projectId: 'p2',
+            occurredAt: '2026-12-19T07:01:00.000Z',
+            payload: { ...initialActivity, id: 'a-other', projectId: 'p2' },
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    expect(soundMock.play).not.toHaveBeenCalled();
+
+    // A duplicate of an activity already in history never plays a sound.
+    act(() =>
+      listeners.get('activity.created')?.(
+        {
+          type: 'activity.created',
+          data: JSON.stringify({
+            id: 'evt-dupe', type: 'activity.created', projectId: 'p1',
+            occurredAt: '2026-12-19T07:02:00.000Z',
+            payload: initialActivity,
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    expect(soundMock.play).not.toHaveBeenCalled();
+
+    // A genuinely new unread activity plays the chime once.
+    act(() =>
+      listeners.get('activity.created')?.(
+        {
+          type: 'activity.created',
+          data: JSON.stringify({
+            id: 'evt-new', type: 'activity.created', projectId: 'p1',
+            occurredAt: '2026-12-19T07:03:00.000Z',
+            payload: {
+              ...initialActivity,
+              id: 'a2',
+              title: 'Needs input',
+              kind: 'needs_input',
+              observedAt: '2026-12-19T07:03:00.000Z',
+            },
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    await settle();
+    expect(soundMock.play).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects sounds disabled on new activity.created events', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/v1/projects/p1/activity')) {
+        return jsonResponse(200, { items: [], nextCursor: null, unreadCount: 0 });
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return hooks.useActivity('p1', false);
+    });
+    await until(() => expect(harness.read()?.data?.items).toEqual([]));
+    act(() =>
+      listeners.get('activity.created')?.(
+        {
+          type: 'activity.created',
+          data: JSON.stringify({
+            id: 'evt-muted', type: 'activity.created', projectId: 'p1',
+            occurredAt: '2026-12-19T07:03:00.000Z',
+            payload: {
+              id: 'a-muted', projectId: 'p1', terminalId: 't1', terminalName: 'Main',
+              branch: 'main', kind: 'attention', title: 'Attention',
+              observedAt: '2026-12-19T07:03:00.000Z', readAt: null,
+            },
+          }),
+        } as MessageEvent<string>,
+      ),
+    );
+    await settle();
+    expect(soundMock.play).not.toHaveBeenCalled();
   });
 
   it('loads hosts, the project list and the project detail', async () => {
@@ -507,6 +720,69 @@ describe('terminal mutations', () => {
   });
 });
 
+describe('push hooks', () => {
+  it('loads the public key and subscriptions and invalidates after create/delete', async () => {
+    const record = {
+      id: 'sub-1',
+      endpoint: 'https://push.example/subscription/one',
+      createdAt: '2026-12-19T07:00:00.000Z',
+    };
+    let listCalls = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/push/public-key') {
+        return jsonResponse(200, { publicKey: 'AQID' });
+      }
+      if (url === '/api/v1/push/subscriptions' && method === 'GET') {
+        listCalls += 1;
+        return jsonResponse(200, { items: [record] });
+      }
+      if (url === '/api/v1/push/subscriptions' && method === 'POST') {
+        return jsonResponse(201, record);
+      }
+      if (url === '/api/v1/push/subscriptions/sub-1' && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(404, {});
+    });
+    const harness = await renderHook(() => ({
+      publicKey: hooks.usePushPublicKey(),
+      subscriptions: hooks.usePushSubscriptions(),
+      create: hooks.useCreatePushSubscription(),
+      remove: hooks.useDeletePushSubscription(),
+    }));
+    await until(() => {
+      expect(harness.read()?.publicKey.data).toBe('AQID');
+      expect(harness.read()?.subscriptions.data).toEqual([record]);
+    });
+    expect(listCalls).toBe(1);
+
+    await act(async () => {
+      await harness.read()?.create.mutateAsync({
+        endpoint: record.endpoint,
+        expirationTime: null,
+        keys: { p256dh: 'p', auth: 'a' },
+      });
+    });
+    await until(() => expect(listCalls).toBe(2));
+
+    await act(async () => {
+      await harness.read()?.remove.mutateAsync(record.id);
+    });
+    await until(() => expect(listCalls).toBe(3));
+
+    const post = callsTo('/push/subscriptions').find(([, init]) => init?.method === 'POST');
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      endpoint: record.endpoint,
+      expirationTime: null,
+      keys: { p256dh: 'p', auth: 'a' },
+    });
+    const del = callsTo('/push/subscriptions/sub-1').find(([, init]) => init?.method === 'DELETE');
+    expect(del).toBeDefined();
+  });
+});
+
 describe('preferences', () => {
   it('loads preferences and applies a successful patch to the cache', async () => {
     let preferenceFetches = 0;
@@ -573,6 +849,98 @@ describe('preferences', () => {
     // The stale optimistic state was dropped and the truth refetched.
     await until(() => expect(preferenceFetches).toBe(2));
     expect(harness.read()?.preferences.data?.version).toBe(7);
+  });
+});
+
+describe('two-device shared state', () => {
+  it('a second authenticated client reads persisted selection and unread/activity state through REST', async () => {
+    const t2 = { ...terminalFixture, id: 't2', name: 'Props' };
+    const server = {
+      selectedTerminalId: 't1',
+      activities: [
+        {
+          id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+          kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00.000Z', readAt: null as string | null,
+        },
+      ],
+    };
+    const projectState = () => ({
+      ...projectFixture,
+      selectedTerminalId: server.selectedTerminalId,
+      terminalCount: 2,
+      unreadCount: server.activities.filter((item) => item.readAt === null).length,
+    });
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/projects/p1' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as { selectedTerminalId?: string };
+        server.selectedTerminalId = body.selectedTerminalId ?? server.selectedTerminalId;
+        return jsonResponse(200, projectState());
+      }
+      if (url === '/api/v1/projects/p1' && method === 'GET') {
+        return jsonResponse(200, {
+          project: projectState(),
+          terminals: [terminalFixture, t2],
+        });
+      }
+      if (url.startsWith('/api/v1/projects/p1/activity?')) {
+        const unreadOnly = url.includes('unread=true');
+        return jsonResponse(200, {
+          items: server.activities.filter((item) => !unreadOnly || item.readAt === null),
+          nextCursor: null,
+          unreadCount: server.activities.filter((item) => item.readAt === null).length,
+        });
+      }
+      if (url === '/api/v1/projects/p1/activity/a1' && method === 'PATCH') {
+        server.activities = server.activities.map((item) =>
+          item.id === 'a1' ? { ...item, readAt: '2026-12-19T08:00:00.000Z' } : item,
+        );
+        return jsonResponse(200, server.activities[0]);
+      }
+      return jsonResponse(404, {});
+    });
+
+    // Client A changes the server-persisted terminal selection.
+    const first = await renderHook(() => ({
+      detail: hooks.useProject('p1'),
+      update: hooks.useUpdateProject(),
+    }));
+    await until(() => expect(first.read()?.detail.data?.project.selectedTerminalId).toBe('t1'));
+    await act(async () => {
+      await first.read()?.update.mutateAsync({
+        projectId: 'p1',
+        body: { selectedTerminalId: 't2' },
+      });
+    });
+    await until(() => expect(first.read()?.detail.data?.project.selectedTerminalId).toBe('t2'));
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
+    container?.remove();
+    container = null;
+
+    // Client B starts fresh and fetches the shared persisted state.
+    const second = await renderHook(() => ({
+      detail: hooks.useProject('p1'),
+      activity: hooks.useActivity('p1', true),
+      mark: hooks.useMarkActivityRead(),
+    }));
+    await until(() => {
+      expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t2');
+      expect(second.read()?.detail.data?.project.unreadCount).toBe(1);
+      expect(second.read()?.activity.data?.items.map((item) => item.id)).toEqual(['a1']);
+    });
+
+    // Marking read on client B is reflected in that client's shared caches.
+    await act(async () => {
+      await second.read()?.mark.mutateAsync({ projectId: 'p1', eventId: 'a1' });
+    });
+    await until(() => {
+      expect(second.read()?.activity.data?.items).toEqual([]);
+      expect(second.read()?.activity.data?.unreadCount).toBe(0);
+      expect(second.read()?.detail.data?.project.unreadCount).toBe(0);
+    });
   });
 });
 

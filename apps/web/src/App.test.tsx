@@ -74,7 +74,19 @@ it('redirects an unauthenticated visit to /projects/:id to /login', async () => 
   await settle();
 
   expect(window.location.pathname).toBe('/login');
+  expect(window.location.search).toBe('?next=%2Fprojects%2Fp1');
   expect(container?.querySelector('#wd-login-password')).not.toBeNull();
+});
+
+it('preserves the deep-link query in the login next redirect', async () => {
+  window.history.pushState({}, '', '/projects/p1?terminal=t2&event=e1');
+  renderApp();
+  await settle();
+
+  expect(window.location.pathname).toBe('/login');
+  expect(window.location.search).toBe(
+    '?next=%2Fprojects%2Fp1%3Fterminal%3Dt2%26event%3De1',
+  );
 });
 
 it('renders the G2 landing page for an authenticated visit to /', async () => {

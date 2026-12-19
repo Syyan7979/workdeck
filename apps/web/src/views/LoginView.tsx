@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { ApiError, login } from '../api/client';
+import { safeNextPath } from '../auth/returnTo';
 
 /**
  * Single-user password sign-in (POST /auth/login). Styled exclusively with
@@ -9,9 +10,11 @@ import { ApiError, login } from '../api/client';
  */
 export default function LoginView() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const nextParam = new URLSearchParams(location.search).get('next');
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -22,7 +25,8 @@ export default function LoginView() {
     setError(null);
     try {
       await login(password);
-      navigate('/', { replace: true });
+      // Only return to a safe same-origin path; malicious next falls back to /.
+      navigate(safeNextPath(nextParam), { replace: true });
     } catch (cause) {
       // Safe server-provided message (AUTH_REQUIRED etc.), never raw stderr.
       setError(

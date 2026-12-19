@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useState, type ReactElement } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router';
 import { fetchSession } from './api/client';
+import { buildLoginRedirect } from './auth/returnTo';
 import SettingsDialog from './components/settings/SettingsDialog';
 import LandingPage from './views/landing/LandingPage';
 import LoginView from './views/LoginView';
@@ -36,14 +37,20 @@ function useSessionProbe(): SessionState {
   return state;
 }
 
-/** Route guard: any unauthenticated route redirects to /login. */
+/** Route guard: unauthenticated routes redirect to /login preserving path+query. */
 function RequireAuth({ children }: { children: ReactElement }) {
   const session = useSessionProbe();
+  const location = useLocation();
   if (session === 'unknown') {
     return null;
   }
   if (session === 'anonymous') {
-    return <Navigate to="/login" replace />;
+    return (
+      <Navigate
+        to={buildLoginRedirect(`${location.pathname}${location.search}`)}
+        replace
+      />
+    );
   }
   return children;
 }

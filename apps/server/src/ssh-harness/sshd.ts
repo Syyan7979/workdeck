@@ -249,7 +249,9 @@ export async function startSshd(options: StartSshdOptions): Promise<SshdHarness>
     await waitForPort(port, 10_000);
   } catch (error) {
     await stopChild(child);
-    throw new Error(`sshd failed to start: ${(error as Error).message}\nsshd stderr:\n${stderr}`);
+    throw new Error(`sshd failed to start: ${(error as Error).message}\nsshd stderr:\n${stderr}`, {
+      cause: error,
+    });
   }
 
   const username = os.userInfo().username;

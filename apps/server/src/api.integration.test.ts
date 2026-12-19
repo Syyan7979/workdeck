@@ -603,6 +603,7 @@ describe('projects: create, validate, search and fetch', () => {
     const { project, directory } = await createIsolatedGitProject('RouteReuse');
     try {
       const headers = authHeaders(session);
+      fs.writeFileSync(path.join(directory, 'user-dirty.txt'), 'preserve me\n');
       const reusePlanResponse = await test.app.inject({
         method: 'POST',
         url: `/api/v1/projects/${project.id}/worktree-plan`,
@@ -613,6 +614,19 @@ describe('projects: create, validate, search and fetch', () => {
       expect(reusePlanResponse.statusCode).toBe(200);
       expect(reusePlan.action).toBe('reuse');
       expect(reusePlan.canonicalPath).toBe(directory);
+      const reuseTerminal = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/terminals`,
+        headers,
+        payload: {
+          name: 'reuse-checkout',
+          directory: { mode: 'auto', branch: 'main', planId: reusePlan.planId },
+          launch: { runtime: 'shell' },
+        },
+      });
+      expect(reuseTerminal.statusCode).toBe(202);
+      expect((reuseTerminal.json() as Operation).result).toMatchObject({ cwd: directory, branch: 'main' });
+      expect(fs.readFileSync(path.join(directory, 'user-dirty.txt'), 'utf8')).toBe('preserve me\n');
 
       await execFileAsync('git', ['branch', 'workdeck/already-exists'], { cwd: directory });
       const existingPlanResponse = await test.app.inject({
@@ -643,6 +657,44 @@ describe('projects: create, validate, search and fetch', () => {
       expect((await execFileAsync('git', ['branch', '--list', 'workdeck/already-exists'], { cwd: directory })).stdout)
         .toContain('workdeck/already-exists');
     } finally {
+      cleanupTestDir(directory);
+    }
+  });
+
+  it('rejects a reuse plan if the selected checkout moves before terminal creation', async () => {
+    const { project, directory } = await createIsolatedGitProject('RouteStaleReuse');
+    const checkout = `${directory}-existing-checkout`;
+    const moved = `${directory}-moved-checkout`;
+    try {
+      await execFileAsync('git', ['branch', 'feature/reuse'], { cwd: directory });
+      await execFileAsync('git', ['worktree', 'add', checkout, 'feature/reuse'], { cwd: directory });
+      const headers = authHeaders(session);
+      const preview = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/worktree-plan`,
+        headers,
+        payload: { name: 'stale-reuse', branch: 'feature/reuse' },
+      });
+      expect(preview.statusCode).toBe(200);
+      const plan = preview.json() as { action: string; canonicalPath: string; planId: string };
+      expect(plan.action).toBe('reuse');
+      expect(plan.canonicalPath).toBe(checkout);
+      await execFileAsync('git', ['worktree', 'move', checkout, moved], { cwd: directory });
+      const response = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/terminals`,
+        headers,
+        payload: {
+          name: 'stale-reuse',
+          directory: { mode: 'auto', branch: 'feature/reuse', planId: plan.planId },
+          launch: { runtime: 'shell' },
+        },
+      });
+      expectErrorBody(response, 409, 'PLAN_STALE');
+      expect(fs.existsSync(moved)).toBe(true);
+    } finally {
+      cleanupTestDir(checkout);
+      cleanupTestDir(moved);
       cleanupTestDir(directory);
     }
   });

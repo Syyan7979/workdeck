@@ -71,6 +71,7 @@ interface WorktreePlan {
   id: string; projectId: string; hostId: string; userId: string; expires: number; fingerprint: string;
   action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string;
   existingBranch: boolean; commonDir: string; baseRef?: string; branchRef?: string;
+  checkoutBranch?: string;
 }
 const plans = new Map<string, WorktreePlan>();
 function slug(value: string): string {
@@ -197,6 +198,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       commonDir: state.commonDir!,
       ...(selectedBaseRef ? { baseRef: selectedBaseRef } : {}),
       ...(branchRef ? { branchRef: branchRef.ref } : {}),
+      ...(checkedOut?.branch ? { checkoutBranch: checkedOut.branch } : {}),
     };
     plans.set(planId, plan);
     return { planId, expiresAt: new Date(plan.expires).toISOString(), action, canonicalPath, branch: body.branch, baseCommit, existingBranch: plan.existingBranch };
@@ -280,22 +282,24 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         const state = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
         if (state.commonDir !== plan.commonDir || state.head === null) throw new AppError(ERROR_CODES.PLAN_STALE, 'Repository changed since preview; refresh the plan.', { status: 409 });
         cwd = plan.canonicalPath;
-        if (plan.action === 'create') {
-          await withGitLock(project.hostId, plan.commonDir, async () => {
-            const latest = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
-            const stillExists = latest.branches.some((ref) => ref.label === plan!.branch || ref.label.endsWith(`/${plan!.branch}`));
-            const freshBase = plan!.branchRef !== undefined
-              ? latest.branches.find((ref) => ref.ref === plan!.branchRef)?.commit ?? null
-              : plan!.baseRef !== undefined
-                ? latest.branches.find((ref) => ref.ref === plan!.baseRef)?.commit ?? null
-                : latest.head;
-            if (latest.commonDir !== plan!.commonDir || stillExists !== plan!.existingBranch ||
-                (!plan!.existingBranch && freshBase !== plan!.baseCommit)) {
-              throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch or repository changed since preview; refresh the plan.', { status: 409 });
+        await withGitLock(project.hostId, plan.commonDir, async () => {
+          const latest = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
+          const stillExists = latest.branches.some((ref) => ref.label === plan!.branch || ref.label.endsWith(`/${plan!.branch}`));
+          const freshBase = plan!.branchRef !== undefined
+            ? latest.branches.find((ref) => ref.ref === plan!.branchRef)?.commit ?? null
+            : plan!.baseRef !== undefined
+              ? latest.branches.find((ref) => ref.ref === plan!.baseRef)?.commit ?? null
+              : latest.head;
+          if (latest.commonDir !== plan!.commonDir || stillExists !== plan!.existingBranch ||
+              freshBase !== plan!.baseCommit) {
+            throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch or repository changed since preview; refresh the plan.', { status: 409 });
+          }
+          if (plan!.action === 'reuse') {
+            const checkout = latest.worktrees.find((item) => item.path === plan!.canonicalPath);
+            if (checkout === undefined || checkout.branch !== plan!.checkoutBranch) {
+              throw new AppError(ERROR_CODES.PLAN_STALE, 'The planned checkout moved or changed branches; refresh the plan.', { status: 409 });
             }
-            if (plan!.existingBranch && plan!.action === 'create' && freshBase !== plan!.baseCommit) {
-              throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch tip changed since preview; refresh the plan.', { status: 409 });
-            }
+          } else {
             const exists = await runTarget(host, ['sh', '-c', '[ ! -e "$1" ] && [ ! -L "$1" ]', 'wd', cwd], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
             if (exists.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Worktree destination exists or is a symlink.', { status: 409 });
             const args = plan!.existingBranch
@@ -303,7 +307,9 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
               : ['worktree', 'add', '-b', plan!.branch, cwd, plan!.baseCommit];
             const result = await git(host, options.dataDir ?? resolveDataDir(), project.rootPath, args);
             if (result.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Git could not create the worktree; existing data was left untouched.', { status: 409 });
-          });
+          }
+        });
+        if (plan.action === 'create') {
           worktreeId = randomUUID();
         } else {
           cwd = plan.canonicalPath;

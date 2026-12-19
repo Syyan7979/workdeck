@@ -228,3 +228,31 @@ Landed on main in two rounds and pushed (main @ `7a4ef81ff3af`).
 
 - **G3 is COMPLETE**: feature implementation at `cd79d1f`, security hardening at `b49f369`, and Fastify type-only imports at `6dbf8f2`. The original combined integration verify reported aggregate PASS only; final post-hardening package, test, e2e and visual checks are detailed above.
 - G4 — runtime activity, unread/read state, and in-app notifications/push as appropriate — is the active next gate; it is not started.
+
+## 2026-12-19 — G4: Activity/runtime integration
+
+**Integration**
+
+- G4 API/web round integrated `5cc53e9106d5..43dbbe72526e` (4 commits, 14 files, +843/-10). Commits: `24cd911` authenticated activity API/SSE, `d608114` replay-to-live gap fix, `01a7390` activity drawer, and `43dbbe7` `activity.read` updates.
+- The API provides project list/filter/pagination, read-one/read-all through a cutoff, generation and event deduplication, stale/nested event rejection, and authenticated same-origin SSE with bounded replay/resync and a race-free buffered handoff. The web UI provides the project drawer, all/unread views, terminal navigation, unavailable handling for deleted terminals, unread markers, and project-scoped `activity.created`/`activity.read` updates.
+- G4 runtime round integrated `43dbbe72526e..8fa866f8bd88` (4 commits, 14 files, +904/-28). Commits: `ed8a401` isolated adapter prototypes, `482cb5d` local and SSH runtime wiring, `c3f3f9c` real-sshd remote spool delivery after browser PTY detach, and `8fa866f` generation revocation on CLI exit and shutdown cleanup.
+- Runtime integration uses per-invocation Claude/OpenCode hook/plugin configuration and Workdeck-owned local/SSH generation spools. Polling is independent of browser PTY attachment and uses strict managed SSH. Generations are registered/revoked on exit, stop, restart, terminal deletion, and project deletion. Event handling includes deduplication, bounded schema validation, nested-child filtering, and cleanup limited to owned generation directories. Generic terminal bell maps to attention; output scraping and inactivity-based completion are not used.
+- Integrated main HEAD is `8fa866f8bd885cac1fba74be1b44b06f306a2722`; main is ahead of `origin/main` by 8. Integration applied successfully; no push was performed.
+
+**Integration verification (combined, actual outcome)**
+
+- **PASS (91s; aggregate only; no per-step counts or visual-diff states reported)**:
+  `pnpm install --frozen-lockfile && pnpm -r typecheck && pnpm lint && pnpm -r build && pnpm test && pnpm test:e2e && RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare`
+- The integration helper reported overall PASS and apply. E2E and visual compare were included in the aggregate PASS; no individual e2e count or visual result/count was printed.
+- Task-level results (from their respective tasks, **not counts from the integrated run**): API activity tests **3 passed**; shared API/error tests **59**; web suite **123**; runtime-focused tests **11**; full server suite **136**; Claude/OpenCode adapter fixtures **4**. Server/shared typechecks and lint/build passed as reported.
+
+**Review and limitations**
+
+- The combined-spec reviewer checked all G4 criteria and reported no unmet criteria.
+- Installed Claude Code **2.1.350** and OpenCode **v2.6.4** versions and official hooks/plugin documentation were surveyed. Runtime delivery was validated through documented adapters, fixtures, and real-sshd transport, including spool delivery through the activity service after browser PTY detach and owned-resource cleanup locally and via real sshd.
+- No live model/API lifecycle session was run. Therefore no live Claude/OpenCode conversation or model lifecycle behavior is claimed. The aggregate verification does not provide separate e2e counts or visual diff states.
+
+**Gate status**
+
+- **G4 is COMPLETE** at `8fa866f8bd885cac1fba74be1b44b06f306a2722`; the combined verification passed as an aggregate and the combined-spec reviewer found no unmet criteria.
+- G4A — Artifacts — is the next gate and is **NOT STARTED**. G5 was not started; push delivery remains deferred to G5.

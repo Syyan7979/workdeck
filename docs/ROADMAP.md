@@ -69,10 +69,13 @@ implementation has progressed and does not modify any exit evidence.
   - Original combined integration verification PASS (90s), aggregate only. Final post-hardening verification passed: typecheck (4 packages), lint, build, tests (**339**: shared 74, database 16, web 120, server 129), e2e (3), and visual compare (desktop+mobile 2). Vite emitted a chunk-size warning; no per-state visual diffs were printed. Details are in docs/WORKLOG.md.
   - Post-review hardening disables system-global known_hosts on production SSH paths and requires matching WebSocket Origin before authentication/ticket use (close 1008 on missing/mismatch). Focused tests (17) and final full server suite (129) passed. The initial post-fix typecheck attempt was blocked by a generated pnpm peer symlink pointing into a removed task worktree; after repairing that generated link, all final checks passed. This was not a source type defect.
   - Known limitation: password prompting against non-root sshd was not fully tested (`UsePAM` unavailable); no public deployment or physical-device testing.
-- **G4 — Activity/runtime integration: NOT STARTED — active next gate.** Next scope: runtime activity, unread/read state, in-app notifications and push as appropriate.
-- **G4A — Artifacts: not started.**
+- **G4 — Activity/runtime integration: COMPLETE** at integrated main HEAD `8fa866f8bd885cac1fba74be1b44b06f306a2722` (8 commits across API/web and runtime rounds).
+  - Implemented authenticated activity APIs/SSE with bounded replay and race-free replay-to-live handoff, project-scoped read/unread state, activity drawer/navigation, and CLI activity adapters with generation-scoped local/SSH spools independent of browser PTY attachment.
+  - Combined integration verification passed in 91s: frozen install, typecheck, lint, build, tests, e2e, and visual compare. Aggregate only; no per-step counts or visual-diff states were reported. Task-level tests, clearly separate from that aggregate: API activity 3, shared API/error 59, web 123, runtime-focused 11, full server 136, and adapter fixtures 4. Combined-spec reviewer found no unmet criteria. Details and limitations are recorded in docs/WORKLOG.md.
+  - No live model/API lifecycle session was run; adapter fixtures, documented integration, and real-sshd transport were tested instead. No push was performed.
+- **G4A — Artifacts: NOT STARTED — next gate.**
 - **G5 — Mobile/PWA/notifications: not started.**
 - **G6 — Deploy/reliability: not started.**
 
-G4, G4A, G5 and G6 remain not started. The gate table remains the authoritative
-acceptance contract; no untested capability is claimed.
+G4A, G5 and G6 remain not started. The gate table remains the authoritative
+acceptance contract; no untested capability is claimed. Push delivery remains deferred to G5.

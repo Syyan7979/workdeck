@@ -36,7 +36,8 @@ const api = vi.hoisted(() => {
     planStaleOnce: boolean;
     runtimeMissingOnce: boolean;
     operationFailure: {code:string;message:string}|null;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null };
+    activities: Array<{id:string;projectId:string;terminalId:string|null;terminalName:string|null;branch:string|null;kind:string;title:string;detail?:string;observedAt:string;readAt:string|null}>;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [] };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -107,6 +108,10 @@ vi.mock('../../api/hooks', async () => {
   useStopTerminal: () => api.mutation('stopTerminal'),
   useRestartTerminal: () => api.mutation('restartTerminal'),
   useDeleteTerminal: () => api.mutation('deleteTerminal'),
+  useActivityEvents: () => undefined,
+  useActivity: (_projectId: string, unread: boolean) => ({ data: { items: api.state.activities.filter((item) => !unread || item.readAt === null), unreadCount: api.state.activities.filter((item) => item.readAt === null).length, nextCursor: null }, isPending: false, isError: false }),
+  useMarkActivityRead: () => api.mutation('markActivityRead'),
+  useMarkAllActivityRead: () => api.mutation('markAllActivityRead'),
   useDirectories: () => ({ data: api.state.directories ?? undefined }),
   };
 });
@@ -387,18 +392,49 @@ describe('workspace topbar', () => {
     expect(hostLine?.querySelector('.dot')?.className).toContain('green');
   });
 
-  it('renders the header triggers disabled with honest reasons and hides zero badges', () => {
+  it('renders the activity trigger enabled and hides zero badges', () => {
     renderWorkspace();
     const artifacts = container?.querySelector<HTMLButtonElement>('.artifact-trigger');
     const activity = container?.querySelector<HTMLButtonElement>('.activity-trigger');
     expect(artifacts?.disabled).toBe(true);
-    expect(activity?.disabled).toBe(true);
+    expect(activity?.disabled).toBe(false);
     expect(artifacts?.getAttribute('aria-label')).toContain('arrives in G4A');
-    expect(activity?.getAttribute('aria-label')).toContain('arrives in G4');
+    expect(activity?.getAttribute('aria-label')).toContain('Project activity');
     expect(activity?.getAttribute('aria-label')).toContain('0 unread');
     expect(activity?.getAttribute('aria-label')).toContain('0 unread');
     // Zero counts: no badges are rendered at all.
     expect(container?.querySelectorAll('.header-count').length).toBe(0);
+  });
+
+  it('opens the project activity drawer, filters unread, and marks events read', () => {
+    api.state.activities = [
+      { id: 'a1', projectId: 'p1', terminalId: 't2', terminalName: 'Props', branch: 'workdeck/props', kind: 'needs_input', title: 'Needs input', detail: 'Permission requested', observedAt: '2026-12-19T07:10:00Z', readAt: null },
+      { id: 'a2', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main', kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00Z', readAt: '2026-12-19T07:01:00Z' },
+    ];
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    expect(text('.activity-panel')).toContain('Needs input');
+    expect(text('.activity-panel')).toContain('Permission requested');
+    click(container?.querySelector('[role="tab"][aria-selected="false"]'));
+    expect(text('.activity-panel')).toContain('Needs input');
+    expect(text('.activity-panel')).not.toContain('Attention');
+    click(container?.querySelector('.activity-event'));
+    expect(api.calls.some((call) => call.name === 'markActivityRead')).toBe(true);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(true);
+    expect((api.calls.find((call) => call.name === 'updateProject')?.vars as {body:{selectedTerminalId:string}}).body.selectedTerminalId).toBe('t2');
+  });
+
+  it('does not redirect activity for a deleted terminal and captures mark-all cutoff', () => {
+    api.state.activities = [{ id: 'a3', projectId: 'p1', terminalId: 'gone', terminalName: 'Deleted', branch: null, kind: 'error', title: 'Runtime error', observedAt: '2026-12-19T07:10:00Z', readAt: null }];
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    expect(text('.activity-event')).toContain('Unavailable');
+    const markAllButton = Array.from(container?.querySelectorAll('button') ?? []).find((button) => button.textContent?.includes('Mark all read'));
+    click(markAllButton);
+    const cutoff = (api.calls.find((call) => call.name === 'markAllActivityRead')?.vars as {through:string}).through;
+    expect(Number.isNaN(Date.parse(cutoff))).toBe(false);
+    click(container?.querySelector('.activity-event'));
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
   });
 
   it('shows the unread header-count from the real project unreadCount', () => {

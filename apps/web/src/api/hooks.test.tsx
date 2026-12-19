@@ -66,6 +66,7 @@ const directoryProbeFixture = {
 
 interface Harness<T> {
   read(): T | undefined;
+  client: QueryClient;
 }
 
 let container: HTMLDivElement | null = null;
@@ -98,6 +99,7 @@ async function renderHook<T>(useHook: () => T): Promise<Harness<T>> {
   });
   return {
     read: () => box.current,
+    client: queryClient,
   };
 }
 
@@ -153,6 +155,45 @@ afterEach(async () => {
 // --- tests ---------------------------------------------------------------
 
 describe('queries', () => {
+  it('applies SSE activity only to its project and does not touch preferences', async () => {
+    const initialActivity = {
+      id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00.000Z', readAt: null,
+    };
+    fetchMock.mockImplementation(async (url: string) => url === '/api/v1/projects/p1/activity?unread=false&limit=50'
+      ? jsonResponse(200, { items: [initialActivity], nextCursor: null, unreadCount: 1 })
+      : jsonResponse(404, {}));
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+      constructor(_url: string, options?: EventSourceInit) {
+        expect(options?.withCredentials).toBe(true);
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true);
+      return hooks.useActivity('p1', false);
+    });
+    await until(() => expect(harness.read()?.data?.items).toHaveLength(1));
+    const otherProject = { id: 'evt-2', type: 'activity.created', projectId: 'p2', occurredAt: '2026-12-19T07:01:00.000Z',
+      payload: { ...initialActivity, id: 'a2', projectId: 'p2', title: 'Other project' } };
+    act(() => listeners.get('activity.created')?.({ data: JSON.stringify(otherProject), type: 'activity.created' } as MessageEvent<string>));
+    await settle();
+    expect(harness.read()?.data?.items).toHaveLength(1);
+    const thisProject = { ...otherProject, id: 'evt-3', projectId: 'p1',
+      payload: { ...initialActivity, id: 'a3', title: 'New attention', observedAt: '2026-12-19T07:02:00.000Z' } };
+    act(() => listeners.get('activity.created')?.({ data: JSON.stringify(thisProject), type: 'activity.created' } as MessageEvent<string>));
+    await settle();
+    expect(harness.read()?.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    expect(callsTo('/preferences').length).toBe(0);
+    expect(callsTo('/preferences').some(([, init]) => init?.method === 'PATCH')).toBe(false);
+  });
+
   it('loads hosts, the project list and the project detail', async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url === '/api/v1/hosts') {

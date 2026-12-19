@@ -8,10 +8,12 @@
  * the same rules. Endpoints added in G2 are coded exactly against the
  * contract in design/reference/v1.1/docs/API-CONTRACTS.md.
  */
+import * as React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { z } from 'zod';
 import {
   ConfirmedBodySchema,
+  ActivitySchema,
   CreateProjectBodySchema,
   OperationSchema,
   PatchProjectBodySchema,
@@ -27,6 +29,8 @@ import {
   type PreferencesPatch,
   type Project,
   type Terminal,
+  type Activity,
+  SseEventSchema,
 } from '@workdeck/shared';
 import {
   ApiError,
@@ -128,6 +132,150 @@ export const projectKeys = {
 };
 
 export const preferencesKey = ['preferences'] as const;
+
+export interface ActivityPage {
+  items: Activity[];
+  nextCursor: string | null;
+  unreadCount: number;
+}
+
+const ActivityPageSchema = z.object({
+  items: ActivitySchema.array(),
+  nextCursor: z.string().nullable(),
+  unreadCount: z.number().int().nonnegative(),
+});
+
+export const activityKey = (projectId: string, unread: boolean) =>
+  ['projects', projectId, 'activity', unread] as const;
+
+export async function fetchActivity(projectId: string, unread = false): Promise<ActivityPage> {
+  const body = await apiFetch<unknown>(
+    `/projects/${encodeURIComponent(projectId)}/activity?unread=${unread}&limit=50`,
+  );
+  return ActivityPageSchema.parse(body);
+}
+
+export function useActivity(projectId: string | null, unread: boolean) {
+  return useQuery({
+    queryKey: activityKey(projectId ?? '', unread),
+    queryFn: () => fetchActivity(projectId as string, unread),
+    enabled: projectId !== null,
+  });
+}
+
+export function useMarkActivityRead() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ projectId, eventId }: { projectId: string; eventId: string }) => {
+      const body = await apiFetch<unknown>(
+        `/projects/${encodeURIComponent(projectId)}/activity/${encodeURIComponent(eventId)}`,
+        { method: 'PATCH', body: { read: true } },
+      );
+      return ActivitySchema.safeParse(body).data ?? null;
+    },
+    onSuccess: (activity, { projectId, eventId }) => {
+      for (const unread of [true, false]) {
+        queryClient.setQueryData<ActivityPage>(activityKey(projectId, unread), (previous) => {
+          if (previous === undefined) return previous;
+          const old = previous.items.find((item) => item.id === eventId);
+          const updated = activity ?? (old === undefined ? null : { ...old, readAt: new Date().toISOString() });
+          if (updated === null) return previous;
+          const wasUnread = old?.readAt === null;
+          return {
+            ...previous,
+            items: previous.items.map((item) => item.id === eventId ? updated : item)
+              .filter((item) => !unread || item.readAt === null),
+            unreadCount: Math.max(0, previous.unreadCount - (wasUnread ? 1 : 0)),
+          };
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+      if (activity === null) {
+        void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
+      }
+    },
+  });
+}
+
+export function useMarkAllActivityRead() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, through }: { projectId: string; through: string }) =>
+      apiFetch<{ unreadCount: number }>(
+        `/projects/${encodeURIComponent(projectId)}/activity/read-all`,
+        { method: 'POST', body: { through } },
+      ),
+    onSuccess: (_result, { projectId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+    },
+  });
+}
+
+/** Keep activity metadata live; EventSource uses same-origin cookies by default. */
+export function useActivityEvents(projectId: string | null, enabled: boolean) {
+  const queryClient = useQueryClient();
+  React.useEffect(() => {
+    if (projectId === null || !enabled) return;
+    const source = new EventSource('/api/v1/events', { withCredentials: true });
+    const handleMessage = (message: MessageEvent<string>) => {
+      let raw: unknown;
+      try { raw = JSON.parse(message.data) as unknown; } catch { raw = undefined; }
+      if (message.type === 'resync_required' || message.data === 'resync_required' ||
+        (typeof raw === 'object' && raw !== null && 'type' in raw && raw.type === 'resync_required')) {
+        void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
+        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        return;
+      }
+      const parsed = SseEventSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.projectId !== projectId) return;
+      if (parsed.data.type === 'activity.read') {
+        const readActivity = ActivitySchema.safeParse(parsed.data.payload);
+        if (!readActivity.success || readActivity.data.projectId !== projectId) {
+          void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
+          return;
+        }
+        for (const unreadOnly of [false, true]) {
+          queryClient.setQueryData<ActivityPage>(activityKey(projectId, unreadOnly), (previous) => {
+            if (previous === undefined) return previous;
+            const wasUnread = previous.items.some((item) => item.id === readActivity.data.id && item.readAt === null);
+            return {
+              ...previous,
+              items: previous.items.map((item) => item.id === readActivity.data.id ? readActivity.data : item)
+                .filter((item) => !unreadOnly || item.readAt === null),
+              unreadCount: Math.max(0, previous.unreadCount - (wasUnread ? 1 : 0)),
+            };
+          });
+        }
+        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        return;
+      }
+      if (parsed.data.type !== 'activity.created') return;
+      const activity = ActivitySchema.safeParse(parsed.data.payload);
+      if (!activity.success || activity.data.projectId !== projectId) return;
+      for (const unreadOnly of [false, true]) {
+        queryClient.setQueryData<ActivityPage>(activityKey(projectId, unreadOnly), (previous) => {
+          if (previous === undefined) return previous;
+          const alreadyPresent = previous.items.some((item) => item.id === activity.data.id);
+          const items = unreadOnly
+            ? activity.data.readAt === null ? [activity.data, ...previous.items] : previous.items
+            : [activity.data, ...previous.items];
+          return {
+            ...previous,
+            items: items.filter((item, index) => items.findIndex((candidate) => candidate.id === item.id) === index),
+            unreadCount: previous.unreadCount + (activity.data.readAt === null && !alreadyPresent ? 1 : 0),
+          };
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+      void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
+    };
+    source.onmessage = handleMessage;
+    source.addEventListener('activity.created', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('resync_required', (message) => handleMessage(message as MessageEvent<string>));
+    return () => source.close();
+  }, [enabled, projectId, queryClient]);
+}
 
 /** True when a mutation failed because the preferences version went stale. */
 export function isVersionConflict(error: unknown): boolean {

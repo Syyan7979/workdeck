@@ -13,6 +13,7 @@ import { useNavigate, useParams } from 'react-router';
 import { FONT_SIZES, type FontSize, type Project, type Terminal } from '@workdeck/shared';
 import { ApiError } from '../../api/client';
 import {
+  useActivityEvents,
   useDeleteTerminal,
   useProject,
   useRestartTerminal,
@@ -30,6 +31,7 @@ import NewTerminalModal from './NewTerminalModal';
 import { connectionColor, headerCount, hostLine, shortPath } from './status';
 import TerminalCard, { type CardAnchorRect } from './TerminalCard';
 import TerminalPaneSection from './TerminalPaneSection';
+import ActivityDrawer from './ActivityDrawer';
 import { useMediaQuery } from './useMediaQuery';
 
 interface TerminalMenuState {
@@ -69,6 +71,8 @@ export default function WorkspacePage() {
   const newTerminalOpen = useUiStore((state) => state.workspace.newTerminalOpen);
   const setNewTerminalOpen = useUiStore((state) => state.setNewTerminalOpen);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
+  const activityOpen = useUiStore((state) => state.workspace.activityOpen);
+  const setActivityOpen = useUiStore((state) => state.setActivityOpen);
   const setMobileTerminalFocus = useUiStore((state) => state.setMobileTerminalFocus);
 
   const updateProject = useUpdateProject();
@@ -76,6 +80,7 @@ export default function WorkspacePage() {
   const stopTerminal = useStopTerminal();
   const restartTerminal = useRestartTerminal();
   const deleteTerminal = useDeleteTerminal();
+  useActivityEvents(projectId, true);
 
   const [terminalMenu, setTerminalMenu] = useState<TerminalMenuState | null>(null);
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
@@ -132,6 +137,20 @@ export default function WorkspacePage() {
         { onError: (error) => failureToast('Selection', error) },
       );
     }
+  }
+
+  function handleActivitySelect(event: import('@workdeck/shared').Activity): void {
+    setActivityOpen(false);
+    if (event.terminalId === null) {
+      showToast('This activity is not associated with a terminal.');
+      return;
+    }
+    const terminal = terminals.find((candidate) => candidate.id === event.terminalId);
+    if (terminal === undefined) {
+      showToast('This terminal is no longer available.');
+      return;
+    }
+    handleSelect(terminal);
   }
 
   function copyDirectory(terminal: Terminal): void {
@@ -245,9 +264,10 @@ export default function WorkspacePage() {
           <button
             type="button"
             className="ghost header-icon activity-trigger"
-            disabled
-            title="The activity feed arrives in G4"
-            aria-label={`Project activity, ${unread} unread — the activity feed arrives in G4`}
+            title="Project activity"
+            aria-label={`Project activity, ${unread} unread`}
+            aria-expanded={activityOpen}
+            onClick={() => setActivityOpen(!activityOpen)}
           >
             <Icon name="bell" />
             {unread > 0 ? <span className="header-count" aria-hidden="true">{headerCount(unread)}</span> : null}
@@ -328,6 +348,14 @@ export default function WorkspacePage() {
           </section>
         )}
       </main>
+      {activityOpen ? (
+        <ActivityDrawer
+          projectId={project.id}
+          terminals={terminals}
+          onClose={() => setActivityOpen(false)}
+          onSelect={handleActivitySelect}
+        />
+      ) : null}
       {terminalMenu !== null ? (
         <Menu
           anchorRect={terminalMenu.anchorRect}

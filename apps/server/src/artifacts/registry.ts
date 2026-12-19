@@ -7,6 +7,17 @@
  * (available/changed/missing/denied/unreachable) are updated from live
  * observations and never fabricated. Root deletion and terminal deletion are
  * metadata-only — host files are never removed.
+ *
+ * Retention policy: artifact rows are never pruned. Their availability
+ * metadata is the truthful record of what was observed on the host; deleting
+ * rows would fabricate history. The only artifact-owned metadata that is
+ * safe to bound is the CLI registration idempotency records in app_config
+ * (pruned after a configurable retention window; a late replay of a pruned
+ * registrationId simply revalidates and re-registers the same canonical
+ * paths). Stream targets (download, ZIP entries) and registration hashes
+ * are revalidated against a fresh probe right before/after the byte
+ * operation so a symlink swap in the probe→open window is rejected instead
+ * of streamed or recorded.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -88,6 +99,8 @@ export interface ArtifactLimits {
   zipTimeoutMs: number;
   zipMaxConcurrency: number;
   registrationHashTimeoutMs: number;
+  /** Days to keep CLI registration idempotency records; 0 disables pruning. */
+  registrationRecordRetentionDays: number;
 }
 
 export const DEFAULT_ARTIFACT_LIMITS: ArtifactLimits = {
@@ -104,7 +117,10 @@ export const DEFAULT_ARTIFACT_LIMITS: ArtifactLimits = {
   zipTimeoutMs: 5 * 60_000,
   zipMaxConcurrency: 3,
   registrationHashTimeoutMs: 60_000,
+  registrationRecordRetentionDays: 7,
 };
+
+const REGISTRATION_CONFIG_PREFIX = 'artifact.registration.';
 
 const TRANSPORT_CODES = new Set([
   'HOST_UNREACHABLE',
@@ -206,6 +222,10 @@ export class ArtifactRegistryService {
     this.publisher = options.publisher;
     this.dataDir = options.dataDir;
     this.limits = { ...DEFAULT_ARTIFACT_LIMITS, ...(options.limits ?? {}) };
+    const rawRetention = process.env['WORKDECK_ARTIFACT_REGISTRATION_RETENTION_DAYS'];
+    if (rawRetention !== undefined && /^\d+$/.test(rawRetention)) {
+      this.limits.registrationRecordRetentionDays = Number(rawRetention);
+    }
     this.hostStatus = options.hostStatus;
   }
 
@@ -1062,7 +1082,28 @@ export class ArtifactRegistryService {
   // -------------------------------------------------------------------------
 
   private registrationConfigKey(registrationId: string): string {
-    return `artifact.registration.${registrationId}`;
+    return `${REGISTRATION_CONFIG_PREFIX}${registrationId}`;
+  }
+
+  /**
+   * Bounded retention for CLI registration idempotency records. These
+   * app_config rows exist only so a retried registrationId can replay its
+   * exact response; after the retention window a late replay simply
+   * revalidates and re-registers the same canonical paths (rows dedupe by
+   * host+project+canonical path), so pruning stale records is safe. A
+   * retention of 0 disables pruning. Artifact rows themselves are never
+   * pruned here: availability metadata is the truthful observation record.
+   */
+  pruneStaleRegistrationRecords(now: Date = new Date()): number {
+    const days = this.limits.registrationRecordRetentionDays;
+    if (!Number.isFinite(days) || days <= 0) return 0;
+    const cutoff = new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+    const result = this.database.sqlite
+      .prepare(
+        `DELETE FROM app_config WHERE key LIKE '${REGISTRATION_CONFIG_PREFIX}%' AND updated_at < ?`,
+      )
+      .run(cutoff);
+    return result.changes;
   }
 
   private readRegistrationRecord(registrationId: string): StoredRegistrationRecord | null {
@@ -1146,6 +1187,7 @@ export class ArtifactRegistryService {
     context: ArtifactRegistrationContext,
     body: ArtifactRegisterBody,
   ): Promise<ArtifactRegisterResponse> {
+    this.pruneStaleRegistrationRecords();
     const project = this.loadProject(context.projectId);
     const hostRow = this.loadHostRow(project);
     const terminal = this.database.db
@@ -1272,6 +1314,55 @@ export class ArtifactRegistryService {
           path: item.path,
           code: error instanceof AppError ? error.code : 'ARTIFACT_UNAVAILABLE',
           message: error instanceof AppError ? error.message : 'Path could not be read on the terminal host.',
+        });
+        continue;
+      }
+      // Post-hash identity check: the hashed bytes must belong to the same
+      // canonical non-symlink file that was probed. A symlink swap or rewrite
+      // between the probe and the hash is reported as an honest failure
+      // instead of recording a hash of other content.
+      let after: TargetPathProbe;
+      try {
+        after = await probeTargetPath(host, this.dataDir, item.realPath, {
+          timeoutMs: this.limits.probeTimeoutMs,
+        });
+      } catch (error) {
+        if (error instanceof AppError && TRANSPORT_CODES.has(error.code)) {
+          throw artifactTransportError(error);
+        }
+        failures.push({
+          path: item.path,
+          code: 'ARTIFACT_UNAVAILABLE',
+          message: 'Path could not be re-verified on the terminal host.',
+        });
+        continue;
+      }
+      if (after.isSymlink || (after.realPath !== null && after.realPath !== item.realPath)) {
+        failures.push({
+          path: item.path,
+          code: 'ARTIFACT_PATH_DENIED',
+          message: 'Path was replaced by a symlink or non-canonical target during registration.',
+        });
+        continue;
+      }
+      if (!after.exists || after.denied || !after.isFile || !after.readable) {
+        failures.push({
+          path: item.path,
+          code: 'ARTIFACT_UNAVAILABLE',
+          message: 'Path became unavailable while it was being registered.',
+        });
+        continue;
+      }
+      if (
+        after.sizeBytes !== item.probe.sizeBytes ||
+        (after.modifiedAt !== null &&
+          item.probe.modifiedAt !== null &&
+          after.modifiedAt !== item.probe.modifiedAt)
+      ) {
+        failures.push({
+          path: item.path,
+          code: 'ARTIFACT_CHANGED',
+          message: 'Path changed on the host while it was being registered; register it again.',
         });
         continue;
       }
@@ -1496,7 +1587,26 @@ export class ArtifactRegistryService {
     };
   }
 
+  /**
+   * Revalidate a row immediately before opening its byte stream. The access
+   * probe and the stream open are two separate target operations; a file
+   * swapped to a symlink, replaced or removed in between is rejected here
+   * instead of streamed. (The residual probe→open window is inherent to the
+   * target seam and tracked as a known limitation.)
+   */
+  private async revalidateStreamTarget(project: ProjectRow, row: ArtifactRow): Promise<ArtifactRow> {
+    const outcome = await this.probeArtifactFresh(row, project);
+    this.publishAvailabilityOutcomes(project.id, [outcome]);
+    const error = this.artifactAccessError(outcome);
+    if (error !== null) throw error;
+    if (outcome.state !== 'available') {
+      throw new AppError('ARTIFACT_UNAVAILABLE', 'The artifact is not available.');
+    }
+    return outcome.row;
+  }
+
   async openDownloadStream(access: ArtifactAccessResult): Promise<TargetFileStream> {
+    await this.revalidateStreamTarget(access.project, access.row);
     try {
       return await openTargetFileStream(access.host, this.dataDir, access.row.canonicalPath, {
         timeoutMs: this.limits.streamTimeoutMs,
@@ -1575,13 +1685,24 @@ export class ArtifactRegistryService {
   }
 
   /**
-   * Streamed archive entry source. Opening is lazy and bounded by the
-   * caller's concurrency semaphore; errors propagate to abort the archive.
+   * Streamed archive entry source with per-entry revalidation. Opening is
+   * lazy and bounded by the caller's concurrency semaphore, and each entry
+   * is re-probed right before it opens — entries validated up front may only
+   * stream much later. Errors propagate to abort the archive: an honest hard
+   * failure, never a silently omitted entry.
    */
-  openZipEntryStream(host: TargetHost, filePath: string): Promise<TargetFileStream> {
-    return openTargetFileStream(host, this.dataDir, filePath, {
-      timeoutMs: this.limits.streamTimeoutMs,
-    });
+  async openZipEntryStreamChecked(project: ProjectRow, row: ArtifactRow): Promise<TargetFileStream> {
+    const checked = await this.revalidateStreamTarget(project, row);
+    const hostRow = this.loadHostRow(project);
+    const host = targetHostOf(hostRow);
+    try {
+      return await openTargetFileStream(host, this.dataDir, checked.canonicalPath, {
+        timeoutMs: this.limits.streamTimeoutMs,
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw artifactTransportError(error);
+      throw error;
+    }
   }
 
   /** Optional helper kept for route validation symmetry; no shell used. */

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
@@ -1564,6 +1565,668 @@ describe('terminal and project artifact lifecycle', () => {
       expect(fs.readFileSync(filePath, 'utf8')).toBe('# keep');
       const listAfter = await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`);
       expectErrorBody(listAfter, 404, 'PROJECT_NOT_FOUND');
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+});
+
+describe('G6 audit: authorization, symlink/traversal, large streaming, retention', () => {
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** Raw-socket POST /download-zip so backpressure and aborts are observable. */
+  function postZipRaw(
+    address: string,
+    session: AuthedSession,
+    projectId: string,
+    artifactIds: string[],
+  ): Promise<http.IncomingMessage> {
+    const body = JSON.stringify({ artifactIds });
+    return new Promise((resolve) => {
+      const req = http.request(
+        `${address}/api/v1/projects/${projectId}/artifacts/download-zip`,
+        {
+          method: 'POST',
+          headers: {
+            cookie: session.jar.header(),
+            'x-csrf-token': session.csrfToken,
+            'content-type': 'application/json',
+            'content-length': String(Buffer.byteLength(body)),
+          },
+        },
+        (res) => resolve(res),
+      );
+      // Late socket errors (server-side abort) are observed on the response
+      // stream instead; the request promise is already settled by then.
+      req.on('error', () => undefined);
+      req.end(body);
+    });
+  }
+
+  interface DrainedResponse {
+    bytes: Buffer;
+    aborted: boolean;
+  }
+
+  async function drainResponse(res: http.IncomingMessage): Promise<DrainedResponse> {
+    const chunks: Buffer[] = [];
+    let aborted = false;
+    res.on('data', (chunk: Buffer) => chunks.push(chunk));
+    res.on('aborted', () => {
+      aborted = true;
+    });
+    res.on('error', () => {
+      aborted = true;
+    });
+    await new Promise<void>((resolve) => {
+      res.on('close', resolve);
+    });
+    return { bytes: Buffer.concat(chunks), aborted: aborted || res.aborted };
+  }
+
+  it('rejects expired, revoked and absent registration tokens without echoing them', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-token-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Tokens');
+      const file = path.join(root, 'f.txt');
+      fs.writeFileSync(file, 'token target');
+      const body = { paths: ['f.txt'], cwd: root, registrationId: 'token-check' };
+
+      const expired = ctx.app.artifactRegistration.issueToken({
+        projectId: project.id,
+        terminalId: terminal.id,
+        ttlMs: 1,
+      });
+      await sleep(25);
+      const expiredResponse = await register(ctx, expired.token, body);
+      expectErrorBody(expiredResponse, 401, 'AUTH_REQUIRED');
+      expect(expiredResponse.body).not.toContain(expired.token);
+
+      const revoked = issueToken(ctx, project.id, terminal.id);
+      ctx.app.artifactRegistration.revokeToken(revoked);
+      const revokedResponse = await register(ctx, revoked, body);
+      expectErrorBody(revokedResponse, 401, 'AUTH_REQUIRED');
+      expect(revokedResponse.body).not.toContain(revoked);
+
+      // A token bound to a foreign claimed project is never issued.
+      expect(() =>
+        ctx.app.artifactRegistration.issueToken({
+          terminalId: terminal.id,
+          projectId: 'not-a-project',
+        }),
+      ).toThrow();
+
+      // A valid token still works after the failures above.
+      const good = issueToken(ctx, project.id, terminal.id);
+      const ok = await register(ctx, good, body);
+      expect(ok.statusCode, ok.body).toBe(200);
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('requires authentication on every artifact route (no public endpoint)', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-authz-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Authz');
+      const file = path.join(root, 'authz.txt');
+      fs.writeFileSync(file, 'authz');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const registered = await register(ctx, token, {
+        paths: ['authz.txt'],
+        cwd: root,
+        registrationId: 'authz-reg',
+      });
+      const artifactId = (registered.json() as { items: Artifact[] }).items[0]!.id;
+      const rootCreated = await inject(ctx, 'POST', `/api/v1/projects/${project.id}/artifact-roots`, {
+        path: root,
+        discoveryEnabled: true,
+      });
+      const rootId = (rootCreated.json() as ArtifactRoot).id;
+
+      const anonymousChecks: Array<[string, string, unknown]> = [
+        ['GET', `/api/v1/projects/${project.id}/artifacts`, undefined],
+        ['GET', `/api/v1/projects/${project.id}/artifacts/${artifactId}`, undefined],
+        ['GET', `/api/v1/projects/${project.id}/artifacts/${artifactId}/preview`, undefined],
+        ['GET', `/api/v1/projects/${project.id}/artifacts/${artifactId}/download`, undefined],
+        ['POST', `/api/v1/projects/${project.id}/artifacts/download-zip`, { artifactIds: [artifactId] }],
+        ['GET', `/api/v1/projects/${project.id}/artifact-roots`, undefined],
+        ['POST', `/api/v1/projects/${project.id}/artifact-roots`, { path: root, discoveryEnabled: true }],
+        ['PATCH', `/api/v1/projects/${project.id}/artifact-roots/${rootId}`, { discoveryEnabled: false }],
+        ['DELETE', `/api/v1/projects/${project.id}/artifact-roots/${rootId}`, undefined],
+        ['POST', `/api/v1/projects/${project.id}/artifacts/refresh`, {}],
+      ];
+      for (const [method, url, payload] of anonymousChecks) {
+        const response = await ctx.app.inject({
+          method,
+          url,
+          ...(method !== 'GET' && payload !== undefined ? { payload: payload as Record<string, unknown> } : {}),
+        });
+        expectErrorBody(response, 401, 'AUTH_REQUIRED');
+      }
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('scopes artifact/terminal/root access per project with no cross-project leakage', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-cross-');
+    try {
+      const projectA = await createProject(ctx, root, 'Project A');
+      const projectB = await createProject(ctx, root, 'Project B');
+      const terminalA = await createTerminal(ctx, projectA.id, 'A Terminal');
+      const tokenA = issueToken(ctx, projectA.id, terminalA.id);
+      const file = path.join(root, 'a-file.txt');
+      fs.writeFileSync(file, 'project A file');
+      const registered = await register(ctx, tokenA, {
+        paths: ['a-file.txt'],
+        cwd: root,
+        registrationId: 'cross-a',
+      });
+      const artifactA = (registered.json() as { items: Artifact[] }).items[0]!;
+      const rootCreated = await inject(ctx, 'POST', `/api/v1/projects/${projectA.id}/artifact-roots`, {
+        path: root,
+        discoveryEnabled: false,
+      });
+      const rootA = (rootCreated.json() as ArtifactRoot).id;
+
+      const crossArtifact = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${projectB.id}/artifacts/${artifactA.id}`,
+      );
+      expectErrorBody(crossArtifact, 404, 'ARTIFACT_NOT_FOUND');
+      const crossDownload = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${projectB.id}/artifacts/${artifactA.id}/download`,
+      );
+      expectErrorBody(crossDownload, 404, 'ARTIFACT_NOT_FOUND');
+      const crossZip = await inject(ctx, 'POST', `/api/v1/projects/${projectB.id}/artifacts/download-zip`, {
+        artifactIds: [artifactA.id],
+      });
+      expectErrorBody(crossZip, 404, 'ARTIFACT_NOT_FOUND');
+      const crossTerminalFilter = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${projectB.id}/artifacts?terminalId=${terminalA.id}`,
+      );
+      expectErrorBody(crossTerminalFilter, 404, 'TERMINAL_NOT_FOUND');
+
+      const crossRootPatch = await inject(ctx, 'PATCH', `/api/v1/projects/${projectB.id}/artifact-roots/${rootA}`, {
+        discoveryEnabled: true,
+      });
+      expectErrorBody(crossRootPatch, 404, 'ARTIFACT_NOT_FOUND');
+      const crossRootDelete = await inject(ctx, 'DELETE', `/api/v1/projects/${projectB.id}/artifact-roots/${rootA}`);
+      expectErrorBody(crossRootDelete, 404, 'ARTIFACT_NOT_FOUND');
+      const crossRootCreate = await inject(ctx, 'POST', `/api/v1/projects/${projectB.id}/artifact-roots`, {
+        terminalId: terminalA.id,
+        path: root,
+        discoveryEnabled: false,
+      });
+      expectErrorBody(crossRootCreate, 404, 'TERMINAL_NOT_FOUND');
+      const crossRefresh = await inject(ctx, 'POST', `/api/v1/projects/${projectB.id}/artifacts/refresh`, {
+        rootIds: [rootA],
+      });
+      expectErrorBody(crossRefresh, 400, 'VALIDATION_ERROR');
+      // The failed cross-project operations changed nothing in project A.
+      const rootsAfter = (await inject(ctx, 'GET', `/api/v1/projects/${projectA.id}/artifact-roots`)).json() as ArtifactRoot[];
+      expect(rootsAfter.map((entry) => entry.id)).toContain(rootA);
+      expect(rootsAfter.find((entry) => entry.id === rootA)?.discoveryEnabled).toBe(false);
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('enforces NUL/traversal/absolute path policy and dedupes duplicate canonical registrations', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-paths-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Paths');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const dup = path.join(root, 'dup.txt');
+      fs.writeFileSync(dup, 'duplicate target');
+
+      const nulRoot = await inject(ctx, 'POST', `/api/v1/projects/${project.id}/artifact-roots`, {
+        path: `${root}/bad\u0000dir`,
+        discoveryEnabled: false,
+      });
+      expectErrorBody(nulRoot, 400, 'INVALID_PATH');
+
+      const badCwd = await register(ctx, token, {
+        paths: ['dup.txt'],
+        cwd: `root\u0000`,
+        registrationId: 'nul-cwd',
+      });
+      expectErrorBody(badCwd, 400, 'INVALID_PATH');
+      expect(badCwd.body).not.toContain(token);
+
+      const response = await register(ctx, token, {
+        paths: [
+          'dup.txt',
+          './dup.txt',
+          path.join(root, 'dup.txt'),
+          'bad\u0000name.txt',
+          '/etc/passwd',
+          'nested/../dup.txt',
+        ],
+        cwd: root,
+        registrationId: 'path-policy',
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      const body = response.json() as {
+        items: Artifact[];
+        failures: Array<{ path: string; code: string }>;
+      };
+      // All three spellings resolve to one canonical row.
+      expect(body.items).toHaveLength(1);
+      const failures = new Map(body.failures.map((failure) => [failure.path, failure.code]));
+      expect(failures.get('bad\u0000name.txt')).toBe('INVALID_PATH');
+      expect(failures.get('/etc/passwd')).toBe('ARTIFACT_PATH_DENIED');
+      expect(failures.get('nested/../dup.txt')).toBe('ARTIFACT_PATH_DENIED');
+      const list = (await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`)).json() as ArtifactList;
+      expect(list.items.filter((item) => item.name === 'dup.txt')).toHaveLength(1);
+      expect(list.totalCount).toBe(1);
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('rejects symlink swaps before preview, hash re-registration and ZIP selection without leaking swapped bytes', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-swap-');
+    const outside = makeTempDir('workdeck-art-swap-out-');
+    try {
+      const secretPath = path.join(outside, 'swap-secret.txt');
+      fs.writeFileSync(secretPath, 'outside swap secret');
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Swapper');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const file = path.join(root, 'swapme.txt');
+      fs.writeFileSync(file, 'original registered content');
+      const originalSha = sha256File(file);
+      const registered = await register(ctx, token, {
+        paths: ['swapme.txt'],
+        cwd: root,
+        registrationId: 'swap-reg',
+      });
+      const artifact = (registered.json() as { items: Artifact[] }).items[0]!;
+
+      fs.rmSync(file);
+      fs.symlinkSync(secretPath, file);
+
+      const swappedPreview = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${project.id}/artifacts/${artifact.id}/preview`,
+      );
+      expectErrorBody(swappedPreview, 403, 'ARTIFACT_PATH_DENIED');
+      expect(swappedPreview.body).not.toContain('outside swap secret');
+
+      const swappedDownload = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${project.id}/artifacts/${artifact.id}/download`,
+      );
+      expectErrorBody(swappedDownload, 403, 'ARTIFACT_PATH_DENIED');
+      expect(swappedDownload.body).not.toContain('outside swap secret');
+
+      // Re-registration of the swapped path fails the hash path honestly;
+      // the recorded hash is never replaced by the swapped content.
+      const reRegister = await register(ctx, token, {
+        paths: ['swapme.txt'],
+        cwd: root,
+        registrationId: 'swap-retry',
+      });
+      expect(reRegister.statusCode, reRegister.body).toBe(200);
+      const retryBody = reRegister.json() as {
+        items: Artifact[];
+        failures: Array<{ path: string; code: string }>;
+      };
+      expect(retryBody.items).toHaveLength(0);
+      expect(retryBody.failures[0]?.code).toBe('ARTIFACT_PATH_DENIED');
+      const probe = await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts/${artifact.id}`);
+      const probeBody = probe.json() as Artifact;
+      expect(probeBody.availability).toBe('denied');
+      expect(probeBody.sha256).toBe(originalSha);
+
+      const swappedZip = await inject(ctx, 'POST', `/api/v1/projects/${project.id}/artifacts/download-zip`, {
+        artifactIds: [artifact.id],
+      });
+      expectErrorBody(swappedZip, 403, 'ARTIFACT_PATH_DENIED');
+      expect(swappedZip.body).not.toContain('outside swap secret');
+      // The host file that the symlink points at was never touched.
+      expect(fs.readFileSync(secretPath, 'utf8')).toBe('outside swap secret');
+    } finally {
+      cleanupTestDir(root);
+      cleanupTestDir(outside);
+    }
+  });
+
+  it('aborts a bulk ZIP when a later entry is swapped to a symlink mid-transfer (per-entry revalidation)', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-midswap-');
+    const outside = makeTempDir('workdeck-art-midswap-out-');
+    try {
+      const secretPath = path.join(outside, 'midswap-secret.txt');
+      fs.writeFileSync(secretPath, 'midswap outside secret');
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Midswap');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const lead = path.join(root, 'lead.bin');
+      fs.writeFileSync(lead, randomBytes(24 * 1024 * 1024));
+      const victim = path.join(root, 'victim.txt');
+      fs.writeFileSync(victim, 'victim original content');
+      const registered = await register(ctx, token, {
+        paths: ['lead.bin', 'victim.txt'],
+        cwd: root,
+        registrationId: 'midswap-reg',
+      });
+      expect(registered.statusCode, registered.body).toBe(200);
+      const items = (registered.json() as { items: Artifact[] }).items;
+      const idByName = new Map(items.map((item) => [item.name, item.id]));
+      const address = await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const response = await postZipRaw(address, ctx.session, project.id, [
+          idByName.get('lead.bin')!,
+          idByName.get('victim.txt')!,
+        ]);
+        expect(response.statusCode).toBe(200);
+        const firstChunk = await new Promise<Buffer>((resolve) => {
+          response.once('data', (chunk: Buffer) => resolve(chunk));
+        });
+        expect(firstChunk.length).toBeGreaterThan(0);
+        // The response has started, so up-front validation passed and entry 1
+        // is streaming. Swap the not-yet-opened entry 2 to a symlink that
+        // points outside the project root.
+        fs.rmSync(victim);
+        fs.symlinkSync(secretPath, victim);
+        const drained = await drainResponse(response);
+        // The transfer aborts (no silent omission, no fake success) and the
+        // swapped bytes never reach the client.
+        expect(drained.aborted).toBe(true);
+        expect(drained.bytes.toString('utf8')).not.toContain('midswap outside secret');
+        await sleep(250);
+        expect(unhandled).toEqual([]);
+
+        // Truthful state afterwards: the victim is denied, not available.
+        const probe = await inject(
+          ctx,
+          'GET',
+          `/api/v1/projects/${project.id}/artifacts/${idByName.get('victim.txt')}`,
+        );
+        expect((probe.json() as Artifact).availability).toBe('denied');
+        // The server remains healthy for new transfers.
+        const stillWorks = await inject(
+          ctx,
+          'POST',
+          `/api/v1/projects/${project.id}/artifacts/download-zip`,
+          { artifactIds: [idByName.get('lead.bin')!] },
+        );
+        expect(stillWorks.statusCode, stillWorks.body).toBe(200);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    } finally {
+      cleanupTestDir(root);
+      cleanupTestDir(outside);
+    }
+  }, 60_000);
+
+  it('aborts a stalled bulk ZIP on the transfer timeout without unhandled rejections', async () => {
+    const ctx = await buildCtx({ artifactLimits: { zipTimeoutMs: 250 } });
+    const root = makeTempDir('workdeck-art-ziptimeout-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Timeout');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const big = path.join(root, 'stall.bin');
+      fs.writeFileSync(big, randomBytes(64 * 1024 * 1024));
+      fs.writeFileSync(path.join(root, 'tail.txt'), 'after the stall');
+      const registered = await register(ctx, token, {
+        paths: ['stall.bin', 'tail.txt'],
+        cwd: root,
+        registrationId: 'zip-timeout',
+      });
+      expect(registered.statusCode, registered.body).toBe(200);
+      const items = (registered.json() as { items: Artifact[] }).items;
+      const idByName = new Map(items.map((item) => [item.name, item.id]));
+      const address = await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const response = await postZipRaw(address, ctx.session, project.id, [
+          idByName.get('stall.bin')!,
+          idByName.get('tail.txt')!,
+        ]);
+        expect(response.statusCode).toBe(200);
+        await new Promise<Buffer>((resolve) => {
+          response.once('data', (chunk: Buffer) => resolve(chunk));
+        });
+        // Stop reading: backpressure stalls the archive until the bounded
+        // transfer timeout aborts the whole response server-side.
+        response.pause();
+        await sleep(600);
+        // Resume so the already-destroyed connection can deliver the abort
+        // (a paused client holds a zero TCP window that would otherwise
+        // delay the reset until the kernel persist timer expires).
+        response.resume();
+        const drained = await drainResponse(response);
+        expect(drained.aborted).toBe(true);
+        await sleep(250);
+        expect(unhandled).toEqual([]);
+        // The server is still healthy for a normal small archive.
+        const small = await inject(
+          ctx,
+          'POST',
+          `/api/v1/projects/${project.id}/artifacts/download-zip`,
+          { artifactIds: [idByName.get('tail.txt')!] },
+        );
+        expect(small.statusCode, small.body).toBe(200);
+        expect((await zipEntriesFromBytes(small.rawPayload)).map((entry) => entry.name)).toEqual([
+          'Timeout/tail.txt',
+        ]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    } finally {
+      cleanupTestDir(root);
+    }
+  }, 60_000);
+
+  it('streams a multi-file multi-MiB ZIP over a real socket with exact bytes for every entry', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-bigzip-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Bigzip');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const binPath = path.join(root, 'payload.bin');
+      const binBytes = randomBytes(8 * 1024 * 1024);
+      fs.writeFileSync(binPath, binBytes);
+      const mdPath = path.join(root, 'notes.md');
+      fs.writeFileSync(mdPath, '# Exact bytes\n');
+      const jsonPath = path.join(root, 'data.json');
+      fs.writeFileSync(jsonPath, '{"exact":true}\n');
+      const registered = await register(ctx, token, {
+        paths: ['payload.bin', 'notes.md', 'data.json'],
+        cwd: root,
+        registrationId: 'bigzip',
+      });
+      expect(registered.statusCode, registered.body).toBe(200);
+      const items = (registered.json() as { items: Artifact[] }).items;
+      const idByName = new Map(items.map((item) => [item.name, item.id]));
+
+      const address = await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+      const response = await fetch(`${address}/api/v1/projects/${project.id}/artifacts/download-zip`, {
+        method: 'POST',
+        headers: { ...authHeaders(ctx.session), 'content-type': 'application/json' },
+        body: JSON.stringify({ artifactIds: [...idByName.values()] }),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('application/zip');
+      // Streamed, not pre-buffered.
+      expect(response.headers.get('content-length')).toBeNull();
+      const reader = response.body!.getReader();
+      const chunks: Buffer[] = [];
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (chunk.value !== undefined) chunks.push(Buffer.from(chunk.value));
+      }
+      const zipBytes = Buffer.concat(chunks);
+      expect(chunks.length).toBeGreaterThan(1);
+      const zipFile = path.join(root, 'downloaded.zip');
+      fs.writeFileSync(zipFile, zipBytes);
+      const integrity = await execFileAsync('unzip', ['-t', zipFile]);
+      expect(integrity.stdout).toContain('No errors detected');
+      const extracted = path.join(root, 'extracted');
+      fs.mkdirSync(extracted);
+      await execFileAsync('unzip', ['-q', zipFile, '-d', extracted]);
+      expect(
+        createHash('sha256').update(fs.readFileSync(path.join(extracted, 'Bigzip', 'payload.bin'))).digest('hex'),
+      ).toBe(createHash('sha256').update(binBytes).digest('hex'));
+      expect(fs.readFileSync(path.join(extracted, 'Bigzip', 'notes.md'), 'utf8')).toBe('# Exact bytes\n');
+      expect(fs.readFileSync(path.join(extracted, 'Bigzip', 'data.json'), 'utf8')).toBe('{"exact":true}\n');
+    } finally {
+      cleanupTestDir(root);
+    }
+  }, 60_000);
+
+  it('marks discovered artifacts denied when their root is removed and never deletes artifact rows', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-contain-');
+    try {
+      const project = await createProject(ctx, root);
+      const files = path.join(root, 'boxed');
+      fs.mkdirSync(files);
+      fs.writeFileSync(path.join(files, 'inside.txt'), 'contained');
+      const rootCreated = await inject(ctx, 'POST', `/api/v1/projects/${project.id}/artifact-roots`, {
+        path: files,
+        discoveryEnabled: true,
+      });
+      expect(rootCreated.statusCode, rootCreated.body).toBe(201);
+      const rootId = (rootCreated.json() as ArtifactRoot).id;
+      await inject(ctx, 'POST', `/api/v1/projects/${project.id}/artifacts/refresh`, {});
+      const list = (await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`)).json() as ArtifactList;
+      const item = list.items.find((entry) => entry.name === 'inside.txt');
+      expect(item?.availability).toBe('available');
+
+      // Root removal is metadata-only; the discovered artifact loses its
+      // containment and is reported denied (row retained, file untouched).
+      const removed = await inject(ctx, 'DELETE', `/api/v1/projects/${project.id}/artifact-roots/${rootId}`);
+      expect(removed.statusCode).toBe(204);
+      const probe = await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts/${item!.id}`);
+      expect((probe.json() as Artifact).availability).toBe('denied');
+      expect(fs.readFileSync(path.join(files, 'inside.txt'), 'utf8')).toBe('contained');
+      const after = (await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`)).json() as ArtifactList;
+      expect(after.items.find((entry) => entry.id === item!.id)).toBeDefined();
+      expect(after.totalCount).toBe(1);
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('prunes only stale registration idempotency records and never artifact rows', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-retain-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Retain');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const file = path.join(root, 'retain.txt');
+      fs.writeFileSync(file, 'retained');
+      const body = { paths: ['retain.txt'], cwd: root, registrationId: 'retain-1' };
+      const first = await register(ctx, token, body);
+      expect(first.statusCode, first.body).toBe(200);
+      const artifactId = (first.json() as { items: Artifact[] }).items[0]!.id;
+
+      const recordKey = 'artifact.registration.retain-1';
+      const sqlite = ctx.app.artifactRegistry.database.sqlite;
+      expect(
+        (sqlite.prepare('SELECT COUNT(*) AS count FROM app_config WHERE key = ?').get(recordKey) as { count: number }).count,
+      ).toBe(1);
+
+      // A fresh registration record is never pruned by a later registration.
+      const second = await register(ctx, token, {
+        paths: ['retain.txt'],
+        cwd: root,
+        registrationId: 'retain-2',
+      });
+      expect(second.statusCode, second.body).toBe(200);
+      expect(
+        (sqlite.prepare('SELECT COUNT(*) AS count FROM app_config WHERE key = ?').get(recordKey) as { count: number }).count,
+      ).toBe(1);
+
+      // Backdate the record, then trigger the bounded retention.
+      sqlite
+        .prepare('UPDATE app_config SET updated_at = ? WHERE key = ?')
+        .run('2001-01-01T00:00:00.000Z', recordKey);
+      sqlite
+        .prepare("INSERT INTO app_config (key, value, updated_at) VALUES ('test.unrelated.key', '{}', '2001-01-01T00:00:00.000Z')")
+        .run();
+      const removed = ctx.app.artifactRegistry.pruneStaleRegistrationRecords();
+      expect(removed).toBe(1);
+      expect(
+        (sqlite.prepare('SELECT COUNT(*) AS count FROM app_config WHERE key = ?').get(recordKey) as { count: number }).count,
+      ).toBe(0);
+      // Only artifact-prefixed records are pruned; other app_config keys survive.
+      expect(
+        (sqlite.prepare('SELECT COUNT(*) AS count FROM app_config WHERE key = ?').get('test.unrelated.key') as { count: number }).count,
+      ).toBe(1);
+
+      // Artifact rows themselves are never pruned; a replay of a pruned
+      // registrationId simply revalidates and re-registers the same file.
+      const replay = await register(ctx, token, body);
+      expect(replay.statusCode, replay.body).toBe(200);
+      const replayBody = replay.json() as { items: Artifact[] };
+      expect(replayBody.items).toHaveLength(1);
+      expect(replayBody.items[0]!.id).toBe(artifactId);
+      const list = (await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`)).json() as ArtifactList;
+      expect(list.totalCount).toBe(1);
+
+      // Retention of 0 disables pruning entirely.
+      const zeroCtx = await buildCtx({ artifactLimits: { registrationRecordRetentionDays: 0 } });
+      const zeroRoot = makeTempDir('workdeck-art-retain-zero-');
+      try {
+        const zeroProject = await createProject(zeroCtx, zeroRoot);
+        const zeroTerminal = await createTerminal(zeroCtx, zeroProject.id, 'Zero');
+        const zeroToken = issueToken(zeroCtx, zeroProject.id, zeroTerminal.id);
+        fs.writeFileSync(path.join(zeroRoot, 'zero.txt'), 'zero retention');
+        await register(zeroCtx, zeroToken, {
+          paths: ['zero.txt'],
+          cwd: zeroRoot,
+          registrationId: 'zero-1',
+        });
+        const zeroSqlite = zeroCtx.app.artifactRegistry.database.sqlite;
+        zeroSqlite
+          .prepare('UPDATE app_config SET updated_at = ? WHERE key = ?')
+          .run('2001-01-01T00:00:00.000Z', 'artifact.registration.zero-1');
+        expect(zeroCtx.app.artifactRegistry.pruneStaleRegistrationRecords()).toBe(0);
+        expect(
+          (zeroSqlite.prepare('SELECT COUNT(*) AS count FROM app_config WHERE key = ?').get('artifact.registration.zero-1') as { count: number }).count,
+        ).toBe(1);
+      } finally {
+        cleanupTestDir(zeroRoot);
+      }
     } finally {
       cleanupTestDir(root);
     }

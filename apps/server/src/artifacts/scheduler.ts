@@ -48,6 +48,14 @@ export class ArtifactDiscoveryScheduler {
     } catch {
       return;
     }
+    // Bounded retention for CLI registration idempotency records runs with
+    // discovery polling so stale records are pruned even without new
+    // registrations. Best-effort only: retention never blocks discovery.
+    try {
+      this.service.pruneStaleRegistrationRecords();
+    } catch {
+      // ignore retention failures
+    }
     const now = Date.now();
     for (const projectId of projectIds) {
       if (this.disposed) return;

@@ -342,7 +342,7 @@ const plugin: FastifyPluginAsync<ArtifactsPluginOptions> = async (fastify, optio
             let handle: TargetFileStream | null = null;
             try {
               if (transferAborted) throw new Error('Archive transfer was aborted.');
-              handle = await service.openZipEntryStream(selection.host, row.canonicalPath);
+              handle = await service.openZipEntryStreamChecked(selection.project, row);
               if (transferAborted) throw new Error('Archive transfer was aborted.');
               activeStreams.add(handle);
               for await (const chunk of handle.stream) {

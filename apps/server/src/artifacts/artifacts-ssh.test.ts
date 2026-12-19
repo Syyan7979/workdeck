@@ -340,6 +340,21 @@ describe('G4A artifacts over a real sshd target', () => {
 
     const preview = await inject('GET', `/api/v1/projects/${projectId}/artifacts/${md.id}/preview`);
     expectErrorBody(preview, 503, 'ARTIFACT_UNAVAILABLE');
+    // The list endpoint is metadata-only: it keeps serving the last known
+    // truthful observations without contacting the dead host.
+    const staleList = await inject('GET', `/api/v1/projects/${projectId}/artifacts`);
+    expect(staleList.statusCode, staleList.body).toBe(200);
+    const listItem = ((staleList.json() as ArtifactList).items as Artifact[]).find((item) => item.id === md.id);
+    expect(listItem).toBeDefined();
+    // The last live observation (the unreachable probe above) is retained truthfully.
+    expect(listItem?.availability).toBe('unreachable');
+    // Bulk ZIP over an unreachable target fails truthfully before any bytes.
+    const zipAttempt = await inject('POST', `/api/v1/projects/${projectId}/artifacts/download-zip`, {
+      artifactIds: [md.id],
+    });
+    expectErrorBody(zipAttempt, 503, 'ARTIFACT_UNAVAILABLE');
+    expect((zipAttempt.json() as { error: { message: string } }).error.message).not.toContain(harness.sandboxDir);
+    expect((zipAttempt.json() as { error: { message: string } }).error.message.toLowerCase()).not.toContain('ssh:');
     const refresh = await inject('POST', `/api/v1/projects/${projectId}/artifacts/refresh`, {});
     expect(refresh.statusCode).toBe(503);
     expect((refresh.json() as { error: { code: string } }).error.code).toBe('ARTIFACT_UNAVAILABLE');

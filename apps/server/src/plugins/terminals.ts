@@ -68,9 +68,9 @@ import { git, inspectGit, validateBranch, withGitLock } from './git.js';
 import { randomBytes } from 'node:crypto';
 
 interface WorktreePlan {
-  id: string; projectId: string; hostId: string; expires: number; fingerprint: string;
+  id: string; projectId: string; hostId: string; userId: string; expires: number; fingerprint: string;
   action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string;
-  existingBranch: boolean; commonDir: string; baseRef?: string;
+  existingBranch: boolean; commonDir: string; baseRef?: string; branchRef?: string;
 }
 const plans = new Map<string, WorktreePlan>();
 function slug(value: string): string {
@@ -173,12 +173,15 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
     const checkedOut = state.worktrees.find((worktree) => worktree.branch === localRef || (branchRef?.kind === 'remote' && worktree.branch === branchRef.ref));
     let action: 'create' | 'reuse' = checkedOut ? 'reuse' : 'create';
     let canonicalPath = checkedOut?.path ?? `${state.root}-worktrees/${slug(body.name)}`;
-    let baseCommit = state.head;
-    if (branchRef) baseCommit = branchRef.commit;
-    else if (body.baseRef) {
-      const result = await git(host, dataDir, state.root!, ['rev-parse', '--verify', `${body.baseRef}^{commit}`]);
-      if (result.code !== 0) throw new AppError(ERROR_CODES.INVALID_BRANCH, 'Base ref does not resolve to a commit.', { field: 'baseRef' });
-      baseCommit = result.stdout.trim();
+    let baseCommit = branchRef?.commit ?? state.head;
+    let selectedBaseRef: string | undefined;
+    if (!branchRef && body.baseRef) {
+      const selectedBase = state.branches.find((ref) => ref.ref === body.baseRef || ref.label === body.baseRef);
+      if (selectedBase === undefined) {
+        throw new AppError(ERROR_CODES.INVALID_BRANCH, 'Base ref must be a locally known branch.', { field: 'baseRef' });
+      }
+      baseCommit = selectedBase.commit;
+      selectedBaseRef = selectedBase.ref;
     }
     if (action === 'create') {
       const occupied = await git(host, dataDir, state.root!, ['-C', canonicalPath, 'rev-parse', '--show-toplevel']);
@@ -188,10 +191,12 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
     }
     const planId = randomBytes(32).toString('base64url');
     const plan: WorktreePlan = {
-      id: planId, projectId: project.id, hostId: project.hostId,
+      id: planId, projectId: project.id, hostId: project.hostId, userId: request.user!,
       expires: Date.now() + 10 * 60_000, fingerprint, action, canonicalPath,
       branch: body.branch, baseCommit, existingBranch: branchRef !== undefined,
-      commonDir: state.commonDir!, ...(body.baseRef ? { baseRef: body.baseRef } : {}),
+      commonDir: state.commonDir!,
+      ...(selectedBaseRef ? { baseRef: selectedBaseRef } : {}),
+      ...(branchRef ? { branchRef: branchRef.ref } : {}),
     };
     plans.set(planId, plan);
     return { planId, expiresAt: new Date(plan.expires).toISOString(), action, canonicalPath, branch: body.branch, baseCommit, existingBranch: plan.existingBranch };
@@ -268,7 +273,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       let cwd = project.rootPath;
       if (body.directory.mode === 'auto') {
         plan = plans.get(body.directory.planId);
-        if (plan === undefined || plan.expires < Date.now() || plan.projectId !== project.id || plan.hostId !== project.hostId ||
+        if (plan === undefined || plan.expires < Date.now() || plan.projectId !== project.id || plan.hostId !== project.hostId || plan.userId !== request.user ||
             plan.branch !== body.directory.branch || fingerprintOf({ projectId: project.id, body: { name: body.name, branch: body.directory.branch, ...(body.directory.baseRef ? { baseRef: body.directory.baseRef } : {}) } }) !== plan.fingerprint) {
           throw new AppError(ERROR_CODES.PLAN_STALE, 'Worktree plan expired or no longer matches this request; refresh the plan.', { status: 409 });
         }
@@ -279,14 +284,17 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           await withGitLock(project.hostId, plan.commonDir, async () => {
             const latest = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
             const stillExists = latest.branches.some((ref) => ref.label === plan!.branch || ref.label.endsWith(`/${plan!.branch}`));
-            let freshBase = latest.head;
-            if (plan!.baseRef) {
-              const base = await git(host, options.dataDir ?? resolveDataDir(), project.rootPath, ['rev-parse', '--verify', `${plan!.baseRef}^{commit}`]);
-              freshBase = base.code === 0 ? base.stdout.trim() : null;
-            }
+            const freshBase = plan!.branchRef !== undefined
+              ? latest.branches.find((ref) => ref.ref === plan!.branchRef)?.commit ?? null
+              : plan!.baseRef !== undefined
+                ? latest.branches.find((ref) => ref.ref === plan!.baseRef)?.commit ?? null
+                : latest.head;
             if (latest.commonDir !== plan!.commonDir || stillExists !== plan!.existingBranch ||
                 (!plan!.existingBranch && freshBase !== plan!.baseCommit)) {
               throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch or repository changed since preview; refresh the plan.', { status: 409 });
+            }
+            if (plan!.existingBranch && plan!.action === 'create' && freshBase !== plan!.baseCommit) {
+              throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch tip changed since preview; refresh the plan.', { status: 409 });
             }
             const exists = await runTarget(host, ['sh', '-c', '[ ! -e "$1" ] && [ ! -L "$1" ]', 'wd', cwd], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
             if (exists.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Worktree destination exists or is a symlink.', { status: 409 });

@@ -338,6 +338,19 @@ describe('projects: create, validate, search and fetch', () => {
     });
   }
 
+  async function createIsolatedGitProject(name: string): Promise<{ project: Project; directory: string }> {
+    const directory = makeTempDir('workdeck-worktree-route-');
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: directory });
+    await execFileAsync('git', ['config', 'user.email', 'route-test@example.invalid'], { cwd: directory });
+    await execFileAsync('git', ['config', 'user.name', 'Route Test'], { cwd: directory });
+    fs.writeFileSync(path.join(directory, 'tracked.txt'), 'base\n');
+    await execFileAsync('git', ['add', 'tracked.txt'], { cwd: directory });
+    await execFileAsync('git', ['commit', '-m', 'initial'], { cwd: directory });
+    const response = await createProject(name, directory);
+    expect(response.statusCode).toBe(201);
+    return { project: response.json() as Project, directory };
+  }
+
   let discoveredHostId = '';
 
   beforeAll(async () => {
@@ -496,6 +509,13 @@ describe('projects: create, validate, search and fetch', () => {
   it('returns locally known Git refs, previews, and rejects a stale ref plan', async () => {
     const project = (await (await createProject('PlanRepo', repoDir)).json()) as Project;
     const headers = authHeaders(session);
+    const arbitraryBase = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/worktree-plan`,
+      headers,
+      payload: { name: 'Arbitrary base', branch: 'workdeck/arbitrary', baseRef: 'HEAD~0' },
+    });
+    expectErrorBody(arbitraryBase, 400, 'INVALID_BRANCH');
     const branchResponse = await test.app.inject({
       method: 'GET',
       url: `/api/v1/projects/${project.id}/git/branches?q=main`,
@@ -577,6 +597,100 @@ describe('projects: create, validate, search and fetch', () => {
     });
     expectErrorBody(response, 409, 'WORKTREE_PATH_CONFLICT');
     expect(fs.readFileSync(path.join(target, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('handles checked-out branch reuse and unchecked existing branch through API handlers', async () => {
+    const { project, directory } = await createIsolatedGitProject('RouteReuse');
+    try {
+      const headers = authHeaders(session);
+      const reusePlanResponse = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/worktree-plan`,
+        headers,
+        payload: { name: 'reuse-checkout', branch: 'main' },
+      });
+      const reusePlan = reusePlanResponse.json() as { planId: string; action: string; canonicalPath: string };
+      expect(reusePlanResponse.statusCode).toBe(200);
+      expect(reusePlan.action).toBe('reuse');
+      expect(reusePlan.canonicalPath).toBe(directory);
+
+      await execFileAsync('git', ['branch', 'workdeck/already-exists'], { cwd: directory });
+      const existingPlanResponse = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/worktree-plan`,
+        headers,
+        payload: { name: 'existing-unchecked', branch: 'workdeck/already-exists' },
+      });
+      const existingPlan = existingPlanResponse.json() as { planId: string; action: string; canonicalPath: string };
+      expect(existingPlanResponse.statusCode).toBe(200);
+      expect(existingPlan.action).toBe('create');
+      const created = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/terminals`,
+        headers,
+        payload: {
+          name: 'existing-unchecked',
+          directory: { mode: 'auto', branch: 'workdeck/already-exists', planId: existingPlan.planId },
+          launch: { runtime: 'shell' },
+        },
+      });
+      expect(created.statusCode).toBe(202);
+      expect((created.json() as Operation).result).toMatchObject({
+        cwd: existingPlan.canonicalPath,
+        branch: 'workdeck/already-exists',
+      });
+      expect(fs.readFileSync(path.join(existingPlan.canonicalPath, 'tracked.txt'), 'utf8')).toBe('base\n');
+      expect((await execFileAsync('git', ['branch', '--list', 'workdeck/already-exists'], { cwd: directory })).stdout)
+        .toContain('workdeck/already-exists');
+    } finally {
+      cleanupTestDir(directory);
+    }
+  });
+
+  it('creates a new branch from the selected non-main base and replays idempotent create', async () => {
+    const { project, directory } = await createIsolatedGitProject('RouteBase');
+    try {
+      await execFileAsync('git', ['checkout', '-b', 'feature/non-main'], { cwd: directory });
+      fs.writeFileSync(path.join(directory, 'non-main.txt'), 'base-commit\n');
+      await execFileAsync('git', ['add', 'non-main.txt'], { cwd: directory });
+      await execFileAsync('git', ['commit', '-m', 'non-main base'], { cwd: directory });
+      const baseCommit = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: directory })).stdout.trim();
+      const headers = authHeaders(session);
+      const planResponse = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${project.id}/worktree-plan`,
+        headers,
+        payload: { name: 'new-from-feature', branch: 'workdeck/from-feature', baseRef: 'refs/heads/feature/non-main' },
+      });
+      expect(planResponse.statusCode).toBe(200);
+      const plan = planResponse.json() as { planId: string; baseCommit: string };
+      expect(plan.baseCommit).toBe(baseCommit);
+      const payload = {
+        name: 'new-from-feature',
+        directory: { mode: 'auto' as const, branch: 'workdeck/from-feature', baseRef: 'refs/heads/feature/non-main', planId: plan.planId },
+        launch: { runtime: 'shell' as const },
+      };
+      const first = await test.app.inject({
+        method: 'POST', url: `/api/v1/projects/${project.id}/terminals`, headers: { ...headers, 'idempotency-key': 'worktree-create-replay' }, payload,
+      });
+      expect(first.statusCode).toBe(202);
+      const result = (first.json() as Operation).result as Terminal;
+      expect((await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: result.cwd })).stdout.trim()).toBe(baseCommit);
+      expect((await execFileAsync('git', ['branch', '--show-current'], { cwd: result.cwd })).stdout.trim()).toBe('workdeck/from-feature');
+      const replay = await test.app.inject({
+        method: 'POST', url: `/api/v1/projects/${project.id}/terminals`, headers: { ...headers, 'idempotency-key': 'worktree-create-replay' }, payload,
+      });
+      expect(replay.statusCode).toBe(202);
+      expect((replay.json() as Operation).id).toBe((first.json() as Operation).id);
+      const conflict = await test.app.inject({
+        method: 'POST', url: `/api/v1/projects/${project.id}/terminals`, headers: { ...headers, 'idempotency-key': 'worktree-create-replay' },
+        payload: { ...payload, name: 'different terminal' },
+      });
+      expectErrorBody(conflict, 409, 'IDEMPOTENCY_CONFLICT');
+      expect((await execFileAsync('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('feature/non-main');
+    } finally {
+      cleanupTestDir(directory);
+    }
   });
 });
 

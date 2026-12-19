@@ -50,6 +50,8 @@ Supporting packages added alongside the pinned set (not design decisions, record
 
 **Deferred to G5** (surveyed, to add at G5 with verification at that time): vite-plugin-pwa 2.0.0, web-push 4.0.0.
 
+**G5 implementation note (2026-12-19):** `web-push` **4.0.0** was added as a catalog/server dependency and its encryption/VAPID request path was verified against a local self-signed HTTPS endpoint (see `docs/WORKLOG.md`, G5). `vite-plugin-pwa` **2.0.0** was not added; the PWA manifest/icons and service worker were implemented/registered manually instead, with verification evidence recorded in the G5 worklog entry (manifest/service-worker checks in unit and 390×844 Chromium e2e runs). Real external push-service delivery and OS/browser notification display remain unverified as noted there.
+
 ## D3 — Same-origin single service, native systemd first
 
 One Node.js service serves the API, WebSocket streams and static assets on a single origin. The native Linux deployment (systemd unit, non-root dedicated service account) is the primary target; Docker/Compose packaging is deferred to G6 and only after native PTY validation. Remote access goes through the user's private tailnet with HTTPS/WSS at the reverse proxy — the Node service itself binds loopback by default (`WORKDECK_BIND=127.0.0.1`).

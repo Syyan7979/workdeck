@@ -294,3 +294,50 @@ Task-level results reported earlier (not counts from the final chain): backend s
 
 - **G4A is COMPLETE** with fix/evidence commit `db9a235` and feature commits `48cf26c`, `edac02e`, `fd8f863`, `10eaa70`. Main was at `db9a235` ahead of origin; this record is the next commit and no push was performed.
 - **G5 — Mobile/PWA/notifications — is NOT STARTED** and is the active next gate. G6 is not started.
+
+---
+
+## 2026-12-19 — G5: Mobile/PWA/notifications
+
+**Integration and feature commits**
+
+- G5 round-one commits: `30226cc` (`Implement G5 Web Push backend: VAPID, encrypted subscriptions and activity delivery`), `bcd79b4` (`Implement G5 mobile keyboard, PWA and service worker`), `eaa1c5c` (`G5 web: push settings, auth deep links, sync and sound`).
+- Integration apply `9efe77edfd65..eaa1c5c6ec59`: **3 commits**, **51 files changed**, **+7382/-125**; helper combined verification **PASS (135s; aggregate only)**.
+
+**Combined review gaps and fixes**
+
+- Combined review found two gaps, fixed in `a4547b01b35e66272b4058bed2aaa014677310f5` (`a4547b0`, `Fix G5 sync SSE publication and mobile top safe-area insets`):
+  - The server had not published `project.updated`/`terminal.updated`, so live two-device selection/terminal changes were not pushed. Fixed with real scoped SSE events on project create/PATCH and terminal create/rename/stop/restart/delete; safe payloads omit cwd/startup/host paths and carry no terminal bytes; delete clearing `selectedTerminalId` also emits `project.updated`; immediate SSE header flush; real listening-server tests with two authenticated sessions/live SSE, server-ordered IDs, replay and scoping. The web hook invalidates project detail/list and a two-client test receives live SSE/refetches with cross-project filtering.
+  - Added ≤680px top `env(safe-area-inset-top)` overrides for the topbar/landing header and full-screen settings/login/dialog modals with `inset-0` unchanged. `original.css` and the design reference were untouched.
+- Focused review of the fixes passed; no G6 work was started.
+
+**Features and evidence**
+
+- **Push backend:** VAPID env (`WORKDECK_VAPID_PUBLIC_KEY`, `WORKDECK_VAPID_PRIVATE_KEY`, `WORKDECK_VAPID_SUBJECT`) with safe `503 PUSH_NOT_CONFIGURED` when absent; `web-push` 4.0.0 as catalog/server dependency; authenticated/CSRF-protected `GET /api/v1/push/public-key`, `GET/POST /api/v1/push/subscriptions`, `DELETE /api/v1/push/subscriptions/:id`; p256dh/auth keys encrypted at rest with AES-256-GCM; same-user upsert and cross-user forbidden; own-only delete; preference `pushEnabled:true` requires an active subscription (`409 PUSH_SUBSCRIPTION_REQUIRED`, no version bump) while `false` is always allowed; delivery only for newly persisted runtime/artifact activity including deduplicated `artifacts_available` (not duplicates/read/disabled/unsubscribed); safe JSON payload/URLs with ordinary `/projects/:id?terminal=:tid&event=:eventId` and artifact `/projects/:id?artifact=:scope&event=:eventId`; two-device fanout; 404/410 revokes; failure isolation and no secret logging; injectable sender plus real `web-push` encryption/VAPID request path tested against a local self-signed HTTPS endpoint.
+- **Mobile/PWA:** valid manifest/icons (192/512/maskable/apple); manual `public/sw.js` with secure-context registration at `/sw.js`; service worker install/activate safe network-first static-shell caching that bypasses `/api`, `/terminal-stream`, auth and terminal data, bounded cache, honest offline; real push `showNotification` and `notificationclick` same-origin `/projects/` URL validation, focus existing client+navigate or `openWindow` to the correct deep link; `visualViewport` resize/scroll fit + resize frames + `--wd-viewport-height` + keyboard keep-in-view + mobile auto-focus + additive `focus()` handle; helper keys Esc/Tab/Ctrl/Alt/arrows/Paste with physical modifiers/armed state/Ctrl+Alt CSI, blur prevention/refocus, `aria-pressed`, honest paste fallback; ≤680px `app.css` viewport/safe-area/overflow hardening; mobile artifact drawer tests (full-screen/safe-area/persistent footer/preview/back); no `original.css` or design reference changes.
+- **Push-web:** real settings flow with support/secure/Notification/PushManager/serviceWorker checks, public key, permission from user click, existing subscription reuse or `PushManager.subscribe`, POST then PATCH `pushEnabled:true` only after permission+subscription success; denied/unsupported/insecure/not-configured give honest explanation with no fake success; every failure rolls back/refreshes; disable PATCHes false then GETs list to match endpoint and DELETEs own ID, with honest DELETE failure; version conflict retained; loading/double-submit guards; no endpoint/keys logged. Auth-preserving `/login?next=` with safe same-origin next validation and malicious fallback; default 401 redirect preserves path+query. Workspace deep-link processing: event PATCH read/GET DTO, artifact event opens drawer scope without shell focus, ordinary event focuses only a same-project extant terminal, null/missing is unavailable with no redirect, artifact param fallback, URL replace cleanup with no retrigger, mobile focus preserved. `project.updated`/`terminal.updated` SSE invalidation for live two-device selection/terminal sync. Real Web Audio synthesized sound on new `activity.created` SSE only when the sounds preference is enabled and foreground, with gesture unlock, and no sound on history/resync/duplicates/muted.
+
+**Final verification on main HEAD `a4547b01b35e66272b4058bed2aaa014677310f5`**
+
+All checks passed with no repairs, 0 failed tests, and a clean working tree:
+
+- `cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS` — **OK, 16 files**.
+- `pnpm install --frozen-lockfile` — PASS.
+- `pnpm -r typecheck` — PASS.
+- `pnpm lint` — PASS.
+- `pnpm -r build` — PASS (existing large-chunk warning).
+- `pnpm test` — PASS, **529 passed, 0 failed**: shared **81** (5 files), database **16** (2 files), web **259** (24 files), server **173** (22 files).
+- `pnpm test:e2e` — PASS, **4 tests** (36.2s; unauthenticated REST, real sshd remote flow, local terminal lifecycle, and G5 mobile/PWA at 390×844 covering manifest/service worker/helper keys/viewport/no overflow).
+- `RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare` — PASS, **2 tests** desktop+mobile (34.1s; landing/wizard/workspace/settings chrome; no per-state diff ratios printed).
+
+**Limitations and honest notes**
+
+- Real external push-service delivery and OS/browser notification display were not verified; a local self-signed HTTPS endpoint verified the `web-push`/VAPID/encryption request path.
+- Physical-device, iOS, and installed-PWA push behavior were not tested. Browser permission/PushManager/ServiceWorker APIs were mocked/injected in UI unit tests.
+- Playwright runs Chromium emulation, not physical keyboard or OS notification behavior. No separate two-browser-context Playwright e2e was added; the two authenticated live-server SSE integration tests and web hook tests cover sync.
+- PWA manifest/service worker/registration were implemented manually instead of adding `vite-plugin-pwa` 2.0.0, while `web-push` 4.0.0 was added (see `docs/DECISIONS.md` D2 implementation note).
+
+**Gate status**
+
+- **G5 is COMPLETE** at `a4547b01b35e66272b4058bed2aaa014677310f5` (feature commits `30226cc`, `bcd79b4`, `eaa1c5c`; review-gap fix `a4547b0`). Main was at that commit ahead of origin; this record is the next commit and no push was performed.
+- **G6 — Deploy/reliability — is NOT STARTED** and is the active next gate; HTTPS/proxy/`Secure` cookie, backup/restore, auth audit, failure matrix and final visual sign-off remain G6. No G6 work was started.

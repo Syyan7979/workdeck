@@ -1,21 +1,27 @@
 /**
- * G1 terminal foundation — full-stack acceptance (runs at integration: it
- * needs the parallel server tasks' auth/projects/terminals/WS endpoints,
- * which are absent from individual task worktrees).
+ * G1+G2 terminal & workspace acceptance — FULL STACK. Runs at integration:
+ * it drives the real production UI (web-landing's login → New session
+ * wizard → this task's workspace), which only exists complete in the
+ * combined integration tree; individual task worktrees keep the spec
+ * parseable (`playwright test tests/e2e --list`) without running it.
  *
  * Real everything: builds the server from source, spawns it with a temp
- * DATA_DIR/DB against 127.0.0.1:8787, spawns the Vite dev server on 5173
- * (its /api and /terminal-stream proxies), then drives a real browser:
- * login → create project (temp dir) → create terminal → open pane → wait
- * for a real shell prompt → type → read the echo from the xterm buffer →
- * resize → keep typing → reload and reattach (the tmux session must have
- * survived the browser disconnect) → verify raw unauthenticated REST 401s.
+ * DATA_DIR/DB against 127.0.0.1:8787, spawns the Vite dev server
+ * (--host 127.0.0.1 --strictPort; /api and /terminal-stream proxies), then
+ * drives a real browser: login → New session wizard (Connection →
+ * Directory with the real git probe + one Browse pass → Name with the
+ * basename default → Create session) → empty workspace → New terminal
+ * (Session directory + Default shell) → pane attaches → typed echo via the
+ * dev-only __wdTerm hook → viewport resize → font menu (16px, persisted
+ * across reload) → full reload + re-navigate → reattach proves the tmux
+ * session survived → Stop (confirmed) → Restart (confirmed) → Delete
+ * (confirmed) → empty workspace again; unauthenticated REST 401s.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const serverPort = 8787;
@@ -28,7 +34,7 @@ let serverProcess: ChildProcess | null = null;
 let viteProcess: ChildProcess | null = null;
 let dataDir = '';
 let projectRootDir = '';
-let createdProjectId = '';
+let workspaceUrl = '';
 
 /** Capture child output into the test log so spawn failures show their cause. */
 function captureOutput(child: ChildProcess, label: string): string[] {
@@ -91,7 +97,7 @@ async function waitForUrl(url: string, timeoutMs: number, watches: ChildWatch[] 
   }
 }
 
-test.describe.serial('G1 terminal full stack', () => {
+test.describe.serial('G1+G2 terminal full stack', () => {
   test.beforeAll(async () => {
     // Build the REAL server (and its workspace deps) from source.
     const tsc = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
@@ -125,12 +131,12 @@ test.describe.serial('G1 terminal full stack', () => {
       { label: 'server', child: serverProcess, lines: serverLines },
     ]);
 
-    // Web dev server: the sanctioned G1 path (5173 proxies /api + /terminal-stream).
-    // Spawn vite by its real JS entry with the current node binary — no shell
-    // shim, no pnpm task-run state. --host 127.0.0.1 is REQUIRED: vite's
-    // default `localhost` bind is ::1-only here, which the 127.0.0.1 origin
-    // below could never reach. --strictPort makes a stale listener on 5173
-    // fail loudly instead of silently drifting to 5174.
+    // Web dev server: the sanctioned G1 path (5173 proxies /api +
+    // /terminal-stream). Spawn vite by its real JS entry with the current
+    // node binary — no shell shim, no pnpm task-run state. --host 127.0.0.1
+    // is REQUIRED: vite's default `localhost` bind is ::1-only here, which
+    // the 127.0.0.1 origin below could never reach. --strictPort makes a
+    // stale listener on 5173 fail loudly instead of drifting to 5174.
     const viteEntry = path.join(repoRoot, 'apps/web/node_modules/vite/bin/vite.js');
     viteProcess = spawn(
       process.execPath,
@@ -146,10 +152,12 @@ test.describe.serial('G1 terminal full stack', () => {
     ]);
   });
 
-  test.afterAll(async () => {
-    // Cleanup: the created project's tmux server must not outlive the run.
-    if (createdProjectId !== '') {
-      spawnSync('tmux', ['-L', `wd-${createdProjectId}`, 'kill-server']);
+  test.afterAll(() => {
+    // The created project's tmux server must not outlive the run. The
+    // workspace URL carries the project id (wd-<id> socket namespace).
+    const projectId = workspaceUrl.split('/projects/')[1] ?? '';
+    if (projectId !== '') {
+      spawnSync('tmux', ['-L', `wd-${projectId}`, 'kill-server']);
     }
     serverProcess?.kill('SIGTERM');
     viteProcess?.kill('SIGTERM');
@@ -167,45 +175,89 @@ test.describe.serial('G1 terminal full stack', () => {
     expect(response.status()).toBe(401);
   });
 
-  test('login → project → terminal → echo → resize → reattach survives reload', async ({ page }) => {
-    test.setTimeout(240_000);
+  test('login → wizard → workspace → terminal → echo → resize → font → reattach → lifecycle', async ({
+    page,
+  }) => {
+    test.setTimeout(300_000);
 
-    // Login with the real first-run password.
+    // ---- Login with the real first-run password; G2 lands on the sessions
+    // list (production landing), not the G1 harness.
     await page.goto(`${webOrigin}/login`);
     await page.getByLabel('Password').fill(password);
     await page.getByTestId('wd-login-submit').click();
-    await page.waitForURL('**/harness');
+    await page.waitForURL('**/');
+    await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible();
 
-    // A real temp directory as the project root (plain dir; non-Git is valid).
-    projectRootDir = mkdtempSync(path.join('/tmp/opencode', 'wd-g1-root-'));
+    // ---- A real temp directory as the project root, initialized as a Git
+    // repository so the wizard's directory probe has a real repo to find.
+    projectRootDir = mkdtempSync(path.join('/tmp/opencode', 'wd-g2-root-'));
+    for (const args of [
+      ['init', '-b', 'main'],
+      ['-c', 'user.name=Workdeck E2E', '-c', 'user.email=e2e@workdeck.test', 'commit', '--allow-empty', '-m', 'init'],
+    ]) {
+      const result = spawnSync('git', args, { cwd: projectRootDir });
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${String(result.stderr)}`);
+      }
+    }
 
-    // Create the project through the real REST via the harness form.
-    await page.getByLabel('Project name').fill('g1-e2e');
-    await page.getByLabel('Root path (absolute)').fill(projectRootDir);
-    await page.getByTestId('wd-create-project').click();
-    const projectRow = page.getByTestId('wd-project-row').first();
-    await expect(projectRow).toBeVisible({ timeout: 30_000 });
-    createdProjectId = (await projectRow.getAttribute('data-wd-project-id')) ?? '';
-    // The harness renders the terminal form only for the SELECTED project —
-    // select it exactly like a real user (click, not just visibility).
-    await projectRow.click();
+    // ---- New session wizard. Selectors follow the approved reference copy
+    // (web-landing's aria labels): Connection → Directory → Name.
+    await page.getByRole('button', { name: 'New session' }).click();
+    await expect(page.getByRole('dialog', { name: 'New session' })).toBeVisible();
+    await expect(page.getByText('Where will this session run?')).toBeVisible();
 
-    // Create the terminal (fixed root + default shell — the only G1 mode)
-    // and open the pane; creation is a 202 Operation the harness polls.
-    await page.getByLabel('Terminal name').fill('main');
-    await page.getByTestId('wd-create-terminal').click();
+    // Step 1 — Connection: the local machine (the Workdeck host).
+    await page.getByRole('button', { name: 'Local machine' }).click();
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+
+    // Step 2 — Directory: paste the real temp dir and let the server probe
+    // it; the git result is the server's real observation, never assumed.
+    await expect(page.getByLabel('Main directory')).toBeVisible();
+    await page.getByLabel('Main directory').fill(projectRootDir);
+    await expect(page.getByText(/Git repository detected/i).first()).toBeVisible({ timeout: 15_000 });
+
+    // Exercise Browse once against the real local filesystem.
+    await page.getByRole('button', { name: 'Browse' }).click();
+    await expect(page.getByRole('button', { name: 'Select directory' })).toBeVisible();
+    await page.getByRole('button', { name: 'Select directory' }).click();
+
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+
+    // Step 3 — Name: the basename default is suggested from the real path.
+    await expect(page.getByLabel('Session name')).toBeVisible();
+    await expect(page.getByLabel('Session name')).toHaveValue(path.basename(projectRootDir));
+    await page.getByRole('button', { name: 'Create session' }).click();
+
+    // ---- Workspace opens on the real (empty) project. (Scoped selector:
+    // the sidebar's empty-list carries the same copy.)
+    await page.waitForURL('**/projects/**', { timeout: 30_000 });
+    workspaceUrl = page.url();
+    await expect(page.locator('.empty-workspace h2')).toHaveText('No terminals yet', {
+      timeout: 30_000,
+    });
+    await expect(page.getByText('Git repository detected')).toBeVisible();
+
+    // ---- New terminal: Session directory + Default shell are the only
+    // enabled G2 modes; auto worktree and other runtimes stay disabled.
+    await page.getByRole('button', { name: 'New terminal' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New terminal' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel('Terminal name').fill('main');
+    await dialog.getByRole('button', { name: 'Create terminal' }).click();
+
+    // ---- The pane attaches to a real tmux session via the WS byte relay.
     await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 60_000 });
-
-    // Wait for a real shell prompt in the xterm buffer (dev-only hook).
     await waitForPrompt(page);
 
-    // Type through the real PTY and read the echo back from the buffer.
+    // Type through the real PTY; read the echo back from the buffer.
     await page.locator('.wd-term-host').click();
     await page.keyboard.type('echo wd-g1-e2e-ok');
     await page.keyboard.press('Enter');
     await waitForBufferText(page, 'wd-g1-e2e-ok');
 
-    // Resize the window: ResizeObserver → FitAddon → resize control frame.
+    // ---- Resize: ResizeObserver → FitAddon → resize control frame, then
+    // the shell still works at the new geometry.
     await page.setViewportSize({ width: 1000, height: 820 });
     await page.waitForTimeout(500);
     await page.locator('.wd-term-host').click();
@@ -213,21 +265,68 @@ test.describe.serial('G1 terminal full stack', () => {
     await page.keyboard.press('Enter');
     await waitForBufferText(page, 'after-resize-ok');
 
-    // RECONNECT: reload the browser, reopen the terminal — the tmux
-    // session must have survived the disconnect (detach ≠ stop).
+    // ---- Font footer: the reference menu (10–22), current highlighted;
+    // 16 is persisted server-side via PATCH and applied live to the pane.
+    const fontButton = page.getByRole('button', { name: 'Adjust terminal font size' });
+    await expect(fontButton).toHaveText('14px');
+    await fontButton.click();
+    await expect(page.locator('.wd-font-menu .menu')).toBeVisible();
+    await expect(page.locator('.wd-font-menu .menu .current-font')).toHaveText(/14px/);
+    await page.locator('.wd-font-menu .menu').getByRole('button', { name: '16px' }).click();
+    await expect(fontButton).toHaveText('16px');
+
+    // Persisted across a reload: the server is the source of truth.
     await page.reload();
-    await page.waitForURL('**/harness');
-    await expect(page.getByTestId('wd-project-row').first()).toBeVisible({ timeout: 30_000 });
-    await page.getByTestId('wd-project-row').first().click();
-    await expect(page.getByTestId('wd-terminal-row').first()).toBeVisible({ timeout: 30_000 });
-    await page.getByTestId('wd-terminal-row').first().click();
     await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole('button', { name: 'Adjust terminal font size' })).toHaveText('16px');
     await waitForPrompt(page);
 
+    // ---- Full reload + re-navigate: the tmux session survived both
+    // browser disconnects (detach ≠ stop).
+    await page.reload();
+    await page.goto(workspaceUrl);
+    await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 30_000 });
+    await waitForPrompt(page);
     await page.locator('.wd-term-host').click();
     await page.keyboard.type('echo reattached-ok');
     await page.keyboard.press('Enter');
     await waitForBufferText(page, 'reattached-ok');
+
+    // ---- Lifecycle via the pane header menu, each behind its confirm.
+    const cardStatus = page.locator('.terminal-card .status');
+    await page.locator('.terminal-header button[aria-label="Terminal options"]').click();
+
+    // Stop → confirmed → the refetched project shows the stopped process.
+    await page.getByRole('button', { name: 'Stop terminal' }).click();
+    const stopDialog = page.getByRole('dialog', { name: 'Stop main?' });
+    await expect(stopDialog).toBeVisible();
+    await expect(stopDialog).toContainText(
+      'This stops the terminal process. Its configuration and worktree are preserved.',
+    );
+    await stopDialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(cardStatus).toContainText('Stopped', { timeout: 30_000 });
+
+    // Restart → confirmed → running again.
+    await page.locator('.terminal-header button[aria-label="Terminal options"]').click();
+    await page.getByRole('button', { name: 'Restart terminal' }).click();
+    const restartDialog = page.getByRole('dialog', { name: 'Restart main?' });
+    await expect(restartDialog).toBeVisible();
+    await restartDialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(cardStatus).toContainText('Running', { timeout: 30_000 });
+
+    // Delete → confirmed → the terminal is gone; the server performed the
+    // selection fix-up and the workspace shows the approved empty state.
+    await page.locator('.terminal-header button[aria-label="Terminal options"]').click();
+    await page.getByRole('button', { name: 'Delete terminal' }).click();
+    const deleteDialog = page.getByRole('dialog', { name: 'Delete main?' });
+    await expect(deleteDialog).toBeVisible();
+    await expect(deleteDialog).toContainText(
+      'Remove this terminal configuration. The Git branch and directory are not deleted.',
+    );
+    await deleteDialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(page.locator('.empty-workspace h2')).toHaveText('No terminals yet', {
+      timeout: 30_000,
+    });
   });
 });
 
@@ -239,7 +338,7 @@ test.describe.serial('G1 terminal full stack', () => {
  * $/#/% at all), so readiness is "relayed bytes rendered"; the typed echo
  * round-trips below remain the actual product assertions.
  */
-function waitForPrompt(page: import('@playwright/test').Page): Promise<void> {
+function waitForPrompt(page: Page): Promise<void> {
   return page.waitForFunction(
     () => {
       const term = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm;
@@ -260,7 +359,7 @@ function waitForPrompt(page: import('@playwright/test').Page): Promise<void> {
 }
 
 /** Wait until the xterm buffer contains the given text via __wdTerm. */
-function waitForBufferText(page: import('@playwright/test').Page, text: string): Promise<void> {
+function waitForBufferText(page: Page, text: string): Promise<void> {
   return page.waitForFunction(
     (needle: string) => {
       const term = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm;

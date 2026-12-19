@@ -384,3 +384,39 @@ it('surfaces server error control frames as a visible error', async () => {
   expect(paneStatus()).toBe('error');
   expect(container.textContent).toContain('Transport gone.');
 });
+
+it('exposes the imperative send path through inputHandle and clears it on dispose', async () => {
+  const handle: { current: { send: (data: string) => void } | null } = { current: null };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root.render(<TerminalPane projectId="p1" terminal={terminalFixture} inputHandle={handle} />);
+  });
+
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+
+  // Attached writer: handle.send writes the same raw BINARY frame as onData.
+  expect(handle.current).not.toBeNull();
+  await act(async () => {
+    handle.current?.send('ls\r');
+  });
+  expect(ws.binaryFrames.map((frame) => Array.from(frame))).toEqual([
+    Array.from(new TextEncoder().encode('ls\r')),
+  ]);
+
+  // Writer-revoked panes go quiet on the exposed path too.
+  await act(async () => {
+    ws.message(JSON.stringify({ type: 'writer-revoked' }));
+  });
+  await act(async () => {
+    handle.current?.send('nope');
+  });
+  expect(ws.binaryFrames.length).toBe(1);
+
+  await act(async () => {
+    root.unmount();
+  });
+  expect(handle.current).toBeNull();
+});

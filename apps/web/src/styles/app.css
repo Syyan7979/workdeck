@@ -66,3 +66,42 @@
 .dialog-head:has(> .wizard-steps) {
   padding-bottom: 0;
 }
+
+/*
+ * Font-size menu (G2 workspace footer). original.css carries the reference
+ * rules scoped to `.font-menu`; the shared Menu component renders
+ * `.menu`, so the wrapper re-applies those exact rules — copied verbatim
+ * from the sanctioned stylesheet, no new values.
+ */
+.wd-font-menu .menu {
+  min-width: 125px;
+  padding: 4px;
+  border-radius: 5px;
+}
+.wd-font-menu .menu .menu-caption {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  color: #a4a4a4;
+}
+.wd-font-menu .menu button {
+  padding: 6px 8px;
+  font-size: 12px;
+  min-height: 29px;
+}
+.wd-font-menu .menu .current-font {
+  background: #343434;
+}
+.wd-font-menu .menu .ico {
+  width: 14px;
+  height: 14px;
+}
+.wd-font-menu .menu button .grow {
+  text-align: left;
+}
+@media (max-width: 680px) {
+  .wd-font-menu .menu {
+    width: 132px;
+    min-width: 132px;
+  }
+}
+

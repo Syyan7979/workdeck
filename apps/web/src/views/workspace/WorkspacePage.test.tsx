@@ -1,0 +1,809 @@
+/**
+ * WorkspacePage component tests. The fetch layer, the TerminalPane (xterm)
+ * and the query hooks are stubbed with test-local fakes that exist only in
+ * this file: the hooks mock records every mutation call and applies
+ * terminal patches to a mutable fixture so re-renders reflect reality; the
+ * pane stub captures the imperative kbd-bar send path. The UI store and
+ * the toast element are real (store-level assertions only).
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Host, Project, Terminal } from '@workdeck/shared';
+import { useUiStore } from '../../store/ui';
+import WorkspacePage from './WorkspacePage';
+import { runtimeLabel, terminalStatus } from './status';
+
+(globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
+
+// --- test doubles (hoisted: the vi.mock factories below reference them) --
+
+const api = vi.hoisted(() => {
+  const calls: Array<{ name: string; vars: unknown }> = [];
+  const sent: string[] = [];
+  const clipboardWrites: string[] = [];
+  const env = { mobile: false };
+  const state: {
+    project: unknown;
+    terminals: unknown[];
+    createResult: unknown;
+    directories: unknown;
+    createFails: boolean;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false };
+
+  function record(name: string, vars: unknown): Promise<unknown> {
+    calls.push({ name, vars });
+    if (name === 'updateTerminal') {
+      // Apply the patch to the fixture so the re-render shows it live.
+      const { terminalId, body } = vars as { terminalId: string; body: Record<string, unknown> };
+      for (const terminal of state.terminals as Array<Record<string, unknown>>) {
+        if (terminal['id'] === terminalId) {
+          Object.assign(terminal, body);
+        }
+      }
+    }
+    return Promise.resolve(undefined);
+  }
+
+  const mutation = (name: string) => ({
+    mutate: (
+      vars: unknown,
+      options?: { onSuccess?: () => void; onError?: (error: unknown) => void },
+    ) => {
+      void record(name, vars)
+        .then(() => options?.onSuccess?.())
+        .catch((error: unknown) => options?.onError?.(error));
+    },
+    mutateAsync: (vars: unknown) => record(name, vars),
+    isPending: false,
+  });
+
+  return { calls, sent, clipboardWrites, env, state, mutation, record };
+});
+
+vi.mock('../../api/hooks', () => ({
+  useProject: () => ({
+    data: api.state.project === null ? undefined : { project: api.state.project, terminals: api.state.terminals },
+    isLoading: api.state.project === null,
+    isError: false,
+  }),
+  useUpdateProject: () => api.mutation('updateProject'),
+  useCreateTerminal: () => ({
+    mutate: (vars: unknown) => {
+      void api.record('createTerminal', vars);
+    },
+    mutateAsync: async (vars: unknown) => {
+      await api.record('createTerminal', vars);
+      if (api.state.createFails) {
+        throw new Error('boom');
+      }
+      return api.state.createResult;
+    },
+    isPending: false,
+  }),
+  useUpdateTerminal: () => api.mutation('updateTerminal'),
+  useStopTerminal: () => api.mutation('stopTerminal'),
+  useRestartTerminal: () => api.mutation('restartTerminal'),
+  useDeleteTerminal: () => api.mutation('deleteTerminal'),
+  useDirectories: () => ({ data: api.state.directories ?? undefined }),
+}));
+
+vi.mock('../../terminal/TerminalPane', async () => {
+  const { createElement, useEffect } = await import('react');
+  const Stub = (props: {
+    projectId: string;
+    terminal: { id: string; fontPx: number };
+    inputHandle?: { current: { send: (data: string) => void } | null };
+  }) => {
+    useEffect(() => {
+      if (props.inputHandle !== undefined) {
+        props.inputHandle.current = {
+          send: (data: string) => {
+            api.sent.push(data);
+          },
+        };
+      }
+      return () => {
+        if (props.inputHandle !== undefined) {
+          props.inputHandle.current = null;
+        }
+      };
+    });
+    return createElement('div', {
+      className: 'wd-term-pane',
+      'data-wd-status': 'attached',
+      'data-wd-terminal-id': props.terminal.id,
+    });
+  };
+  return { default: Stub };
+});
+
+// --- fixtures ---------------------------------------------------------------
+
+const host: Host = {
+  id: 'h1',
+  kind: 'local',
+  label: 'Local machine',
+  hostname: 'devbox01',
+  connection: 'connected',
+};
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    id: 'p1',
+    name: 'The Life Archives',
+    host,
+    rootPath: '/home/dev/project',
+    git: { available: true, isRepo: true, currentBranch: 'main', head: 'abc123', worktreeEnabled: true },
+    selectedTerminalId: 't1',
+    terminalCount: 2,
+    unreadCount: 0,
+    workingCount: 1,
+    attentionCount: 0,
+    lastOpenedAt: '2026-12-19T07:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeTerminal(overrides: Partial<Terminal> = {}): Terminal {
+  return {
+    id: 't1',
+    projectId: 'p1',
+    name: 'Main',
+    directoryMode: 'root',
+    cwd: '/home/dev/project',
+    branch: 'main',
+    baseRef: null,
+    runtime: 'shell',
+    fontPx: 14,
+    transport: 'connected',
+    process: 'running',
+    activity: 'idle',
+    unreadCount: 0,
+    createdAt: '2026-12-19T00:00:00.000Z',
+    updatedAt: '2026-12-19T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+const directoryListing = {
+  canonicalPath: '/home/dev',
+  parentPath: '/home',
+  homePath: '/home/dev',
+  entries: [
+    { name: 'project', path: '/home/dev/project', isDirectory: true, accessible: true },
+    { name: 'sealed', path: '/home/dev/sealed', isDirectory: true, accessible: false },
+  ],
+};
+
+// --- harness ----------------------------------------------------------------
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+function renderWorkspace(): void {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  act(() => {
+    root?.render(
+      <MemoryRouter initialEntries={['/projects/p1']}>
+        <Routes>
+          <Route path="/" element={<div data-testid="wd-home" />} />
+          <Route path="/projects/:id" element={<WorkspacePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  });
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function click(element: Element | null | undefined): void {
+  if (element === null || element === undefined) {
+    throw new Error('click target not found');
+  }
+  act(() => {
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+}
+
+function type(input: Element | null | undefined, value: string): void {
+  if (input === null || input === undefined) {
+    throw new Error('input target not found');
+  }
+  act(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    descriptor?.set?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function text(selector: string): string {
+  return container?.querySelector(selector)?.textContent ?? '';
+}
+
+function toastText(): string {
+  return document.getElementById('toast')?.textContent ?? '';
+}
+
+beforeEach(() => {
+  api.calls.length = 0;
+  api.sent.length = 0;
+  api.clipboardWrites.length = 0;
+  api.env.mobile = false;
+  api.state.project = makeProject();
+  api.state.terminals = [
+    makeTerminal(),
+    makeTerminal({
+      id: 't2',
+      name: 'Props',
+      runtime: 'opencode',
+      activity: 'working',
+      branch: 'workdeck/props',
+      cwd: '/home/dev/project-worktrees/props',
+      unreadCount: 2,
+    }),
+  ];
+  api.state.createResult = makeTerminal({ id: 't-new', name: 'New' });
+  api.state.directories = directoryListing;
+
+  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    matches: api.env.mobile && query === '(max-width: 680px)',
+    media: query,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  })) as unknown as typeof window.matchMedia;
+
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        api.clipboardWrites.push(text);
+      },
+      readText: async () => 'pasted-text',
+    },
+  });
+});
+
+afterEach(async () => {
+  if (root !== null) {
+    const current = root;
+    await act(async () => {
+      current.unmount();
+    });
+  }
+  container?.remove();
+  container = null;
+  root = null;
+  useUiStore.getState().resetWorkspace();
+  document.getElementById('toast')?.remove();
+  vi.restoreAllMocks();
+  delete (window as unknown as Record<string, unknown>)['matchMedia'];
+});
+
+// --- pure status mapping -----------------------------------------------------
+
+describe('terminalStatus', () => {
+  it('maps real observations to the reference color semantics', () => {
+    expect(terminalStatus(makeTerminal({ process: 'error', activity: 'unknown' }))).toEqual({
+      color: 'red',
+      label: 'Error',
+    });
+    expect(terminalStatus(makeTerminal({ activity: 'working' }))).toEqual({
+      color: 'green',
+      label: 'Working',
+    });
+    expect(terminalStatus(makeTerminal({ activity: 'needs_input' }))).toEqual({
+      color: 'yellow',
+      label: 'Needs input',
+    });
+    expect(terminalStatus(makeTerminal({ activity: 'permission_required' }))).toEqual({
+      color: 'yellow',
+      label: 'Permission required',
+    });
+    expect(terminalStatus(makeTerminal({ activity: 'turn_complete' }))).toEqual({
+      color: 'blue',
+      label: 'Turn complete',
+    });
+    expect(terminalStatus(makeTerminal({ process: 'stopped', activity: 'unknown' }))).toEqual({
+      color: 'gray',
+      label: 'Stopped',
+    });
+    expect(terminalStatus(makeTerminal())).toEqual({ color: 'gray', label: 'Running' });
+    expect(terminalStatus(makeTerminal({ process: 'starting' }))).toEqual({
+      color: 'gray',
+      label: 'Starting',
+    });
+    expect(terminalStatus(makeTerminal({ process: 'unknown', activity: 'unknown' }))).toEqual({
+      color: 'gray',
+      label: 'Unknown',
+    });
+  });
+
+  it('labels the reference runtimes', () => {
+    expect(runtimeLabel(makeTerminal())).toBe('Shell');
+    expect(runtimeLabel(makeTerminal({ runtime: 'opencode' }))).toBe('OpenCode');
+  });
+});
+
+// --- topbar ------------------------------------------------------------------
+
+describe('workspace topbar', () => {
+  it('shows the project name, the real host line and connection dot', () => {
+    renderWorkspace();
+    expect(text('.project-name')).toBe('The Life Archives');
+    const hostLine = container?.querySelector('.topbar .host');
+    expect(hostLine?.textContent).toContain('Local · devbox01');
+    expect(hostLine?.querySelector('.dot')?.className).toContain('green');
+  });
+
+  it('renders the header triggers disabled with honest reasons and hides zero badges', () => {
+    renderWorkspace();
+    const artifacts = container?.querySelector<HTMLButtonElement>('.artifact-trigger');
+    const activity = container?.querySelector<HTMLButtonElement>('.activity-trigger');
+    expect(artifacts?.disabled).toBe(true);
+    expect(activity?.disabled).toBe(true);
+    expect(artifacts?.getAttribute('aria-label')).toContain('arrives in G4A');
+    expect(activity?.getAttribute('aria-label')).toContain('arrives in G4');
+    expect(activity?.getAttribute('aria-label')).toContain('0 unread');
+    expect(activity?.getAttribute('aria-label')).toContain('0 unread');
+    // Zero counts: no badges are rendered at all.
+    expect(container?.querySelectorAll('.header-count').length).toBe(0);
+  });
+
+  it('shows the unread header-count from the real project unreadCount', () => {
+    api.state.project = makeProject({ unreadCount: 3 });
+    renderWorkspace();
+    const activity = container?.querySelector('.activity-trigger');
+    expect(activity?.querySelector('.header-count')?.textContent).toBe('3');
+    expect(activity?.getAttribute('aria-label')).toContain('3 unread');
+  });
+
+  it('toggles the store settings flag from the header settings icon', () => {
+    renderWorkspace();
+    expect(useUiStore.getState().workspace.settingsOpen).toBe(false);
+    click(container?.querySelector('button[aria-label="Settings"]'));
+    expect(useUiStore.getState().workspace.settingsOpen).toBe(true);
+  });
+
+  it('navigates back to the sessions list', () => {
+    renderWorkspace();
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+});
+
+// --- sidebar cards -----------------------------------------------------------
+
+describe('sidebar terminal cards', () => {
+  it('renders real cards with status colors, unread badges and selection', () => {
+    renderWorkspace();
+    expect(text('.sidebar-heading')).toContain('TERMINALS');
+    expect(text('.sidebar-heading')).toContain('2');
+    const cards = container?.querySelectorAll('.terminal-card') ?? [];
+    expect(cards.length).toBe(2);
+    expect(cards[0]?.className).toContain('selected');
+    // t2: activity working → green dot, unread badge of 2, branch label.
+    expect(cards[1]?.querySelector('.row .dot')?.className).toContain('green');
+    expect(cards[1]?.querySelector('.badge')?.textContent).toBe('2');
+    expect(cards[1]?.textContent).toContain('workdeck/props');
+    expect(cards[1]?.textContent).toContain('OpenCode');
+    expect(cards[1]?.textContent).toContain('Working');
+    // t1: no unread badge, shell runtime, branch shown, gray Running dot.
+    expect(cards[0]?.querySelector('.badge')).toBeNull();
+    expect(cards[0]?.textContent).toContain('Shell');
+    expect(cards[0]?.querySelector('.row .dot')?.className).toContain('gray');
+    expect(cards[0]?.textContent).toContain('Running');
+    expect(text('.sidebar-summary')).toContain('2 terminals');
+    expect(text('.sidebar-summary')).toContain('1 working');
+  });
+
+  it('shows the short cwd when a terminal has no branch', () => {
+    renderWorkspace();
+    const cards = container?.querySelectorAll('.terminal-card') ?? [];
+    expect(cards[0]?.textContent).toContain('main');
+  });
+
+  it('renders the card artifact control disabled with its G4A reason', () => {
+    renderWorkspace();
+    const control = container?.querySelector<HTMLButtonElement>('.card-artifacts');
+    expect(control?.disabled).toBe(true);
+    expect(control?.getAttribute('aria-label')).toContain('arrives in G4A');
+    expect(control?.textContent).toContain('0 artifacts');
+  });
+
+  it('selects a card server-side and enters mobile terminal focus', () => {
+    renderWorkspace();
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    click(container?.querySelectorAll('.terminal-card')[1]);
+    expect(api.calls).toContainEqual({
+      name: 'updateProject',
+      vars: { projectId: 'p1', body: { selectedTerminalId: 't2' } },
+    });
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+  });
+});
+
+// --- terminal menu + lifecycle flows -----------------------------------------
+
+describe('terminal menu lifecycle', () => {
+  function openCardMenu(index = 0): void {
+    click(container?.querySelectorAll('.terminal-card .dots')[index]);
+  }
+
+  it('stops through the reference confirm copy', async () => {
+    renderWorkspace();
+    openCardMenu(1);
+    click([...(container?.querySelectorAll('.menu button') ?? [])].find((b) => b.textContent?.includes('Stop terminal')) ?? null);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Stop Props?');
+    expect(dialog?.textContent).toContain(
+      'This stops the terminal process. Its configuration and worktree are preserved.',
+    );
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Confirm') ?? null);
+    await settle();
+    expect(api.calls).toContainEqual({
+      name: 'stopTerminal',
+      vars: { projectId: 'p1', terminalId: 't2' },
+    });
+  });
+
+  it('offers restart for a stopped terminal and restarts after confirm', async () => {
+    api.state.terminals = [makeTerminal({ process: 'stopped', activity: 'unknown' })];
+    renderWorkspace();
+    openCardMenu(0);
+    const menuButtons = [...(container?.querySelectorAll('.menu button') ?? [])];
+    expect(menuButtons.some((b) => b.textContent?.includes('Stop terminal'))).toBe(false);
+    click(menuButtons.find((b) => b.textContent?.includes('Restart terminal')) ?? null);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Restart Main?');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Confirm') ?? null);
+    await settle();
+    expect(api.calls).toContainEqual({
+      name: 'restartTerminal',
+      vars: { projectId: 'p1', terminalId: 't1' },
+    });
+  });
+
+  it('deletes through the reference confirm copy', async () => {
+    renderWorkspace();
+    openCardMenu(0);
+    click([...(container?.querySelectorAll('.menu button') ?? [])].find((b) => b.textContent?.includes('Delete terminal')) ?? null);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Delete Main?');
+    expect(dialog?.textContent).toContain(
+      'Remove this terminal configuration. The Git branch and directory are not deleted.',
+    );
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Confirm') ?? null);
+    await settle();
+    expect(api.calls).toContainEqual({
+      name: 'deleteTerminal',
+      vars: { projectId: 'p1', terminalId: 't1' },
+    });
+  });
+
+  it('renames via the modal and toasts', async () => {
+    renderWorkspace();
+    openCardMenu(0);
+    click([...(container?.querySelectorAll('.menu button') ?? [])].find((b) => b.textContent?.includes('Rename terminal')) ?? null);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Rename terminal');
+    const input = dialog?.querySelector('#wd-rename-name');
+    type(input, 'Renamed main');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Save') ?? null);
+    await settle();
+    expect(api.calls).toContainEqual({
+      name: 'updateTerminal',
+      vars: { projectId: 'p1', terminalId: 't1', body: { name: 'Renamed main' } },
+    });
+    expect(toastText()).toBe('Renamed');
+  });
+
+  it('copies the real cwd to the clipboard and toasts', async () => {
+    renderWorkspace();
+    openCardMenu(1);
+    click([...(container?.querySelectorAll('.menu button') ?? [])].find((b) => b.textContent?.includes('Copy directory')) ?? null);
+    await settle();
+    expect(api.clipboardWrites).toEqual(['/home/dev/project-worktrees/props']);
+    expect(toastText()).toBe('Directory copied');
+  });
+});
+
+// --- pane header, footer, font menu ------------------------------------------
+
+describe('terminal pane chrome', () => {
+  it('shows the selected terminal name, short cwd and the footer copy', () => {
+    renderWorkspace();
+    expect(text('.terminal-header strong')).toBe('Main');
+    expect(text('.terminal-header .path')).toBe('~/project');
+    expect(text('.terminal-footer .branch')).toContain('main');
+    expect(text('.terminal-footer')).toContain('UTF-8');
+    expect(text('.terminal-footer')).toContain('xterm');
+    expect(text('.terminal-footer')).toContain('14px');
+  });
+
+  it('footer shows "No Git branch" for a branchless terminal', () => {
+    api.state.terminals = [makeTerminal({ branch: null })];
+    renderWorkspace();
+    expect(text('.terminal-footer .branch')).toContain('No Git branch');
+  });
+
+  it('applies a live font change through useUpdateTerminal', () => {
+    renderWorkspace();
+    click(container?.querySelector('button[aria-label="Adjust terminal font size"]'));
+    const menu = container?.querySelector('.wd-font-menu .menu');
+    const buttons = [...(menu?.querySelectorAll('button') ?? [])];
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      '10px',
+      '12px',
+      '14px',
+      '16px',
+      '18px',
+      '20px',
+      '22px',
+    ]);
+    // Current size highlighted per the reference.
+    const current = menu?.querySelector('.current-font');
+    expect(current?.textContent).toContain('14px');
+    expect(current?.querySelector('.ico')).not.toBeNull();
+    click(buttons.find((b) => b.textContent === '16px') ?? null);
+    expect(api.calls).toContainEqual({
+      name: 'updateTerminal',
+      vars: { projectId: 'p1', terminalId: 't1', body: { fontPx: 16 } },
+    });
+    // The fixture patch flows back through the mock → live footer.
+    expect(text('.terminal-footer')).toContain('16px');
+    expect(container?.querySelector('.wd-font-menu .menu')).toBeNull();
+  });
+
+  it('hides the pane and shows the empty state for a project without terminals', () => {
+    api.state.project = makeProject({ selectedTerminalId: null, terminalCount: 0 });
+    api.state.terminals = [];
+    renderWorkspace();
+    expect(container?.querySelector('.terminal-pane')).toBeNull();
+    expect(text('.empty-workspace h2')).toBe('No terminals yet');
+    expect(text('.empty-workspace p')).toBe('Create a terminal to start working on this project.');
+    expect(text('.empty-workspace .source-root')).toBe('~/project');
+    expect(text('.empty-workspace .status')).toContain('Git repository detected');
+    expect(container?.querySelector('.empty-workspace .status')?.className).toContain('green');
+    expect(container?.querySelector('.terminal-list .empty-list')?.textContent).toBe('No terminals yet');
+  });
+
+  it('shows the honest non-repo git status from the real observation', () => {
+    api.state.project = makeProject({
+      selectedTerminalId: null,
+      terminalCount: 0,
+      git: { available: true, isRepo: false, currentBranch: null, head: null, worktreeEnabled: false },
+    });
+    api.state.terminals = [];
+    renderWorkspace();
+    expect(text('.empty-workspace .status')).toContain('Not a Git repository');
+    expect(container?.querySelector('.empty-workspace .status')?.className).toContain('gray');
+  });
+});
+
+// --- new terminal modal ------------------------------------------------------
+
+describe('new terminal modal', () => {
+  function openModal(): void {
+    click(container?.querySelector('.sidebar .new-terminal'));
+  }
+
+  it('opens via the store flag and renders the project summary', () => {
+    renderWorkspace();
+    openModal();
+    expect(useUiStore.getState().workspace.newTerminalOpen).toBe(true);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('New terminal');
+    expect(dialog?.textContent).toContain('The Life Archives');
+    expect(dialog?.textContent).toContain('Local machine · ~/project');
+  });
+
+  it('offers exactly three directory modes with honest disabled reasons', () => {
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    const options = [...(dialog?.querySelectorAll('.option') ?? [])];
+    expect(options.map((o) => o.querySelector('strong')?.textContent)).toEqual([
+      'Session directory',
+      'Automatic worktree',
+      'Custom directory',
+    ]);
+    // Session directory is chosen by default.
+    expect(options[0]?.className).toContain('chosen');
+    // Repo project: the worktree option explains the G3 absence.
+    expect(options[1]?.className).toContain('unavailable');
+    expect(options[1]?.getAttribute('aria-disabled')).toBe('true');
+    expect(options[1]?.textContent).toContain('Git worktree creation arrives in G3');
+  });
+
+  it('explains the no-repo reason when the session directory is not a Git repository', () => {
+    api.state.project = makeProject({
+      git: { available: true, isRepo: false, currentBranch: null, head: null, worktreeEnabled: false },
+    });
+    renderWorkspace();
+    openModal();
+    const unavailable = container?.querySelector('[role="dialog"] .option.unavailable');
+    expect(unavailable?.textContent).toContain(
+      'Unavailable: the session directory is not a Git repository.',
+    );
+  });
+
+  it('disables every launch runtime except the default shell with the G3 reason', () => {
+    renderWorkspace();
+    openModal();
+    const grid = [...(container?.querySelectorAll('[role="dialog"] .runtime-grid button') ?? [])];
+    expect(grid.map((b) => b.textContent)).toEqual([
+      'Default shell',
+      'Claude Code',
+      'OpenCode',
+      'Custom command',
+    ]);
+    expect(grid[0]?.className).toContain('chosen');
+    for (const button of grid.slice(1)) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+      expect(button.getAttribute('aria-label')).toContain('arrives in G3');
+    }
+    expect(container?.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Claude Code, OpenCode and custom commands arrive in G3.',
+    );
+    // No command field is shown for the disabled custom runtime.
+    expect(container?.querySelector('[role="dialog"] input[placeholder="e.g. npm run dev"]')).toBeNull();
+  });
+
+  it('validates a required name and an absolute custom path', () => {
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Create terminal') ?? null);
+    expect(dialog?.querySelector('.error')?.textContent).toBe('Enter a terminal name.');
+    expect(api.calls.filter((c) => c.name === 'createTerminal').length).toBe(0);
+
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Props');
+    click([...(dialog?.querySelectorAll('.option') ?? [])].find((o) => o.querySelector('strong')?.textContent === 'Custom directory') ?? null);
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Create terminal') ?? null);
+    expect(dialog?.querySelector('.error')?.textContent).toBe('Enter an absolute directory path.');
+    expect(api.calls.filter((c) => c.name === 'createTerminal').length).toBe(0);
+  });
+
+  it('creates a root+shell terminal, selects it and toasts', async () => {
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Props');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(api.calls.filter((c) => c.name === 'createTerminal').length).toBe(1);
+    expect(api.calls.find((c) => c.name === 'createTerminal')?.vars).toEqual({
+      projectId: 'p1',
+      body: { name: 'Props', directory: { mode: 'root' }, launch: { runtime: 'shell' } },
+    });
+    expect(api.calls).toContainEqual({
+      name: 'updateProject',
+      vars: { projectId: 'p1', body: { selectedTerminalId: 't-new' } },
+    });
+    expect(toastText()).toBe('Terminal created');
+    expect(useUiStore.getState().workspace.newTerminalOpen).toBe(false);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('creates a custom-directory terminal with the entered path', async () => {
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Custom');
+    click([...(dialog?.querySelectorAll('.option') ?? [])].find((o) => o.querySelector('strong')?.textContent === 'Custom directory') ?? null);
+    type(dialog?.querySelector('#wd-new-terminal-directory'), '/tmp/opencode/sandbox');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(api.calls.find((c) => c.name === 'createTerminal')?.vars).toEqual({
+      projectId: 'p1',
+      body: {
+        name: 'Custom',
+        directory: { mode: 'custom', path: '/tmp/opencode/sandbox' },
+        launch: { runtime: 'shell' },
+      },
+    });
+  });
+
+  it('browses the real directory listing and selects the canonical path', () => {
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    click([...(dialog?.querySelectorAll('.option') ?? [])].find((o) => o.querySelector('strong')?.textContent === 'Custom directory') ?? null);
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Browse') ?? null);
+    expect(dialog?.querySelector('.directory-browser')).not.toBeNull();
+    const rows = [...(dialog?.querySelectorAll('.folder-row') ?? [])];
+    expect(rows.map((r) => r.textContent)).toContain('project');
+    // Inaccessible entries render disabled, never silently hidden.
+    expect((rows.find((r) => r.textContent?.includes('sealed')) as HTMLButtonElement).disabled).toBe(true);
+    click(rows.find((r) => r.textContent?.includes('project')) ?? null);
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Select directory') ?? null);
+    expect((dialog?.querySelector('#wd-new-terminal-directory') as HTMLInputElement).value).toBe(
+      '/home/dev',
+    );
+    expect(dialog?.querySelector('.directory-browser')).toBeNull();
+  });
+
+  it('keeps the modal open with the safe server error on a failed create', async () => {
+    api.state.createFails = true;
+    renderWorkspace();
+    openModal();
+    const dialog = container?.querySelector('[role="dialog"]');
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Broken');
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(dialog?.querySelector('.error')?.textContent).toContain('Terminal could not be created');
+    expect(useUiStore.getState().workspace.newTerminalOpen).toBe(true);
+  });
+});
+
+// --- mobile flow -------------------------------------------------------------
+
+describe('mobile flow', () => {
+  it('focuses the selected terminal, lists via back, then returns to sessions', () => {
+    api.env.mobile = true;
+    renderWorkspace();
+    // On the mobile list the workspace is NOT in terminal focus yet.
+    expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+    expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
+    // Back in focus: to the project terminal list.
+    expect(container?.querySelector('button[aria-label="Project terminals"]')).not.toBeNull();
+    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
+    // Back on the list: to all sessions.
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+
+  it('keeps the desktop back button labeled "All sessions"', () => {
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+    expect(container?.querySelector('button[aria-label="Project terminals"]')).toBeNull();
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+
+  it('wires the kbd-bar through the pane send path with real byte sequences', () => {
+    api.env.mobile = true;
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    const keys = [...(container?.querySelectorAll('.kbd-bar button') ?? [])];
+    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→', 'Paste']);
+    click(keys.find((k) => k.textContent === 'Esc'));
+    click(keys.find((k) => k.textContent === 'Tab'));
+    click(keys.find((k) => k.textContent === '↑'));
+    expect(api.sent).toEqual(['\x1b', '\t', '\x1b[A']);
+    // Ctrl arms the next helper key: arrows send the modified sequence.
+    click(keys.find((k) => k.textContent === 'Ctrl'));
+    expect(toastText()).toBe('Ctrl set for next key');
+    click(keys.find((k) => k.textContent === '→'));
+    expect(api.sent.at(-1)).toBe('\x1b[1;5C');
+    // The modifier was consumed and cleared.
+    click(keys.find((k) => k.textContent === '↓'));
+    expect(api.sent.at(-1)).toBe('\x1b[B');
+  });
+
+  it('sends the clipboard text through Paste', async () => {
+    api.env.mobile = true;
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    click([...(container?.querySelectorAll('.kbd-bar button') ?? [])].find((k) => k.textContent === 'Paste'));
+    await settle();
+    expect(api.sent).toEqual(['pasted-text']);
+  });
+});

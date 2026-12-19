@@ -1,7 +1,7 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { WsServerFrameSchema, type Terminal as TerminalModel, type WsClientFrame } from '@workdeck/shared';
 import { ApiError, requestAttachTicket } from '../api/client';
 
@@ -18,6 +18,23 @@ declare global {
 export interface TerminalPaneProps {
   projectId: string;
   terminal: TerminalModel;
+  /**
+   * Optional imperative send-path (G2 mobile helper keys): while the pane is
+   * attached, `inputHandle.current` is a `{send(data)}` object that writes
+   * raw keystroke bytes to the terminal socket exactly like xterm's onData
+   * (writers only; observer/revoked panes send nothing). The ref is nulled on
+   * detach. Additive: omitted by the G1 harness and pane tests.
+   */
+  inputHandle?: RefObject<TerminalInputHandle | null>;
+}
+
+/**
+ * Handle exposed through `TerminalPaneProps.inputHandle` — see its doc
+ * comment. `send` encodes UTF-8 and writes one BINARY frame of raw terminal
+ * input bytes; it is a no-op until the socket is open and the pane is writer.
+ */
+export interface TerminalInputHandle {
+  send(data: string): void;
 }
 
 type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error';
@@ -40,7 +57,7 @@ const XTERM_THEME = {
  * terminal bytes both ways; JSON control frames carry resize/ping. Abnormal
  * closes reconnect with a fresh single-use ticket and exponential backoff.
  */
-export default function TerminalPane({ projectId, terminal }: TerminalPaneProps) {
+export default function TerminalPane({ projectId, terminal, inputHandle }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PaneStatus>('connecting');
   const [revoked, setRevoked] = useState(false);
@@ -102,11 +119,23 @@ export default function TerminalPane({ projectId, terminal }: TerminalPaneProps)
       sendControl({ type: 'resize', cols: term.cols, rows: term.rows });
     };
 
-    const dataSubscription = term.onData((data) => {
+    /**
+     * Raw keystroke bytes as one BINARY frame — shared by xterm's onData and
+     * the imperative `inputHandle` (mobile helper keys). Observers never send
+     * input; writer-revoked panes go quiet.
+     */
+    const sendInput = (data: string): void => {
       if (revokedWriter || socket === null || socket.readyState !== WebSocket.OPEN) {
-        return; // observers never send input; writer-revoked panes go quiet
+        return;
       }
-      socket.send(encoder.encode(data)); // raw keystroke bytes as a BINARY frame
+      socket.send(encoder.encode(data));
+    };
+    if (inputHandle !== undefined) {
+      inputHandle.current = { send: sendInput };
+    }
+
+    const dataSubscription = term.onData((data) => {
+      sendInput(data);
     });
 
     const scheduleReconnect = (): void => {
@@ -234,6 +263,9 @@ export default function TerminalPane({ projectId, terminal }: TerminalPaneProps)
       stopPing();
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer);
+      }
+      if (inputHandle !== undefined && inputHandle.current?.send === sendInput) {
+        inputHandle.current = null;
       }
       observer.disconnect();
       dataSubscription.dispose();

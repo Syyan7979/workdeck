@@ -1,46 +1,467 @@
-// STUB — replaced by web-landing / web-workspace in G2 round 2.
-//
-// Minimally real workspace shell: the reference topbar with the
-// back-to-sessions link, the TERMINALS sidebar heading and the approved
-// empty state. No fetches, no fabricated terminals — the round-2
-// workspace wires the real query hooks and terminal pane.
-import { Link } from 'react-router';
+/**
+ * Project workspace (reference `workspace()`/`top(p)` in project mode):
+ * the fixed 258px sidebar with real terminal cards from useProject, the
+ * terminal pane for the selected terminal, the new-terminal modal, the
+ * stop/restart/delete/rename lifecycle through the real 202-Operation
+ * mutations, and the reference's ≤680px mobile flow (list ↔ focused
+ * terminal via the UI store). Header folder/bell triggers are rendered per
+ * the approved v8 design but DISABLED with honest reasons — artifacts
+ * arrive in G4A, the activity feed in G4; nothing pretends to be live.
+ */
+import { useState } from 'react';
+import { useNavigate, useParams } from 'react-router';
+import { FONT_SIZES, type FontSize, type Project, type Terminal } from '@workdeck/shared';
+import { ApiError } from '../../api/client';
+import {
+  useDeleteTerminal,
+  useProject,
+  useRestartTerminal,
+  useStopTerminal,
+  useUpdateProject,
+  useUpdateTerminal,
+} from '../../api/hooks';
+import ConfirmDialog from '../../components/ConfirmDialog';
 import Icon from '../../components/Icon';
+import Menu from '../../components/Menu';
+import ModalShell from '../../components/ModalShell';
+import { showToast } from '../../components/toast';
+import { useUiStore } from '../../store/ui';
+import NewTerminalModal from './NewTerminalModal';
+import { connectionColor, headerCount, hostLine, shortPath } from './status';
+import TerminalCard, { type CardAnchorRect } from './TerminalCard';
+import TerminalPaneSection from './TerminalPaneSection';
+import { useMediaQuery } from './useMediaQuery';
+
+interface TerminalMenuState {
+  terminal: Terminal;
+  anchorRect: CardAnchorRect;
+}
+
+interface FontMenuState {
+  anchorRect: CardAnchorRect;
+}
+
+type ConfirmKind = 'stop' | 'restart' | 'delete';
+
+interface ConfirmState {
+  kind: ConfirmKind;
+  terminal: Terminal;
+}
+
+interface RenameState {
+  terminal: Terminal;
+  name: string;
+}
+
+/** Safe failure surface for lifecycle mutations (server message, no fake OK). */
+function failureToast(action: string, error: unknown): void {
+  showToast(error instanceof ApiError ? `${action} failed: ${error.message}` : `${action} failed.`);
+}
 
 export default function WorkspacePage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const projectId = id === undefined ? null : id;
+  const detail = useProject(projectId);
+  const isMobile = useMediaQuery('(max-width: 680px)');
+
+  const mobileTerminalFocus = useUiStore((state) => state.workspace.mobileTerminalFocus);
+  const newTerminalOpen = useUiStore((state) => state.workspace.newTerminalOpen);
+  const setNewTerminalOpen = useUiStore((state) => state.setNewTerminalOpen);
+  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
+  const setMobileTerminalFocus = useUiStore((state) => state.setMobileTerminalFocus);
+
+  const updateProject = useUpdateProject();
+  const updateTerminal = useUpdateTerminal();
+  const stopTerminal = useStopTerminal();
+  const restartTerminal = useRestartTerminal();
+  const deleteTerminal = useDeleteTerminal();
+
+  const [terminalMenu, setTerminalMenu] = useState<TerminalMenuState | null>(null);
+  const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  const [rename, setRename] = useState<RenameState | null>(null);
+
+  if (detail.isError) {
+    return (
+      <div className="layout">
+        <main className="workspace">
+          <div className="activity-empty">This project could not be loaded.</div>
+        </main>
+      </div>
+    );
+  }
+  if (detail.data === undefined) {
+    return (
+      <div className="layout">
+        <main className="workspace">
+          <div className="activity-empty">Loading…</div>
+        </main>
+      </div>
+    );
+  }
+
+  const project: Project = detail.data.project;
+  const terminals: Terminal[] = detail.data.terminals;
+
+  // The server's selection is the truth; a dangling/absent selection falls
+  // back to the first card for display (the reference's behavior).
+  const selectedId =
+    project.selectedTerminalId !== null && terminals.some((terminal) => terminal.id === project.selectedTerminalId)
+      ? project.selectedTerminalId
+      : (terminals[0]?.id ?? null);
+  const selected = terminals.find((terminal) => terminal.id === selectedId) ?? null;
+  const working = terminals.filter((terminal) => terminal.activity === 'working').length;
+
+  const backLabel = isMobile && mobileTerminalFocus && selected !== null ? 'Project terminals' : 'All sessions';
+
+  function handleBack(): void {
+    if (isMobile && mobileTerminalFocus && selected !== null) {
+      setMobileTerminalFocus(false);
+      return;
+    }
+    navigate('/');
+  }
+
+  function handleSelect(terminal: Terminal): void {
+    // Selecting enters terminal focus; the CSS gates it to ≤680px.
+    setMobileTerminalFocus(true);
+    if (terminal.id !== project.selectedTerminalId) {
+      updateProject.mutate(
+        { projectId: project.id, body: { selectedTerminalId: terminal.id } },
+        { onError: (error) => failureToast('Selection', error) },
+      );
+    }
+  }
+
+  function copyDirectory(terminal: Terminal): void {
+    setTerminalMenu(null);
+    const clipboard = navigator.clipboard;
+    if (clipboard !== undefined && clipboard !== null) {
+      clipboard
+        .writeText(terminal.cwd)
+        .then(() => showToast('Directory copied'))
+        .catch(() => showToast(terminal.cwd));
+    } else {
+      showToast(terminal.cwd);
+    }
+  }
+
+  function handleConfirm(): void {
+    if (confirm === null) {
+      return;
+    }
+    const { kind, terminal } = confirm;
+    setConfirm(null);
+    if (kind === 'stop') {
+      stopTerminal.mutate(
+        { projectId: project.id, terminalId: terminal.id },
+        { onError: (error) => failureToast('Stop', error) },
+      );
+    } else if (kind === 'restart') {
+      restartTerminal.mutate(
+        { projectId: project.id, terminalId: terminal.id },
+        { onError: (error) => failureToast('Restart', error) },
+      );
+    } else {
+      // The server's response performs the selection fix-up (a deleted
+      // terminal can no longer be selected); the refetch reflects it.
+      deleteTerminal.mutate(
+        { projectId: project.id, terminalId: terminal.id },
+        { onError: (error) => failureToast('Delete', error) },
+      );
+    }
+  }
+
+  function handleFont(fontPx: FontSize): void {
+    setFontMenu(null);
+    if (selected === null || fontPx === selected.fontPx) {
+      return;
+    }
+    updateTerminal.mutate(
+      { projectId: project.id, terminalId: selected.id, body: { fontPx } },
+      { onError: (error) => failureToast('Font change', error) },
+    );
+  }
+
+  function handleRenameSave(): void {
+    if (rename === null) {
+      return;
+    }
+    const name = rename.name.trim();
+    if (name.length === 0) {
+      return;
+    }
+    updateTerminal.mutate(
+      { projectId: project.id, terminalId: rename.terminal.id, body: { name } },
+      {
+        onSuccess: () => showToast('Renamed'),
+        onError: (error) => failureToast('Rename', error),
+      },
+    );
+    setRename(null);
+  }
+
+  function handleTerminalCreated(): void {
+    setNewTerminalOpen(false);
+    // Mirrors the reference's createTerminal → selectTerminal: the new
+    // pane is the focus (CSS gates the flag to mobile widths).
+    setMobileTerminalFocus(true);
+    showToast('Terminal created');
+  }
+
+  // The artifact registry arrives in G4A; until it exists the real total
+  // count is 0 and the badge stays hidden rather than fabricated.
+  const artifactCount: number = 0;
+  const unread = project.unreadCount;
+
   return (
     <div className="layout">
       <header className="topbar">
         <div className="row grow">
-          <Link to="/" className="icon ghost" aria-label="All sessions" title="All sessions">
+          <button type="button" className="icon ghost" aria-label={backLabel} title={backLabel} onClick={handleBack}>
             <Icon name="back" />
-          </Link>
+          </button>
           <span className="desktop-only">
             <Icon name="folder" />
           </span>
+          <span className="project-name">{project.name}</span>
         </div>
-        <div className="row" />
+        <div className="row">
+          <span className="host row">
+            <span className={`dot ${connectionColor(project.host.connection)}`} />
+            {hostLine(project.host)}
+          </span>
+          <button
+            type="button"
+            className="ghost header-icon artifact-trigger"
+            disabled
+            title="Artifact management arrives in G4A"
+            aria-label={`Project artifacts, ${artifactCount} file${artifactCount === 1 ? '' : 's'} — artifact management arrives in G4A`}
+          >
+            <Icon name="folder" />
+            {artifactCount > 0 ? <span className="header-count" aria-hidden="true">{headerCount(artifactCount)}</span> : null}
+          </button>
+          <button
+            type="button"
+            className="ghost header-icon activity-trigger"
+            disabled
+            title="The activity feed arrives in G4"
+            aria-label={`Project activity, ${unread} unread — the activity feed arrives in G4`}
+          >
+            <Icon name="bell" />
+            {unread > 0 ? <span className="header-count" aria-hidden="true">{headerCount(unread)}</span> : null}
+          </button>
+          <button
+            type="button"
+            className="icon ghost"
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Icon name="settings" />
+          </button>
+        </div>
       </header>
-      <main className="workspace">
+      <main className={mobileTerminalFocus && selected !== null ? 'workspace mobile-terminal' : 'workspace'}>
         <aside className="sidebar">
           <div className="sidebar-heading">
             <span>TERMINALS</span>
-            <span>0</span>
+            <span>{terminals.length}</span>
           </div>
+          <button type="button" className="new-terminal primary" onClick={() => setNewTerminalOpen(true)}>
+            <Icon name="plus" />
+            New terminal
+          </button>
           <div className="terminal-list">
-            <div className="empty-list">No terminals yet</div>
+            {terminals.length > 0 ? (
+              terminals.map((terminal) => (
+                <TerminalCard
+                  key={terminal.id}
+                  terminal={terminal}
+                  selected={terminal.id === selectedId}
+                  onSelect={() => handleSelect(terminal)}
+                  onMenu={(anchorRect) => setTerminalMenu({ terminal, anchorRect })}
+                />
+              ))
+            ) : (
+              <div className="empty-list">No terminals yet</div>
+            )}
+          </div>
+          <div className="sidebar-summary">
+            {terminals.length} terminal{terminals.length === 1 ? '' : 's'}
+            {working > 0 ? ` · ${working} working` : ''}
           </div>
         </aside>
-        <section className="empty-workspace">
-          <div>
-            <div className="empty-icon">
-              <Icon name="terminal" />
+        {selected !== null ? (
+          <TerminalPaneSection
+            projectId={project.id}
+            terminal={selected}
+            onExitMobileFocus={() => setMobileTerminalFocus(false)}
+            onMenu={(anchorRect) => setTerminalMenu({ terminal: selected, anchorRect })}
+            onFontMenu={(anchorRect) => setFontMenu({ anchorRect })}
+          />
+        ) : (
+          <section className="empty-workspace">
+            <div>
+              <div className="empty-icon">
+                <Icon name="terminal" />
+              </div>
+              <h2>No terminals yet</h2>
+              <p>Create a terminal to start working on this project.</p>
+              <button type="button" className="primary" onClick={() => setNewTerminalOpen(true)}>
+                <Icon name="plus" />
+                Create terminal
+              </button>
+              <div className="source-root mono">{shortPath(project.rootPath)}</div>
+              <span
+                className={`status ${project.git.available && project.git.isRepo ? 'green' : 'gray'}`}
+              >
+                <span className="dot" />
+                {!project.git.available
+                  ? 'Git not available'
+                  : project.git.isRepo
+                    ? 'Git repository detected'
+                    : 'Not a Git repository'}
+              </span>
             </div>
-            <h2>No terminals yet</h2>
-            <p>Create a terminal to start working on this project.</p>
-          </div>
-        </section>
+          </section>
+        )}
       </main>
+      {terminalMenu !== null ? (
+        <Menu
+          anchorRect={terminalMenu.anchorRect}
+          onClose={() => setTerminalMenu(null)}
+          aria-label="Terminal options"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setRename({ terminal: terminalMenu.terminal, name: terminalMenu.terminal.name });
+              setTerminalMenu(null);
+            }}
+          >
+            <Icon name="edit" />
+            Rename terminal
+          </button>
+          <button type="button" onClick={() => copyDirectory(terminalMenu.terminal)}>
+            <Icon name="copy" />
+            Copy directory
+          </button>
+          {terminalMenu.terminal.process === 'stopped' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirm({ kind: 'restart', terminal: terminalMenu.terminal });
+                setTerminalMenu(null);
+              }}
+            >
+              <Icon name="play" />
+              Restart terminal
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirm({ kind: 'stop', terminal: terminalMenu.terminal });
+                setTerminalMenu(null);
+              }}
+            >
+              <Icon name="stop" />
+              Stop terminal
+            </button>
+          )}
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              setConfirm({ kind: 'delete', terminal: terminalMenu.terminal });
+              setTerminalMenu(null);
+            }}
+          >
+            <Icon name="trash" />
+            Delete terminal
+          </button>
+        </Menu>
+      ) : null}
+      {fontMenu !== null && selected !== null ? (
+        <div className="wd-font-menu">
+          <Menu
+            anchorRect={fontMenu.anchorRect}
+            onClose={() => setFontMenu(null)}
+            aria-label="Terminal font size"
+          >
+            <div className="menu-caption">Font size</div>
+            {FONT_SIZES.map((fontPx) => (
+              <button
+                key={fontPx}
+                type="button"
+                className={fontPx === selected.fontPx ? 'current-font' : ''}
+                onClick={() => handleFont(fontPx)}
+              >
+                <span className="grow">{fontPx}px</span>
+                {fontPx === selected.fontPx ? <Icon name="check" /> : null}
+              </button>
+            ))}
+          </Menu>
+        </div>
+      ) : null}
+      {confirm !== null ? (
+        <ConfirmDialog
+          title={`${
+            confirm.kind === 'stop' ? 'Stop' : confirm.kind === 'restart' ? 'Restart' : 'Delete'
+          } ${confirm.terminal.name}?`}
+          detail={
+            confirm.kind === 'stop'
+              ? 'This stops the terminal process. Its configuration and worktree are preserved.'
+              : confirm.kind === 'restart'
+                ? 'Restart the terminal process using its saved configuration.'
+                : 'Remove this terminal configuration. The Git branch and directory are not deleted.'
+          }
+          onConfirm={handleConfirm}
+          onClose={() => setConfirm(null)}
+        />
+      ) : null}
+      {rename !== null ? (
+        <ModalShell
+          title="Rename terminal"
+          onClose={() => setRename(null)}
+          foot={
+            <>
+              <button type="button" className="ghost" onClick={() => setRename(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={rename.name.trim().length === 0}
+                onClick={handleRenameSave}
+              >
+                Save
+              </button>
+            </>
+          }
+        >
+          <div className="field">
+            <label htmlFor="wd-rename-name">Name</label>
+            <input
+              id="wd-rename-name"
+              value={rename.name}
+              autoComplete="off"
+              onChange={(event) =>
+                setRename((previous) => (previous === null ? previous : { ...previous, name: event.target.value }))
+              }
+            />
+          </div>
+        </ModalShell>
+      ) : null}
+      {newTerminalOpen ? (
+        <NewTerminalModal
+          project={project}
+          onClose={() => setNewTerminalOpen(false)}
+          onCreated={handleTerminalCreated}
+        />
+      ) : null}
     </div>
   );
 }

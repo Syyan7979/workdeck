@@ -124,6 +124,8 @@ describe('real SSH terminal stream', () => {
     const first = await connect(await ticket());
     await first.until(() => first.frames.some((f) => f.type === 'ready'));
     await first.until(() => Buffer.concat(first.output).includes(Buffer.from('wd-remote-custom-marker')));
+    first.socket.send(Buffer.from('echo after-custom\n'));
+    await first.until(() => Buffer.concat(first.output).includes(Buffer.from('after-custom')));
     first.socket.send(Buffer.from('printf "remote-attach-echo\\n"\n'));
     await first.until(() => Buffer.concat(first.output).includes(Buffer.from('remote-attach-echo')));
     first.socket.send(JSON.stringify({ type: 'resize', cols: 103, rows: 31 }));

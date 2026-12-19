@@ -99,8 +99,8 @@ function defaultShell(): string {
  * CLIs return to Workdeck's default shell when they exit; custom commands are
  * intentionally user-authored shell code and are run once as such.
  */
-function runtimeCommand(terminal: TmuxTerminalRef): string | undefined {
-  const shell = shSingleQuote(defaultShell());
+function runtimeCommand(terminal: TmuxTerminalRef, shellPath: string): string | undefined {
+  const shell = shSingleQuote(shellPath);
   switch (terminal.runtime ?? 'shell') {
     case 'shell':
       return undefined;
@@ -116,8 +116,8 @@ function runtimeCommand(terminal: TmuxTerminalRef): string | undefined {
   }
 }
 
-function launchArgs(terminal: TmuxTerminalRef): string[] {
-  const command = runtimeCommand(terminal);
+function launchArgs(terminal: TmuxTerminalRef, shellPath: string): string[] {
+  const command = runtimeCommand(terminal, shellPath);
   return command === undefined ? [] : [command];
 }
 
@@ -161,9 +161,30 @@ export class TmuxManager {
     return result.code === 0;
   }
 
+  /** Resolve an executable shell path on the SSH target, never on Workdeck. */
+  private async remoteShell(host: TmuxHost): Promise<string> {
+    const probe = await runTarget(host, ['printenv', 'SHELL'], {
+      dataDir: this.dataDir,
+      timeoutMs: 10_000,
+    });
+    const candidate = probe.code === 0 ? probe.stdout.trim() : '';
+    if (candidate.startsWith('/') && !/[\0\r\n]/.test(candidate)) {
+      const executable = await runTarget(host, ['test', '-x', candidate], {
+        dataDir: this.dataDir,
+        timeoutMs: 10_000,
+      });
+      if (executable.code === 0) return candidate;
+    }
+    return '/bin/bash';
+  }
+
   async ensureRemoteSession(host: TmuxHost, projectId: string, terminal: TmuxTerminalRef, cols: number, rows: number): Promise<void> {
     if (await this.remoteHasSession(host, projectId, terminal.id)) return;
-    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows), ...launchArgs(terminal)]);
+    const startupArgs =
+      terminal.runtime === undefined || terminal.runtime === 'shell'
+        ? []
+        : launchArgs(terminal, await this.remoteShell(host));
+    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows), ...startupArgs]);
     // This isolated server has no user config; turn off Workdeck's status line.
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'status', 'off']);
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'default-terminal', 'xterm-256color']);
@@ -277,6 +298,7 @@ export class TmuxManager {
     this.ensureConf();
     if (await this.hasSession(project.id, terminal.id)) return;
 
+    const startupArgs = launchArgs(terminal, defaultShell());
     const result = await execTmux(
       tmuxSocketName(project.id),
       this.confPath,
@@ -291,7 +313,7 @@ export class TmuxManager {
         String(cols),
         '-y',
         String(rows),
-        ...(launchArgs(terminal).length > 0 ? launchArgs(terminal) : [defaultShell()]),
+        ...(startupArgs.length > 0 ? startupArgs : [defaultShell()]),
       ],
       sessionEnv(),
     );

@@ -88,9 +88,13 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
       if (mode === 'root') directory = { mode: 'root' };
       else if (mode === 'custom') directory = { mode: 'custom', path: customPath.trim() };
       else {
-        if (plan === null || confirmedPlan !== plan.planId) {
+        if (plan === null) {
           const nextPlan = await planWorktree(project.id, { name: trimmed, branch: branchValue, ...(baseRef ? { baseRef } : {}) });
           setPlan(nextPlan); setConfirmedPlan(null); setError('The worktree plan is ready. Review the actual path and confirm before creating.'); return;
+        }
+        if (confirmedPlan !== plan.planId) {
+          setError('Review the actual worktree path and explicitly confirm this plan before creating.');
+          return;
         }
         directory = { mode: 'auto', branch: branchValue, ...(baseRef ? { baseRef } : {}), planId: plan.planId };
       }

@@ -726,7 +726,7 @@ describe('new terminal modal', () => {
     click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
     await settle();
     expect(api.calls.find(call => call.name === 'createTerminal')?.vars).toMatchObject({
-      body: { directory: { mode:'auto', branch:'workdeck/props', baseRef:'refs/heads/feature/current', planId:'plan-2' } },
+      body: { directory: { mode:'auto', branch:'workdeck/props', baseRef:'refs/heads/feature/current', planId:'plan-1' } },
     });
 
   });

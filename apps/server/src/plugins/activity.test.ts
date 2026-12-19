@@ -5,12 +5,49 @@ import { createDatabase, hosts, projects, terminals } from '@workdeck/database';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
+import { startReplayHandoff } from './activity-sse-handoff.js';
 import type { RuntimeActivityEvent } from '@workdeck/shared';
+import type { SseEvent } from '@workdeck/shared';
 
 const root = '/tmp/opencode';
 fs.mkdirSync(root, { recursive: true });
 const dirs: string[] = [];
 const apps: FastifyInstance[] = [];
+
+describe('SSE replay handoff', () => {
+  it('buffers a publication during replay and delivers it once in server order', () => {
+    const first: SseEvent = { id: '1', type: 'activity.created', projectId: 'project', occurredAt: '2026-01-01T00:00:00.000Z', payload: { event: 'first' } };
+    const second: SseEvent = { id: '2', type: 'activity.created', projectId: 'project', occurredAt: '2026-01-01T00:00:01.000Z', payload: { event: 'second' } };
+    const history = [first];
+    const listeners = new Set<(event: SseEvent) => void>();
+    let latestId = 1;
+    let publishedDuringReplay = false;
+    const received: SseEvent[] = [];
+    const unsubscribe = startReplayHandoff({
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      snapshot: () => ({ events: history.slice(), latestId }),
+      lastEventId: '0',
+      emit(event) {
+        received.push(event);
+        if (event.id === '1' && !publishedDuringReplay) {
+          publishedDuringReplay = true;
+          latestId = 2;
+          history.push(second);
+          for (const listener of listeners) listener(second);
+        }
+      },
+      resyncEvent: () => ({ id: String(++latestId), type: 'resync_required', occurredAt: '2026-01-01T00:00:02.000Z', payload: {} }),
+    });
+
+    expect(received.map((event) => event.id)).toEqual(['1', '2']);
+    expect(new Set(received.map((event) => event.id)).size).toBe(2);
+    unsubscribe();
+    expect(listeners.size).toBe(0);
+  });
+});
 
 async function setup(): Promise<{ app: FastifyInstance; projectId: string; terminalId: string; cookie: string; csrf: string }> {
   const dir = fs.mkdtempSync(path.join(root, 'workdeck-activity-'));

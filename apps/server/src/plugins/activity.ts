@@ -16,6 +16,7 @@ import { activity as activityTable, projects as projectsTable, terminals as term
 import type { ServerDatabase } from '../db.js';
 import { AppError } from '../errors.js';
 import { requireAuth } from './auth.js';
+import { startReplayHandoff } from './activity-sse-handoff.js';
 
 export interface RuntimeActivityInstance {
   projectId: string;
@@ -181,25 +182,25 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
       try { originValue = new URL(origin).origin; } catch { throw new AppError('FORBIDDEN', 'Same-origin event stream required.'); }
       if (originValue !== `${request.protocol}://${request.headers.host}`) throw new AppError('FORBIDDEN', 'Same-origin event stream required.');
     }
-    const rawLastId = request.headers['last-event-id'];
-    let replay: SseEvent[] = [];
-    let resync = false;
-    if (rawLastId !== undefined) {
-      const lastId = typeof rawLastId === 'string' && /^\d+$/.test(rawLastId) ? Number(rawLastId) : NaN;
-      if (!Number.isSafeInteger(lastId)) resync = true;
-      else if (lastId > sequence || (history.length && lastId < Number(history[0]!.id) - 1) || (!history.length && lastId !== sequence)) resync = true;
-      else replay = history.filter((entry) => Number(entry.id) > lastId);
-    }
     reply.hijack();
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     const write = (entry: SseEvent): void => {
       reply.raw.write(`id: ${entry.id}\nevent: ${entry.type}\ndata: ${JSON.stringify(entry)}\n\n`);
     };
-    if (resync) write({ id: String(++sequence), type: 'resync_required', occurredAt: new Date().toISOString(), payload: {} });
-    else replay.forEach(write);
-    const listener = (event: SseEvent): void => write(event);
-    listeners.add(listener);
-    reply.raw.on('close', () => listeners.delete(listener));
+    const rawLastId = request.headers['last-event-id'];
+    const unsubscribe = startReplayHandoff({
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      snapshot: () => ({ events: history.slice(), latestId: sequence }),
+      lastEventId: rawLastId === undefined ? undefined : typeof rawLastId === 'string' ? rawLastId : '',
+      emit: write,
+      resyncEvent: () => ({
+        id: String(++sequence), type: 'resync_required', occurredAt: new Date().toISOString(), payload: {},
+      }),
+    });
+    reply.raw.on('close', unsubscribe);
   });
 };
 

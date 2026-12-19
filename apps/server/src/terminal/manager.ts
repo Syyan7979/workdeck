@@ -13,6 +13,8 @@ import path from 'node:path';
 import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX, type Runtime } from '@workdeck/shared';
 import { AppError } from './errors.js';
 import { runTarget, shSingleQuote, type TargetHost } from '../target/runner.js';
+import { RuntimeActivityBridge, type RuntimeLaunch } from './runtime-activity.js';
+import type { RuntimeActivityService } from '../plugins/activity.js';
 
 /** Minimal project reference needed to address a project's tmux server. */
 export interface TmuxProjectRef {
@@ -99,15 +101,15 @@ function defaultShell(): string {
  * CLIs return to Workdeck's default shell when they exit; custom commands are
  * intentionally user-authored shell code and are run once as such.
  */
-function runtimeCommand(terminal: TmuxTerminalRef, shellPath: string): string | undefined {
+function runtimeCommand(terminal: TmuxTerminalRef, shellPath: string, launch?: RuntimeLaunch | null): string | undefined {
   const shell = shSingleQuote(shellPath);
   switch (terminal.runtime ?? 'shell') {
     case 'shell':
       return undefined;
     case 'claude':
-      return `claude; exec ${shell}`;
+      return `${launch?.command ?? 'claude'}; exec ${shell}`;
     case 'opencode':
-      return `opencode; exec ${shell}`;
+      return `${launch?.command ?? 'opencode'}; exec ${shell}`;
     case 'custom':
       if (terminal.startupCommand === undefined || terminal.startupCommand === null || terminal.startupCommand === '') {
         throw new AppError('VALIDATION_ERROR', 'custom runtime requires a startup command');
@@ -116,8 +118,8 @@ function runtimeCommand(terminal: TmuxTerminalRef, shellPath: string): string | 
   }
 }
 
-function launchArgs(terminal: TmuxTerminalRef, shellPath: string): string[] {
-  const command = runtimeCommand(terminal, shellPath);
+function launchArgs(terminal: TmuxTerminalRef, shellPath: string, launch?: RuntimeLaunch | null): string[] {
+  const command = runtimeCommand(terminal, shellPath, launch);
   return command === undefined ? [] : [command];
 }
 
@@ -135,9 +137,19 @@ function isNoServer(stderr: string): boolean {
 
 export class TmuxManager {
   private readonly confPath: string;
+  private readonly runtimeActivity: RuntimeActivityBridge;
 
   constructor(readonly dataDir: string) {
     this.confPath = path.join(dataDir, 'tmux.conf');
+    this.runtimeActivity = new RuntimeActivityBridge(dataDir);
+  }
+
+  setRuntimeActivity(service: RuntimeActivityService): void {
+    this.runtimeActivity.setService(service);
+  }
+
+  dispose(): void {
+    this.runtimeActivity.dispose();
   }
 
   /** Remote tmux commands always use the project's isolated server/socket. */
@@ -180,11 +192,25 @@ export class TmuxManager {
 
   async ensureRemoteSession(host: TmuxHost, projectId: string, terminal: TmuxTerminalRef, cols: number, rows: number): Promise<void> {
     if (await this.remoteHasSession(host, projectId, terminal.id)) return;
+    const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
+    if (runtime !== null) {
+      const check = await runTarget(host, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'workdeck', runtime], {
+        dataDir: this.dataDir, timeoutMs: 10_000,
+      });
+      if (check.code !== 0) throw new AppError('RUNTIME_NOT_FOUND', `Runtime '${runtime}' is not installed on the target.`);
+    }
+    const launch = await this.runtimeActivity.prepare(host, projectId, terminal);
     const startupArgs =
       terminal.runtime === undefined || terminal.runtime === 'shell'
         ? []
-        : launchArgs(terminal, await this.remoteShell(host));
-    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows), ...startupArgs]);
+        : launchArgs(terminal, await this.remoteShell(host), launch);
+    try {
+      await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows), ...startupArgs]);
+    } catch (error) {
+      if (launch !== null) await this.runtimeActivity.discard(host, launch.spool);
+      throw error;
+    }
+    if (launch !== null) this.runtimeActivity.started(host, projectId, terminal, launch);
     // This isolated server has no user config; turn off Workdeck's status line.
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'status', 'off']);
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'default-terminal', 'xterm-256color']);
@@ -192,6 +218,7 @@ export class TmuxManager {
 
   async killRemoteSession(host: TmuxHost, projectId: string, terminalId: string): Promise<void> {
     await this.remoteCommand(host, projectId, ['kill-session', '-t', tmuxSessionName(terminalId)]);
+    await this.runtimeActivity.revoke(terminalId);
   }
 
   async remoteSessionList(host: TmuxHost, projectId: string): Promise<string[]> {
@@ -245,6 +272,7 @@ export class TmuxManager {
       '-t',
       tmuxSessionName(terminalId),
     ]);
+    await this.runtimeActivity.revoke(terminalId);
   }
 
   /**
@@ -298,7 +326,16 @@ export class TmuxManager {
     this.ensureConf();
     if (await this.hasSession(project.id, terminal.id)) return;
 
-    const startupArgs = launchArgs(terminal, defaultShell());
+    const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
+    if (runtime !== null) {
+      const check = await runTarget({ kind: 'local', hostname: null, port: null, username: null }, [
+        'sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'workdeck', runtime,
+      ], { dataDir: this.dataDir, timeoutMs: 10_000 });
+      if (check.code !== 0) throw new AppError('RUNTIME_NOT_FOUND', `Runtime '${runtime}' is not installed.`);
+    }
+    const host: TargetHost = { kind: 'local', hostname: null, port: null, username: null };
+    const launch = await this.runtimeActivity.prepare(host, project.id, terminal);
+    const startupArgs = launchArgs(terminal, defaultShell(), launch);
     const result = await execTmux(
       tmuxSocketName(project.id),
       this.confPath,
@@ -320,8 +357,13 @@ export class TmuxManager {
     if (result.code !== 0) {
       // A concurrent creator may have won the check-then-create race; the
       // session existing now still means success.
-      if (await this.hasSession(project.id, terminal.id)) return;
+      if (await this.hasSession(project.id, terminal.id)) {
+        if (launch !== null) await this.runtimeActivity.discard(host, launch.spool);
+        return;
+      }
+      if (launch !== null) await this.runtimeActivity.discard(host, launch.spool);
       throw new AppError('TMUX_UNAVAILABLE', 'failed to create tmux session');
     }
+    if (launch !== null) this.runtimeActivity.started(host, project.id, terminal, launch);
   }
 }

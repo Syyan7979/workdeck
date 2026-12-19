@@ -68,6 +68,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // endpoints and the byte-stream relay.
   const dataDir = options.dataDir ?? resolveDataDir();
   const manager = new TmuxManager(dataDir);
+  app.addHook('onClose', async () => {
+    manager.dispose();
+  });
 
   // G3 SSH: the draft host-connection store (in-memory, per-user, expiring)
   // and the live per-host status cache shared by hosts/projects/drafts.
@@ -99,6 +102,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   };
   await app.register(authPlugin, authOptions);
   await app.register(activityPlugin, database);
+  manager.setRuntimeActivity(app.runtimeActivity);
   await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });

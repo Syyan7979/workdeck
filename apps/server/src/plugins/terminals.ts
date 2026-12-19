@@ -52,6 +52,7 @@ import {
   WORKDECK_API_VERSION,
   type Operation,
   type Terminal,
+  type Runtime,
 } from '@workdeck/shared';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
@@ -510,7 +511,11 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           const terminal = requireTerminal(id, tid);
           // Kill ONLY this terminal's managed session (wd-<projectId> socket,
           // wd-t-<terminalId> session); an already-dead session is a no-op.
-          await options.manager.killSession(project.id, terminal.id);
+          const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+          if (!hostRow) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+          const host = targetHostOf(hostRow);
+          if (host.kind === 'ssh') await options.manager.killRemoteSession(host, project.id, terminal.id);
+          else await options.manager.killSession(project.id, terminal.id);
         },
         commit: (now) => {
           options.db
@@ -539,14 +544,27 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         hostEffect: async () => {
           const project = requireProject(id);
           const terminal = requireTerminal(id, tid);
+          const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+          if (!hostRow) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+          const host = targetHostOf(hostRow);
           // ensureSession in the EXISTING cwd — never a new worktree,
           // never git operations; a live session is left untouched.
-          await options.manager.ensureSession(
-            { id: project.id },
-            { id: terminal.id, cwd: terminal.cwd },
-            RESTART_COLS,
-            RESTART_ROWS,
-          );
+          if (host.kind === 'ssh') {
+            await options.manager.ensureRemoteSession(host, project.id, {
+              id: terminal.id, cwd: terminal.cwd, runtime: terminal.runtime as Runtime,
+              startupCommand: terminal.startupCommand,
+            }, RESTART_COLS, RESTART_ROWS);
+          } else {
+            await options.manager.ensureSession(
+              { id: project.id },
+              {
+                id: terminal.id, cwd: terminal.cwd, runtime: terminal.runtime as Runtime,
+                startupCommand: terminal.startupCommand,
+              },
+              RESTART_COLS,
+              RESTART_ROWS,
+            );
+          }
         },
         commit: (now) => {
           options.db
@@ -581,14 +599,21 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         hostEffect: async () => {
           const project = requireProject(id);
           const terminal = requireTerminal(id, tid);
-          if (!confirmedStop && (await options.manager.hasSession(project.id, terminal.id))) {
+          const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+          if (!hostRow) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+          const host = targetHostOf(hostRow);
+          const hasSession = host.kind === 'ssh'
+            ? await options.manager.remoteHasSession(host, project.id, terminal.id)
+            : await options.manager.hasSession(project.id, terminal.id);
+          if (!confirmedStop && hasSession) {
             throw new AppError(
               ERROR_CODES.TERMINAL_ACTIVE,
               'Terminal has a live session; pass confirmedStop=true to stop and delete it.',
             );
           }
           // Stop if running (a no-op when dead), then forget the record.
-          await options.manager.killSession(project.id, terminal.id);
+          if (host.kind === 'ssh') await options.manager.killRemoteSession(host, project.id, terminal.id);
+          else await options.manager.killSession(project.id, terminal.id);
         },
         commit: (now) => {
           // Metadata ONLY — files and the cwd are never touched.

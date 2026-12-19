@@ -38,4 +38,15 @@ test('Claude foreground Stop is normalized as completion', () => {
 test('Claude agent hooks and unknown notifications do not create events', () => {
   assert.deepEqual(invoke({ hook_event_name: 'Stop', session_id: 'session-1', agent_id: 'agent-1' }), []);
   assert.deepEqual(invoke({ hook_event_name: 'Notification', session_id: 'session-1', notification_type: 'other' }), []);
+  assert.deepEqual(invoke({ hook_event_name: 'Stop', session_id: 17 }), []);
+});
+
+test('Claude StopFailure and supported notifications map to their conservative event types', () => {
+  assert.equal(invoke({ hook_event_name: 'StopFailure', session_id: 'session-1' })[0].eventType, 'runtime_error');
+  assert.equal(invoke({
+    hook_event_name: 'Notification', session_id: 'session-1', notification_type: 'permission_prompt',
+  })[0].eventType, 'permission_requested');
+  assert.equal(invoke({
+    hook_event_name: 'Notification', session_id: 'session-1', notification_type: 'agent_needs_input',
+  })[0].eventType, 'needs_input');
 });

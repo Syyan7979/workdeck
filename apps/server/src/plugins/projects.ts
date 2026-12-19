@@ -398,14 +398,20 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
       fingerprintInput: { action: 'delete_project', projectId: id, confirmedStop },
       projectId: id,
       hostEffect: async () => {
-        findProject(id);
+        const project = findProject(id);
+        const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+        if (!hostRow) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+        const host = targetHostOf(hostRow);
         terminalRows.push(
           ...options.db.select().from(terminalsTable).where(eq(terminalsTable.projectId, id)).all(),
         );
         // Live check first: ANY live session without explicit confirmation
         // is 409 TERMINAL_ACTIVE — the client must confirm the stop.
         for (const terminal of terminalRows) {
-          if (await options.manager.hasSession(id, terminal.id)) {
+          const hasSession = host.kind === 'ssh'
+            ? await options.manager.remoteHasSession(host, id, terminal.id)
+            : await options.manager.hasSession(id, terminal.id);
+          if (hasSession) {
             if (!confirmedStop) {
               throw new AppError(
                 ERROR_CODES.TERMINAL_ACTIVE,
@@ -418,7 +424,8 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
         // only Workdeck's own `wd-<projectId>` socket, the session named
         // per terminal; other tmux servers are never touched.
         for (const terminal of terminalRows) {
-          await options.manager.killSession(id, terminal.id);
+          if (host.kind === 'ssh') await options.manager.killRemoteSession(host, id, terminal.id);
+          else await options.manager.killSession(id, terminal.id);
         }
       },
       commit: () => {

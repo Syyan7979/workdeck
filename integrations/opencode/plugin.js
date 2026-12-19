@@ -12,7 +12,7 @@ const mapping = {
   'permission.asked': ['permission_requested', 'Permission requested'],
 };
 
-export default async function WorkdeckActivityPlugin() {
+export default async function WorkdeckActivityPlugin({ client }) {
   const spool = process.env.WORKDECK_EVENT_SPOOL;
   if (!spool || !path.isAbsolute(spool)) return {};
   return {
@@ -22,14 +22,17 @@ export default async function WorkdeckActivityPlugin() {
       if (!mapped) return;
       const properties = event.properties;
       if (!properties || typeof properties !== 'object') return;
-      const session = properties.session;
-      const sessionId = properties.sessionID ?? session?.id;
+      const sessionId = properties.sessionID;
       if (typeof sessionId !== 'string' || sessionId.length === 0) return;
-      // Session lifecycle events do not uniformly include ancestry. Only
-      // publish completion when metadata explicitly proves this is foreground.
-      if (event.type === 'session.execution.succeeded' &&
-          (!session || !Object.hasOwn(session, 'parentID') || session.parentID != null)) return;
-      if (session?.parentID != null) return;
+      // Events do not uniformly include ancestry. Query documented session
+      // metadata and fail closed for child/unknown scope.
+      try {
+        const response = await client.session.get({ path: { id: sessionId } });
+        const session = response?.data;
+        if (!session || !Object.hasOwn(session, 'parentID') || session.parentID !== null) return;
+      } catch {
+        return;
+      }
 
       const result = {
         schemaVersion: 1,

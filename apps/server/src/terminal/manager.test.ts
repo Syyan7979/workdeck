@@ -35,6 +35,7 @@ describe('TmuxManager', () => {
   });
 
   afterEach(() => {
+    manager.dispose();
     // Kill only the tmux server Workdeck created for this project's socket.
     execFile(
       'tmux',
@@ -130,6 +131,51 @@ describe('TmuxManager', () => {
       { encoding: 'utf8' },
     );
     expect(pane.stdout.trim()).toBe('0');
+  });
+
+  it('launches Claude with isolated hooks and retains one generation across repeated attach ensures', async () => {
+    const terminalId = `term-${randomUUID()}`;
+    const fakeBin = path.join(dataDir, 'fake-bin');
+    const argFile = path.join(dataDir, 'claude-args');
+    fs.mkdirSync(fakeBin);
+    const claude = path.join(fakeBin, 'claude');
+    fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s\\n" "$@" > "$WORKDECK_TEST_ARGS"\n', { mode: 0o700 });
+    const previousPath = process.env['PATH'];
+    const previousArgs = process.env['WORKDECK_TEST_ARGS'];
+    process.env['PATH'] = `${fakeBin}:${previousPath ?? ''}`;
+    process.env['WORKDECK_TEST_ARGS'] = argFile;
+    const registered: Array<{ generation: string; terminalId: string }> = [];
+    const revoked: Array<{ generation: string; terminalId: string }> = [];
+    manager.setRuntimeActivity({
+      registerInstance: (instance) => registered.push(instance),
+      revokeInstance: (instance) => revoked.push(instance),
+      ingest: async () => true,
+    });
+    try {
+      await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir, runtime: 'claude' }, 80, 24);
+      const deadline = Date.now() + 5_000;
+      while (!fs.existsSync(argFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(fs.existsSync(argFile)).toBe(true);
+      const args = fs.readFileSync(argFile, 'utf8').trim().split('\n');
+      expect(args[0]).toBe('--settings');
+      const settings = JSON.parse(fs.readFileSync(args[1]!, 'utf8')) as {
+        hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+      };
+      expect(Object.keys(settings.hooks)).toEqual(['Stop', 'StopFailure', 'Notification']);
+      expect(settings.hooks.Stop?.[0]?.hooks[0]?.command).toContain('WORKDECK_EVENT_SPOOL=');
+      expect(registered).toHaveLength(1);
+      const generation = registered[0]!.generation;
+
+      await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir, runtime: 'claude' }, 80, 24);
+      expect(registered).toHaveLength(1);
+      await manager.killSession(projectId, terminalId);
+      expect(revoked).toEqual([{ terminalId, generation }]);
+    } finally {
+      if (previousPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = previousPath;
+      if (previousArgs === undefined) delete process.env['WORKDECK_TEST_ARGS'];
+      else process.env['WORKDECK_TEST_ARGS'] = previousArgs;
+    }
   });
 
   it('reports no session when none was created', async () => {

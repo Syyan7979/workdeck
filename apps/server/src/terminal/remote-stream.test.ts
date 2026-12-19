@@ -4,12 +4,14 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '@workdeck/database';
 import { startSshd, type SshdHarness } from '../ssh-harness/sshd.js';
 import { authHeaders, buildApp, cleanupTestDir, openSession, type AuthedSession, type TestApp } from '../ssh-harness/http.js';
 import { SESSION_SECRET } from '../ssh-harness/http.js';
 import { tmuxSessionName, tmuxSocketName } from './manager.js';
+import { RuntimeActivityBridge } from './runtime-activity.js';
+import { runTarget, type TargetHost } from '../target/runner.js';
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -157,5 +159,55 @@ describe('real SSH terminal stream', () => {
     expect(code).toBe(1008);
     const crossOrigin = await connect(await ticket(), 'http://evil.invalid');
     expect(await new Promise<number>((resolve) => crossOrigin.socket.once('close', (n) => resolve(n)))).toBe(1008);
+  }, 90_000);
+
+  it('polls and acknowledges a real-SSH runtime spool after the browser PTY detaches', async () => {
+    const browser = await connect(await ticket('write', true));
+    await browser.until(() => browser.frames.some((frame) => frame.type === 'ready'));
+    const detached = new Promise<void>((resolve) => browser.socket.once('close', () => resolve()));
+    browser.socket.close();
+    await detached;
+    const bridge = new RuntimeActivityBridge(harness.dataDir);
+    const host: TargetHost = {
+      kind: 'ssh', hostname: harness.hostname, port: harness.port, username: harness.username,
+    };
+    const ingest = vi.fn(async () => true);
+    const service = { registerInstance: vi.fn(), revokeInstance: vi.fn(), ingest };
+    bridge.setService(service);
+    const terminal = { id: `activity-${crypto.randomUUID()}`, cwd, runtime: 'claude' as const };
+    let launch: Awaited<ReturnType<typeof bridge.prepare>>;
+    try {
+      launch = await bridge.prepare(host, projectId, terminal);
+      expect(launch).not.toBeNull();
+      bridge.started(host, projectId, terminal, launch!);
+      const event = {
+        schemaVersion: 1 as const,
+        eventId: crypto.randomUUID(),
+        eventType: 'needs_input' as const,
+        occurredAt: new Date().toISOString(),
+        runtimeSessionId: 'ssh-runtime-session',
+        sourceEvent: 'Notification',
+        title: 'Runtime needs input',
+      };
+      const encoded = Buffer.from(JSON.stringify(event)).toString('base64');
+      const write = await runTarget(host, [
+        'sh', '-c', 'umask 077; printf %s "$1" | base64 -d > "$2"',
+        'workdeck-test', encoded, `${launch!.spool}/${event.eventId}.json`,
+      ], { dataDir: harness.dataDir });
+      expect(write.code).toBe(0);
+      // No PTY/browser connection is involved here: the manager-owned poller
+      // observes the persistent remote spool independently of stream attach.
+      await bridge.pollOnce();
+      expect(ingest).toHaveBeenCalledWith({
+        terminalId: terminal.id, generation: launch!.generation, event,
+      });
+      const remains = await runTarget(host, ['test', '-e', `${launch!.spool}/${event.eventId}.json`], {
+        dataDir: harness.dataDir,
+      });
+      expect(remains.code).not.toBe(0);
+    } finally {
+      await bridge.revoke(terminal.id);
+      bridge.dispose();
+    }
   }, 90_000);
 });

@@ -24,6 +24,9 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import type {} from '@fastify/cookie';
+import type {} from '@fastify/csrf-protection';
+import type { errorResponseBuilderContext } from '@fastify/rate-limit';
 import cookiePlugin from '@fastify/cookie';
 import csrfProtection from '@fastify/csrf-protection';
 import rateLimit from '@fastify/rate-limit';
@@ -235,7 +238,7 @@ const authPluginBody: FastifyPluginAsync<AuthPluginOptions> = async (fastify, op
     global: true,
     max: options.rateLimitMax ?? 30,
     timeWindow: 60_000,
-    errorResponseBuilder: (_request, context) =>
+    errorResponseBuilder: (_request: FastifyRequest, context: errorResponseBuilderContext) =>
       new AppError(ERROR_CODES.RATE_LIMITED, `Rate limit exceeded; retry after ${context.after}.`),
   });
 

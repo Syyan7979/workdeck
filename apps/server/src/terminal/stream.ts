@@ -11,6 +11,7 @@
  * 1011 server failure, 1013 overload.
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type {} from '@fastify/websocket';
 import websocket from '@fastify/websocket';
 import { spawn, type IPty } from 'node-pty';
 import { ERROR_CODES, WsClientFrameSchema, type WsClientFrame } from '@workdeck/shared';

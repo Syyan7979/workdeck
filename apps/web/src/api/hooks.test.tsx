@@ -160,9 +160,15 @@ describe('queries', () => {
       id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
       kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00.000Z', readAt: null,
     };
-    fetchMock.mockImplementation(async (url: string) => url === '/api/v1/projects/p1/activity?unread=false&limit=50'
-      ? jsonResponse(200, { items: [initialActivity], nextCursor: null, unreadCount: 1 })
-      : jsonResponse(404, {}));
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1/activity?unread=false&limit=50') {
+        return jsonResponse(200, { items: [initialActivity], nextCursor: null, unreadCount: 1 });
+      }
+      if (url === '/api/v1/projects/p1/activity?unread=true&limit=50') {
+        return jsonResponse(200, { items: [initialActivity], nextCursor: null, unreadCount: 1 });
+      }
+      return jsonResponse(404, {});
+    });
     const listeners = new Map<string, (event: MessageEvent<string>) => void>();
     class FakeEventSource {
       onmessage: ((event: MessageEvent<string>) => void) | null = null;
@@ -177,19 +183,38 @@ describe('queries', () => {
     vi.stubGlobal('EventSource', FakeEventSource);
     const harness = await renderHook(() => {
       hooks.useActivityEvents('p1', true);
-      return hooks.useActivity('p1', false);
+      return { all: hooks.useActivity('p1', false), unread: hooks.useActivity('p1', true) };
     });
-    await until(() => expect(harness.read()?.data?.items).toHaveLength(1));
+    await until(() => {
+      expect(harness.read()?.all.data?.items).toHaveLength(1);
+      expect(harness.read()?.unread.data?.items).toHaveLength(1);
+    });
     const otherProject = { id: 'evt-2', type: 'activity.created', projectId: 'p2', occurredAt: '2026-12-19T07:01:00.000Z',
       payload: { ...initialActivity, id: 'a2', projectId: 'p2', title: 'Other project' } };
     act(() => listeners.get('activity.created')?.({ data: JSON.stringify(otherProject), type: 'activity.created' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.data?.items).toHaveLength(1);
+    expect(harness.read()?.all.data?.items).toHaveLength(1);
     const thisProject = { ...otherProject, id: 'evt-3', projectId: 'p1',
       payload: { ...initialActivity, id: 'a3', title: 'New attention', observedAt: '2026-12-19T07:02:00.000Z' } };
     act(() => listeners.get('activity.created')?.({ data: JSON.stringify(thisProject), type: 'activity.created' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    expect(harness.read()?.all.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    expect(harness.read()?.unread.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    const readActivity = { ...initialActivity, readAt: '2026-12-19T07:03:00.000Z' };
+    const otherProjectRead = {
+      id: 'evt-other-read', type: 'activity.read', projectId: 'p2', occurredAt: readActivity.readAt,
+      payload: { ...readActivity, projectId: 'p2' },
+    };
+    act(() => listeners.get('activity.read')?.({ data: JSON.stringify(otherProjectRead), type: 'activity.read' } as MessageEvent<string>));
+    await settle();
+    expect(harness.read()?.all.data?.items.find((item) => item.id === 'a1')?.readAt).toBeNull();
+    const readEvent = { id: 'evt-4', type: 'activity.read', projectId: 'p1', occurredAt: readActivity.readAt, payload: readActivity };
+    act(() => listeners.get('activity.read')?.({ data: JSON.stringify(readEvent), type: 'activity.read' } as MessageEvent<string>));
+    await settle();
+    expect(harness.read()?.all.data?.items.find((item) => item.id === 'a1')?.readAt).toBe(readActivity.readAt);
+    expect(harness.read()?.all.data?.unreadCount).toBe(1);
+    expect(harness.read()?.unread.data?.items.map((item) => item.id)).toEqual(['a3']);
+    expect(harness.read()?.unread.data?.unreadCount).toBe(1);
     expect(callsTo('/preferences').length).toBe(0);
     expect(callsTo('/preferences').some(([, init]) => init?.method === 'PATCH')).toBe(false);
   });

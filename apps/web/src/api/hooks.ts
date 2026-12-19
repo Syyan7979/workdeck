@@ -272,6 +272,7 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
     };
     source.onmessage = handleMessage;
     source.addEventListener('activity.created', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('activity.read', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('resync_required', (message) => handleMessage(message as MessageEvent<string>));
     return () => source.close();
   }, [enabled, projectId, queryClient]);

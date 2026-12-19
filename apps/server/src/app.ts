@@ -116,6 +116,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     ...(options.artifactPollMs !== undefined ? { pollMs: options.artifactPollMs } : {}),
     ...(options.artifactLimits !== undefined ? { limits: options.artifactLimits } : {}),
   });
+  manager.setArtifactRegistration(app.artifactRegistration, app.artifactRegistry);
   await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
@@ -132,7 +133,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // WSS byte relay; the terminal rows they bind to come from the terminal
   // REST plugin above (202 Operation create, lazy tmux attach).
   await registerAttachTicketRoute(app);
-  await registerTerminalStream(app, { dataDir: manager.dataDir });
+  await registerTerminalStream(app, { dataDir: manager.dataDir, manager });
 
   // Same-origin static serving of the built web app. Only registered when the
   // build output exists; in G0 the Vite dev server (port 5173 proxy) is the

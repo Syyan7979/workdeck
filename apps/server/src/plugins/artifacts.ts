@@ -169,6 +169,7 @@ const plugin: FastifyPluginAsync<ArtifactsPluginOptions> = async (fastify, optio
   if (options.hostStatus !== undefined) serviceOptions.hostStatus = options.hostStatus;
   if (options.limits !== undefined) serviceOptions.limits = options.limits;
   const service = new ArtifactRegistryService(serviceOptions);
+  fastify.decorate('artifactRegistry', service);
 
   const scheduler = new ArtifactDiscoveryScheduler({
     service,
@@ -481,6 +482,12 @@ const plugin: FastifyPluginAsync<ArtifactsPluginOptions> = async (fastify, optio
     return response;
   });
 };
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    artifactRegistry: ArtifactRegistryService;
+  }
+}
 
 export const artifactsPlugin: FastifyPluginAsync<ArtifactsPluginOptions> = fp(plugin, {
   name: 'workdeck-artifacts',

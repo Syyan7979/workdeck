@@ -395,13 +395,15 @@ async function handleConnection(
 export interface TerminalStreamOptions {
   /** Data dir holding Workdeck's tmux.conf (default: WORKDECK_DATA_DIR). */
   dataDir?: string;
+  /** Shared manager (with runtime/artifact seams wired); falls back to a local one. */
+  manager?: TmuxManager;
 }
 
 export async function registerTerminalStream(
   app: FastifyInstance,
   options: TerminalStreamOptions = {},
 ): Promise<void> {
-  const manager = new TmuxManager(options.dataDir ?? resolveDataDir());
+  const manager = options.manager ?? new TmuxManager(options.dataDir ?? resolveDataDir());
   await app.register(websocket);
   app.get('/terminal-stream', { websocket: true }, (socket, request) => {
     void handleConnection(socket, request, manager);

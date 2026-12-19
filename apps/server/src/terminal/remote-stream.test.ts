@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDatabase } from '@workdeck/database';
 import { startSshd, type SshdHarness } from '../ssh-harness/sshd.js';
 import { authHeaders, buildApp, cleanupTestDir, openSession, type AuthedSession, type TestApp } from '../ssh-harness/http.js';
@@ -171,10 +171,15 @@ describe('real SSH terminal stream', () => {
     const host: TargetHost = {
       kind: 'ssh', hostname: harness.hostname, port: harness.port, username: harness.username,
     };
-    const ingest = vi.fn(async () => true);
-    const service = { registerInstance: vi.fn(), revokeInstance: vi.fn(), ingest };
+    const activityTerminalId = `activity-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    database.sqlite.prepare(`INSERT INTO terminals
+      (id, project_id, name, directory_mode, cwd, runtime, startup_command, tmux_session_name, desired_state, lifecycle, created_at, updated_at)
+      VALUES (?, ?, 'activity terminal', 'root', ?, 'claude', NULL, ?, 'running', 'active', ?, ?)`)
+      .run(activityTerminalId, projectId, cwd, tmuxSessionName(activityTerminalId), now, now);
+    const service = test.app.runtimeActivity;
     bridge.setService(service);
-    const terminal = { id: `activity-${crypto.randomUUID()}`, cwd, runtime: 'claude' as const };
+    const terminal = { id: activityTerminalId, cwd, runtime: 'claude' as const };
     let launch: Awaited<ReturnType<typeof bridge.prepare>>;
     try {
       launch = await bridge.prepare(host, projectId, terminal);
@@ -198,9 +203,9 @@ describe('real SSH terminal stream', () => {
       // No PTY/browser connection is involved here: the manager-owned poller
       // observes the persistent remote spool independently of stream attach.
       await bridge.pollOnce();
-      expect(ingest).toHaveBeenCalledWith({
-        terminalId: terminal.id, generation: launch!.generation, event,
-      });
+      const stored = database.sqlite.prepare('SELECT kind FROM activity WHERE terminal_id = ?')
+        .all(terminal.id) as Array<{ kind: string }>;
+      expect(stored).toEqual([{ kind: 'needs_input' }]);
       const remains = await runTarget(host, ['test', '-e', `${launch!.spool}/${event.eventId}.json`], {
         dataDir: harness.dataDir,
       });

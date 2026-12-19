@@ -29,13 +29,13 @@
  * missing one.
  */
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { and, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import {
   activity as activityTable,
   operations as operationsTable,
+  hosts as hostsTable,
   projects as projectsTable,
   terminals as terminalsTable,
   type Project as ProjectRow,
@@ -57,14 +57,17 @@ import { fingerprintOf, IDEMPOTENCY_KEY_HEADER, readIdempotencyKey } from '../id
 import { performIdempotentOperation } from '../operation-runner.js';
 import { toOperationDTO } from '../serialize.js';
 import { forgetProcessState, noteProcessState } from '../terminal/observe.js';
-import { TmuxManager } from '../terminal/manager.js';
+import { resolveDataDir, TmuxManager } from '../terminal/manager.js';
 import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
-import { probeGit } from './projects.js';
+import { targetHostOf, runTarget } from '../target/runner.js';
+import { checkTargetDirectory } from '../target/fsops.js';
+import { inspectGit } from './git.js';
 
 export interface TerminalsPluginOptions extends ServerDatabase {
   /** Shared tmux session manager used by the lifecycle operations. */
   manager: TmuxManager;
+  dataDir?: string;
 }
 
 /** Zod issue path → safe `field` for the error body. */
@@ -74,7 +77,6 @@ function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey
   return first.path.map(String).join('.') || undefined;
 }
 
-const G2_UNSUPPORTED_STATUS = 422; // VALIDATION_ERROR at 422: honest absence
 const CREATE_TERMINAL_OPERATION_TYPE = 'create_terminal';
 
 /**
@@ -158,23 +160,18 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       }
       const body = parsed.data;
 
-      // G2 scope: root or custom directories with the shell runtime only.
-      // Anything else (auto/worktrees, claude/opencode/custom launches) is
-      // an explicit, honest rejection — no partial simulation.
+      // Worktree planning is handled by the Git plan endpoint; never accept
+      // an unverified path/branch as a substitute for a plan.
       if (body.directory.mode === 'auto') {
         throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Directory mode 'auto' is not supported in this gate; worktree plans arrive in G3.`,
-          { field: 'directory.mode', status: G2_UNSUPPORTED_STATUS },
+          ERROR_CODES.PLAN_STALE,
+          'Worktree plans are not available for this project; refresh the plan before creating a terminal.',
+          { field: 'directory.planId', status: 409 },
         );
       }
-      if (body.launch.runtime !== 'shell') {
-        throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Runtime '${body.launch.runtime}' is not supported in this gate; only the shell runtime is available (claude/opencode/custom arrive in G3).`,
-          { field: 'launch.runtime', status: G2_UNSUPPORTED_STATUS },
-        );
-      }
+      const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+      if (hostRow === undefined) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+      const host = targetHostOf(hostRow);
 
       const idempotencyKey = readIdempotencyKey(request.headers[IDEMPOTENCY_KEY_HEADER]);
       const fingerprint = fingerprintOf({ projectId: project.id, body });
@@ -196,8 +193,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         return operationEnvelope(existing.id);
       }
 
-      // Directory resolution per mode. Custom requires an absolute,
-      // existing directory on the local host; the realpath is stored.
+      // Resolve directories on the selected target, including SSH hosts.
       let cwd = project.rootPath;
       if (body.directory.mode === 'custom') {
         const customPath = body.directory.path;
@@ -206,37 +202,30 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             field: 'directory.path',
           });
         }
-        let stat: Awaited<ReturnType<typeof fs.stat>>;
-        try {
-          stat = await fs.stat(customPath);
-        } catch {
-          throw new AppError(
-            ERROR_CODES.INVALID_PATH,
-            'directory.path does not exist on the host.',
-            { field: 'directory.path' },
-          );
+        const checked = await checkTargetDirectory(host, options.dataDir ?? resolveDataDir(), customPath);
+        if (!checked.exists || !checked.isDirectory || checked.canonicalPath === null) {
+          throw new AppError(ERROR_CODES.INVALID_PATH, 'directory.path is not an accessible directory on the target.', { field: 'directory.path' });
         }
-        if (!stat.isDirectory()) {
-          throw new AppError(ERROR_CODES.INVALID_PATH, 'directory.path is not a directory.', {
-            field: 'directory.path',
-          });
-        }
-        try {
-          cwd = await fs.realpath(customPath);
-        } catch {
-          throw new AppError(
-            ERROR_CODES.INVALID_PATH,
-            'directory.path cannot be resolved on the host.',
-            { field: 'directory.path' },
-          );
-        }
+        cwd = checked.canonicalPath;
       }
 
       // Real, cheap git probe on the resolved cwd (both modes): store the
       // observed branch when inside a repository — the footer shows it.
       // Best-effort; a missing git binary stores null, never an error.
-      const git = await probeGit(cwd);
+      const git = await inspectGit(host, options.dataDir ?? resolveDataDir(), cwd);
       const branch = git.isRepo && git.currentBranch !== null ? git.currentBranch : null;
+
+      const runtimeBinary = body.launch.runtime === 'claude' ? 'claude' : body.launch.runtime === 'opencode' ? 'opencode' : null;
+      if (runtimeBinary !== null) {
+        const available = await runTarget(host, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'wd', runtimeBinary], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
+        if (available.code !== 0) throw new AppError(ERROR_CODES.RUNTIME_NOT_FOUND, `Runtime '${runtimeBinary}' is not installed on the target.`, { status: 422 });
+      }
+      if (body.launch.runtime === 'custom' && body.launch.command.trim() === '') {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Custom command must not be empty.', { field: 'launch.command' });
+      }
+      if (body.launch.runtime !== 'shell') {
+        throw new AppError(ERROR_CODES.RUNTIME_NOT_FOUND, `Runtime '${body.launch.runtime}' cannot be launched by the current terminal manager.`, { status: 422 });
+      }
 
       // One transaction: terminal inventory + completed operation record.
       const now = new Date().toISOString();

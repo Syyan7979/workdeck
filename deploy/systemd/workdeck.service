@@ -1,0 +1,81 @@
+# Workdeck systemd service — SYSTEM unit (production template).
+#
+# Install (full runbook in docs/DEPLOYMENT.md):
+#   sudo useradd --system --home-dir /var/lib/workdeck --create-home --shell /usr/sbin/nologin workdeck
+#   sudo install -d -m 0750 -o workdeck -g workdeck /opt/workdeck /var/lib/workdeck
+#   sudo install -D -m 0644 deploy/systemd/workdeck.service /etc/systemd/system/workdeck.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now workdeck
+#
+# Adjust per host before installing:
+#   /opt/workdeck           deploy checkout with `pnpm build` already run
+#   /usr/bin/node            Node >= 26 (`command -v node`)
+#   /etc/workdeck/workdeck.env  EnvironmentFile (template: deploy/systemd/workdeck.env.example)
+#   /var/lib/workdeck        StateDirectory; WORKDECK_DATA_DIR must point here
+#
+# PTY note: the sandbox below must still allow node-pty to allocate
+# /dev/pts terminals and spawn tmux. If the G6 devbox acceptance run finds
+# a blocked syscall or device, relax that ONE directive (in order of
+# likelihood: SystemCallFilter, PrivateDevices, RestrictAddressFamilies)
+# and record it in docs/WORKLOG.md. Do not disable the whole sandbox set.
+
+[Unit]
+Description=Workdeck — same-origin API/WSS/static Node service
+Documentation=file:///opt/workdeck/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workdeck
+Group=workdeck
+WorkingDirectory=/opt/workdeck
+EnvironmentFile=/etc/workdeck/workdeck.env
+ExecStart=/usr/bin/node apps/server/dist/index.js
+
+# Lifecycle: SIGTERM goes to the main process only. The service currently
+# has NO in-process SIGTERM handler, so shutdown is immediate; a
+# systemctl-stop SIGTERM counts as a clean exit and Restart=on-failure does
+# NOT restart it. Crashes (non-zero exit, unclean signals) restart after 5s.
+# TimeoutStopSec bounds the wait before SIGKILL to the whole cgroup.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=25
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Private data path only; UMask keeps created files 0600/0700.
+UMask=0077
+StateDirectory=workdeck
+ReadWritePaths=/var/lib/workdeck
+
+# Hardening (system-manager features; the user unit ships a reduced set).
+# NOTE: MemoryDenyWriteExecute is deliberately NOT set — Node's V8 JIT
+# needs writable+executable memory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunnels=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# node-pty + tmux need fork/clone and /dev/pts: @system-service allows them.
+# Loopback/tailnet sockets need AF_INET/AF_INET6 alongside AF_UNIX.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

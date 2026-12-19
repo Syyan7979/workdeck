@@ -1,0 +1,38 @@
+# Workdeck systemd service — USER unit (no root required).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/workdeck-user.service ~/.config/systemd/user/workdeck.service
+#   # adjust %h/workdeck and the EnvironmentFile path below to your checkout
+#   systemctl --user daemon-reload
+#   loginctl enable-linger "$USER"   # start at boot, keep running after logout
+#   systemctl --user enable --now workdeck
+#
+# TRUTHFUL LIMITS: the user manager does not provide the namespace
+# sandboxing of the system unit (ProtectSystem, ReadWritePaths,
+# StateDirectory, SystemCallFilter, …). This unit keeps the identical
+# lifecycle contract (SIGTERM, Restart=on-failure, UMask) but the process
+# runs with your normal user privileges. Prefer the system unit wherever
+# the hardening matters; both are documented in docs/DEPLOYMENT.md.
+
+[Unit]
+Description=Workdeck — same-origin API/WSS/static Node service (user unit)
+Documentation=file://%h/workdeck/docs/DEPLOYMENT.md
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workdeck
+EnvironmentFile=%h/.config/workdeck/workdeck.env
+ExecStart=/usr/bin/node apps/server/dist/index.js
+
+# Same lifecycle contract as the system unit: stop-initiated SIGTERM is a
+# clean exit (no restart); crashes restart after 5s.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=25
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

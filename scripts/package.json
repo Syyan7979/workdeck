@@ -1,0 +1,12 @@
+{
+  "name": "@workdeck/scripts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@workdeck/database": "workspace:*",
+    "drizzle-orm": "catalog:"
+  }
+}

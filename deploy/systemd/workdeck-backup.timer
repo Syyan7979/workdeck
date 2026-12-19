@@ -1,0 +1,13 @@
+# Workdeck nightly backup timer. Persistent=true runs a missed backup
+# (host powered off at the scheduled time) as soon as the host boots.
+
+[Unit]
+Description=Run the Workdeck online backup nightly
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,31 @@
+# Workdeck scheduled online backup (system oneshot + timer).
+#
+# Install alongside deploy/systemd/workdeck.service:
+#   sudo install -D -m 0644 deploy/systemd/workdeck-backup.service /etc/systemd/system/workdeck-backup.service
+#   sudo install -D -m 0644 deploy/systemd/workdeck-backup.timer /etc/systemd/system/workdeck-backup.timer
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now workdeck-backup.timer
+#
+# The database path comes from the same EnvironmentFile as the service
+# (WORKDECK_DB_PATH / WORKDECK_DATA_DIR); the script is the online backup,
+# the server keeps running.
+
+[Unit]
+Description=Workdeck nightly SQLite online backup
+Documentation=file:///opt/workdeck/docs/DEPLOYMENT.md
+After=workdeck.service
+
+[Service]
+Type=oneshot
+User=workdeck
+Group=workdeck
+WorkingDirectory=/opt/workdeck
+EnvironmentFile=/etc/workdeck/workdeck.env
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p /var/lib/workdeck/backups
+ExecStart=/usr/bin/node scripts/backup-workdeck.mjs --out /var/lib/workdeck/backups
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/workdeck

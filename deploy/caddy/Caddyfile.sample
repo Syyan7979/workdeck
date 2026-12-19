@@ -1,0 +1,29 @@
+# Workdeck reverse proxy sample — Caddy (optional alternative to
+# `tailscale serve`; TLS terminates HERE, Node stays on loopback).
+#
+# 1. Issue a tailnet certificate once:
+#      tailscale cert workdeck.<tailnet>.ts.net
+#    and copy the .crt/.key pair to the paths below (0600, root-owned).
+# 2. Run: caddy run --config deploy/caddy/Caddyfile.sample
+#
+# Requirements covered by this file:
+#   - forwards /api, /terminal-stream (WSS) and SSE without buffering
+#     (flush_interval -1; WebSockets are never buffered by Caddy);
+#   - preserves Host (Caddy default) and sets X-Forwarded-For /
+#     X-Forwarded-Proto (shown explicitly; they match Caddy's defaults);
+#   - terminates TLS only at the proxy.
+# The Node service itself binds 127.0.0.1:8787 and is never public.
+
+workdeck.<tailnet>.ts.net {
+	tls /var/lib/workdeck/certs/workdeck.<tailnet>.ts.net.crt /var/lib/workdeck/certs/workdeck.<tailnet>.ts.net.key
+
+	reverse_proxy 127.0.0.1:8787 {
+		# Unbuffered responses for SSE streams; Caddy never buffers
+		# WebSocket upgrades, so /terminal-stream needs nothing extra.
+		flush_interval -1
+
+		# Host is passed through unchanged by default.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+	}
+}

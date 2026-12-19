@@ -16,6 +16,8 @@
     "test:e2e": "playwright test --config tests/e2e/playwright.config.ts",
     "db:generate": "pnpm --filter @workdeck/database generate",
     "db:migrate": "pnpm --filter @workdeck/database migrate",
+    "backup": "node scripts/backup-workdeck.mjs",
+    "restore": "node scripts/restore-workdeck.mjs",
     "test:visual": "playwright test --config tests/visual/playwright.config.ts"
   },
   "devDependencies": {

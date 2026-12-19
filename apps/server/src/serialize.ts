@@ -67,6 +67,7 @@ export function toTerminalDTO(
     branch: row.branch,
     baseRef: row.baseRef,
     runtime: row.runtime as Runtime,
+    startupCommand: row.startupCommand,
     // G1 writes only baseline font sizes; the column carries the stored value.
     fontPx: row.fontPx as FontPxValue,
     transport: 'unknown',

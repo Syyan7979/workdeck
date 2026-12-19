@@ -492,6 +492,92 @@ describe('projects: create, validate, search and fetch', () => {
     });
     expectErrorBody(missing, 404, 'PROJECT_NOT_FOUND');
   });
+
+  it('returns locally known Git refs, previews, and rejects a stale ref plan', async () => {
+    const project = (await (await createProject('PlanRepo', repoDir)).json()) as Project;
+    const headers = authHeaders(session);
+    const branchResponse = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${project.id}/git/branches?q=main`,
+      headers,
+    });
+    expect(branchResponse.statusCode).toBe(200);
+    expect(branchResponse.json()).toMatchObject({ worktreeEnabled: true });
+    const planResponse = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/worktree-plan`,
+      headers,
+      payload: { name: 'Stale ref', branch: 'workdeck/stale' },
+    });
+    expect(planResponse.statusCode).toBe(200);
+    const plan = planResponse.json() as { planId: string; canonicalPath: string };
+    await execFileAsync('git', ['branch', 'workdeck/stale'], { cwd: repoDir });
+    const terminal = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/terminals`,
+      headers,
+      payload: {
+        name: 'Stale ref',
+        directory: { mode: 'auto', branch: 'workdeck/stale', planId: plan.planId },
+        launch: { runtime: 'shell' },
+      },
+    });
+    expectErrorBody(terminal, 409, 'PLAN_STALE');
+  });
+
+  it('rejects a worktree plan destination occupied after preview', async () => {
+    const project = (await (await createProject('ConflictRepo', repoDir)).json()) as Project;
+    const headers = authHeaders(session);
+    const preview = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/worktree-plan`,
+      headers,
+      payload: { name: 'Occupied later', branch: 'workdeck/occupied' },
+    });
+    expect(preview.statusCode).toBe(200);
+    const { planId, canonicalPath } = preview.json() as { planId: string; canonicalPath: string };
+    fs.mkdirSync(canonicalPath, { recursive: true });
+    const response = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/terminals`,
+      headers,
+      payload: {
+        name: 'Occupied later',
+        directory: { mode: 'auto', branch: 'workdeck/occupied', planId },
+        launch: { runtime: 'shell' },
+      },
+    });
+    expectErrorBody(response, 409, 'WORKTREE_PATH_CONFLICT');
+  });
+
+  it('rejects a symlink planted at the preview path without following it', async () => {
+    const project = (await (await createProject('SymlinkRepo', repoDir)).json()) as Project;
+    const headers = authHeaders(session);
+    const preview = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/worktree-plan`,
+      headers,
+      payload: { name: 'Symlink target', branch: 'workdeck/symlink' },
+    });
+    expect(preview.statusCode).toBe(200);
+    const { planId, canonicalPath } = preview.json() as { planId: string; canonicalPath: string };
+    const target = path.join(repoDir, 'user-data');
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'keep.txt'), 'keep');
+    fs.symlinkSync(target, canonicalPath);
+    const response = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${project.id}/terminals`,
+      headers,
+      payload: {
+        name: 'Symlink target',
+        directory: { mode: 'auto', branch: 'workdeck/symlink', planId },
+        launch: { runtime: 'shell' },
+      },
+    });
+    expectErrorBody(response, 409, 'WORKTREE_PATH_CONFLICT');
+    expect(fs.readFileSync(path.join(target, 'keep.txt'), 'utf8')).toBe('keep');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -679,29 +765,52 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     expect(terminal.branch).toBeNull();
   });
 
-  it('rejects runtime claude and opencode with an honest 422', async () => {
-    const claude = await createTerminal(projectA.id, {
-      name: 'Claude terminal',
-      directory: { mode: 'root' },
-      launch: { runtime: 'claude' },
-    });
-    expectErrorBody(claude, 422, 'RUNTIME_NOT_FOUND');
-
-    const opencode = await createTerminal(projectA.id, {
-      name: 'OpenCode terminal',
-      directory: { mode: 'root' },
-      launch: { runtime: 'opencode' },
-    });
-    expectErrorBody(opencode, 422, 'RUNTIME_NOT_FOUND');
-  });
-
-  it('rejects a custom command runtime with an honest 422', async () => {
+  it('persists selected runtime and custom startup command in the 202 Terminal result', async () => {
+    for (const runtime of ['claude', 'opencode'] as const) {
+      const response = await createTerminal(projectA.id, {
+        name: `${runtime} terminal`,
+        directory: { mode: 'root' },
+        launch: { runtime },
+      });
+      expect(response.statusCode).toBe(202);
+      expect((response.json() as Operation).result).toMatchObject({ runtime, startupCommand: null });
+    }
     const response = await createTerminal(projectA.id, {
       name: 'Custom run',
       directory: { mode: 'root' },
-      launch: { runtime: 'custom', command: 'npm run dev' },
+      launch: { runtime: 'custom', command: 'printf custom-start' },
     });
-    expectErrorBody(response, 422, 'RUNTIME_NOT_FOUND');
+    expect(response.statusCode).toBe(202);
+    expect((response.json() as Operation).result).toMatchObject({
+      runtime: 'custom',
+      startupCommand: 'printf custom-start',
+    });
+  });
+
+  it('reports missing Claude/OpenCode binaries as RUNTIME_NOT_FOUND', async () => {
+    const originalPath = process.env['PATH'];
+    const emptyBin = path.join(rootDir, 'empty-bin');
+    fs.mkdirSync(emptyBin);
+    fs.symlinkSync('/bin/sh', path.join(emptyBin, 'sh'));
+    process.env['PATH'] = emptyBin;
+    try {
+      const claude = await createTerminal(projectA.id, {
+      name: 'Claude terminal',
+      directory: { mode: 'root' },
+      launch: { runtime: 'claude' },
+      });
+      expectErrorBody(claude, 422, 'RUNTIME_NOT_FOUND');
+
+      const opencode = await createTerminal(projectA.id, {
+        name: 'OpenCode terminal',
+        directory: { mode: 'root' },
+        launch: { runtime: 'opencode' },
+      });
+      expectErrorBody(opencode, 422, 'RUNTIME_NOT_FOUND');
+    } finally {
+      if (originalPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = originalPath;
+    }
   });
 
   it('rejects an empty name with 400 VALIDATION_ERROR', async () => {

@@ -9,6 +9,22 @@ import { AppError } from '../errors.js';
 import { ERROR_CODES } from '@workdeck/shared';
 
 const TIMEOUT = 20_000;
+const repositoryLocks = new Map<string, Promise<void>>();
+
+export async function withGitLock<T>(hostId: string, commonDir: string, action: () => Promise<T>): Promise<T> {
+  const key = `${hostId}\0${commonDir}`;
+  const previous = repositoryLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => next);
+  repositoryLocks.set(key, queued);
+  await previous;
+  try { return await action(); }
+  finally {
+    release();
+    if (repositoryLocks.get(key) === queued) repositoryLocks.delete(key);
+  }
+}
 
 export interface GitState {
   available: boolean;

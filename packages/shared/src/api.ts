@@ -91,6 +91,7 @@ export const TerminalSchema = z.object({
   branch: z.string().min(1).nullable(),
   baseRef: z.string().min(1).nullable(),
   runtime: z.enum(RUNTIMES),
+  startupCommand: z.string().nullable().optional(),
   fontPx: FontPx,
   transport: z.enum(TRANSPORT_STATES),
   process: z.enum(PROCESS_STATES),

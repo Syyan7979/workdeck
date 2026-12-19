@@ -64,7 +64,7 @@ import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
 import { targetHostOf, runTarget } from '../target/runner.js';
 import { checkTargetDirectory } from '../target/fsops.js';
-import { git, inspectGit, validateBranch } from './git.js';
+import { git, inspectGit, validateBranch, withGitLock } from './git.js';
 import { randomBytes } from 'node:crypto';
 
 interface WorktreePlan {
@@ -73,16 +73,6 @@ interface WorktreePlan {
   existingBranch: boolean; commonDir: string; baseRef?: string;
 }
 const plans = new Map<string, WorktreePlan>();
-const locks = new Map<string, Promise<void>>();
-async function withRepoLock<T>(key: string, action: () => Promise<T>): Promise<T> {
-  const previous = locks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => { release = resolve; });
-  const queued = previous.then(() => next);
-  locks.set(key, queued);
-  await previous;
-  try { return await action(); } finally { release(); if (locks.get(key) === queued) locks.delete(key); }
-}
 function slug(value: string): string {
   return value.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal';
 }
@@ -286,7 +276,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         if (state.commonDir !== plan.commonDir || state.head === null) throw new AppError(ERROR_CODES.PLAN_STALE, 'Repository changed since preview; refresh the plan.', { status: 409 });
         cwd = plan.canonicalPath;
         if (plan.action === 'create') {
-          await withRepoLock(`${project.hostId}\0${plan.commonDir}`, async () => {
+          await withGitLock(project.hostId, plan.commonDir, async () => {
             const latest = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
             const stillExists = latest.branches.some((ref) => ref.label === plan!.branch || ref.label.endsWith(`/${plan!.branch}`));
             let freshBase = latest.head;
@@ -344,9 +334,6 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       if (body.launch.runtime === 'custom' && body.launch.command.trim() === '') {
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Custom command must not be empty.', { field: 'launch.command' });
       }
-      if (body.launch.runtime !== 'shell') {
-        throw new AppError(ERROR_CODES.RUNTIME_NOT_FOUND, `Runtime '${body.launch.runtime}' cannot be launched by the current terminal manager.`, { status: 422 });
-      }
 
       // One transaction: terminal inventory + completed operation record.
       const now = new Date().toISOString();
@@ -378,6 +365,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
               branch,
               baseRef: null,
               runtime: body.launch.runtime,
+              startupCommand: body.launch.runtime === 'custom' ? body.launch.command : null,
               tmuxSessionName: `${TMUX_SESSION_PREFIX}${terminalId}`,
               fontPx: 14,
               desiredState: 'running',

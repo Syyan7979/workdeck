@@ -575,3 +575,376 @@ describe('preferences', () => {
     expect(harness.read()?.preferences.data?.version).toBe(7);
   });
 });
+
+// --- artifacts ---------------------------------------------------------------
+
+const artifactFixture = {
+  id: 'a1',
+  projectId: 'p1',
+  terminalId: 't1',
+  terminalName: 'Main',
+  branch: 'main',
+  name: 'report.md',
+  path: '/home/dev/project/artifacts/report.md',
+  sizeBytes: 2048,
+  mime: 'text/markdown',
+  source: 'registered',
+  registeredAt: '2026-12-19T00:00:00.000Z',
+  availability: 'available',
+};
+
+function artifactPage(items: unknown[], overrides: Record<string, unknown> = {}) {
+  return {
+    items,
+    nextCursor: null,
+    totalCount: items.length,
+    countsByTerminal: { t1: items.length },
+    projectOnlyCount: 0,
+    ...overrides,
+  };
+}
+
+describe('artifact data hooks', () => {
+  it('fetches all artifact pages with the fixed filters and preserves response counts', async () => {
+    const second = { ...artifactFixture, id: 'a2', name: 'notes.md' };
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1/artifacts?terminalId=t1&type=md&q=report') {
+        return jsonResponse(200, artifactPage([artifactFixture], {
+          nextCursor: 'cursor-2',
+          totalCount: 2,
+          countsByTerminal: { t1: 2 },
+        }));
+      }
+      if (url === '/api/v1/projects/p1/artifacts?terminalId=t1&type=md&q=report&cursor=cursor-2') {
+        return jsonResponse(200, artifactPage([second], {
+          totalCount: 2,
+          countsByTerminal: { t1: 2 },
+        }));
+      }
+      return jsonResponse(404, {});
+    });
+
+    const page = await hooks.fetchArtifacts('p1', { terminalId: 't1', type: 'md', q: 'report' });
+
+    expect(page.items.map((item) => item.id)).toEqual(['a1', 'a2']);
+    expect(page.items[0]?.branch).toBe('main');
+    expect(page.nextCursor).toBeNull();
+    expect(page.totalCount).toBe(2);
+    expect(page.countsByTerminal).toEqual({ t1: 2 });
+    expect(page.projectOnlyCount).toBe(0);
+  });
+
+  it('validates artifact detail and preview hooks against the response contract', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1/artifacts') {
+        return jsonResponse(200, artifactPage([artifactFixture]));
+      }
+      if (url === '/api/v1/projects/p1/artifacts/a1') {
+        return jsonResponse(200, { ...artifactFixture, availability: 'changed' });
+      }
+      if (url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(200, { kind: 'text', text: '# Report', truncated: false });
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      list: hooks.useArtifacts('p1'),
+      detail: hooks.useArtifact('p1', 'a1'),
+      preview: hooks.useArtifactPreview('p1', 'a1'),
+    }));
+    await until(() => {
+      expect(harness.read()?.list.data?.items).toHaveLength(1);
+      expect(harness.read()?.detail.data?.availability).toBe('changed');
+      expect(harness.read()?.preview.data).toEqual({ kind: 'text', text: '# Report', truncated: false });
+    });
+  });
+
+  it('maps text, zip entries, safe raster images, unsupported metadata and 422/413 fallbacks', async () => {
+    let mode = 'text';
+    fetchMock.mockImplementation(async (url: string) => {
+      if (mode === 'text' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(200, { kind: 'text', text: 'Inert <script>alert(1)</script>', truncated: true });
+      }
+      if (mode === 'zip' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(200, {
+          kind: 'zip_entries',
+          entries: [{ name: 'HANDOFF.md', sizeBytes: 12 }, { name: 'report.json', sizeBytes: 34, compressedBytes: 20 }],
+          truncated: false,
+        });
+      }
+      if (mode === 'image' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      if (mode === 'html' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return new Response('<html><script>alert(1)</script></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (mode === 'unsupported' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(200, { kind: 'unsupported', mime: 'application/pdf', sizeBytes: 4096 });
+      }
+      if (mode === '422' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(422, {
+          error: {
+            code: 'ARTIFACT_PREVIEW_UNSUPPORTED',
+            message: 'Preview unavailable for this file type.',
+            retryable: false,
+            requestId: 'req-p',
+          },
+        });
+      }
+      if (mode === '413' && url === '/api/v1/projects/p1/artifacts/a1/preview') {
+        return jsonResponse(413, {
+          error: {
+            code: 'ARTIFACT_TOO_LARGE',
+            message: 'File is too large to preview.',
+            retryable: false,
+            requestId: 'req-l',
+          },
+        });
+      }
+      return jsonResponse(404, {});
+    });
+
+    await expect(hooks.fetchArtifactPreview('p1', 'a1')).resolves.toEqual({
+      kind: 'text',
+      text: 'Inert <script>alert(1)</script>',
+      truncated: true,
+    });
+
+    mode = 'zip';
+    await expect(hooks.fetchArtifactPreview('p1', 'a1')).resolves.toEqual({
+      kind: 'zip_entries',
+      entries: [
+        { name: 'HANDOFF.md', sizeBytes: 12 },
+        { name: 'report.json', sizeBytes: 34, compressedBytes: 20 },
+      ],
+      truncated: false,
+    });
+
+    mode = 'image';
+    const image = await hooks.fetchArtifactPreview('p1', 'a1');
+    expect(image.kind).toBe('image');
+    if (image.kind === 'image') {
+      expect(image.mime).toBe('image/png');
+      expect(new Uint8Array(await image.blob.arrayBuffer())).toEqual(new Uint8Array([137, 80, 78, 71]));
+    }
+
+    mode = 'html';
+    const html = await hooks.fetchArtifactPreview('p1', 'a1');
+    expect(html).toMatchObject({ kind: 'unsupported', mime: 'text/html', reason: 'unsupported' });
+
+    mode = 'unsupported';
+    await expect(hooks.fetchArtifactPreview('p1', 'a1')).resolves.toEqual({
+      kind: 'unsupported',
+      mime: 'application/pdf',
+      sizeBytes: 4096,
+      reason: 'unsupported',
+    });
+
+    mode = '422';
+    await expect(hooks.fetchArtifactPreview('p1', 'a1')).resolves.toMatchObject({
+      kind: 'unsupported',
+      reason: 'unsupported',
+      message: 'Preview unavailable for this file type.',
+    });
+
+    mode = '413';
+    await expect(hooks.fetchArtifactPreview('p1', 'a1')).resolves.toMatchObject({
+      kind: 'unsupported',
+      reason: 'too_large',
+      message: 'File is too large to preview.',
+    });
+  });
+
+  it('downloads a ZIP through the authenticated blob helper and saves a real object URL', async () => {
+    const createObjectURL = vi.fn((blob: Blob) => { void blob; return 'blob:zip-download'; });
+    const revokeObjectURL = vi.fn();
+    const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const originalRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revokeObjectURL });
+    const clicked: HTMLAnchorElement[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this);
+    });
+    try {
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === '/api/v1/auth/session') {
+          return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-zip' });
+        }
+        if (url === '/api/v1/projects/p1/artifacts/download-zip' && init?.method === 'POST') {
+          return new Response(new Uint8Array([80, 75, 3, 4]), {
+            status: 200,
+            headers: {
+              'content-type': 'application/zip',
+              'content-disposition': 'attachment; filename="bundle.zip"',
+            },
+          });
+        }
+        return jsonResponse(404, {});
+      });
+      const { fetchSession } = await import('./client');
+      await fetchSession();
+
+      await hooks.downloadArtifactsZip('p1', ['a1', 'a2'], 'project-artifacts.zip');
+
+      const call = callsTo('/projects/p1/artifacts/download-zip')[0];
+      expect(call?.[1]?.method).toBe('POST');
+      expect((call?.[1]?.headers as Record<string, string>)['x-csrf-token']).toBe('csrf-zip');
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ artifactIds: ['a1', 'a2'] });
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect((createObjectURL.mock.calls[0]?.[0] as Blob).type).toBe('application/zip');
+      expect(clicked[0]?.download).toBe('bundle.zip');
+      expect(clicked[0]?.href).toBe('blob:zip-download');
+      expect(clicked[0]?.isConnected).toBe(false);
+    } finally {
+      clickSpy.mockRestore();
+      if (originalCreate === undefined) {
+        delete (URL as unknown as Record<string, unknown>)['createObjectURL'];
+      } else {
+        Object.defineProperty(URL, 'createObjectURL', originalCreate);
+      }
+      if (originalRevoke === undefined) {
+        delete (URL as unknown as Record<string, unknown>)['revokeObjectURL'];
+      } else {
+        Object.defineProperty(URL, 'revokeObjectURL', originalRevoke);
+      }
+    }
+  });
+
+  it('rejects empty selection, 204 empty ZIPs and API failures without saving a file', async () => {
+    const createObjectURL = vi.fn(() => 'blob:never');
+    const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURL });
+    try {
+      await expect(hooks.downloadArtifactsZip('p1', [])).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      });
+      expect(callsTo('/projects/p1/artifacts/download-zip')).toHaveLength(0);
+
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await expect(hooks.downloadArtifactsZip('p1', ['a1'])).rejects.toMatchObject({
+        code: 'ARTIFACT_ZIP_EMPTY',
+      });
+
+      fetchMock.mockResolvedValue(
+        jsonResponse(404, {
+          error: {
+            code: 'ARTIFACT_NOT_FOUND',
+            message: 'Artifact not found.',
+            retryable: false,
+            requestId: 'req-z',
+          },
+        }),
+      );
+      await expect(hooks.downloadArtifactsZip('p1', ['a1'])).rejects.toMatchObject({
+        code: 'ARTIFACT_NOT_FOUND',
+        message: 'Artifact not found.',
+      });
+      expect(createObjectURL).not.toHaveBeenCalled();
+    } finally {
+      if (originalCreate === undefined) {
+        delete (URL as unknown as Record<string, unknown>)['createObjectURL'];
+      } else {
+        Object.defineProperty(URL, 'createObjectURL', originalCreate);
+      }
+    }
+  });
+
+  it('invalidates artifact queries on artifact SSE events, artifact activity and resync_required', async () => {
+    let artifactFetches = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1/artifacts') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([artifactFixture]));
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        const list = listeners.get(type) ?? [];
+        list.push(listener as (event: MessageEvent<string>) => void);
+        listeners.set(type, list);
+      }
+      close(): void {}
+      constructor(_url: string, options?: EventSourceInit) {
+        expect(options?.withCredentials).toBe(true);
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true);
+      return hooks.useArtifacts('p1');
+    });
+    await until(() => expect(harness.read()?.data?.items).toHaveLength(1));
+    expect(artifactFetches).toBe(1);
+
+    const dispatch = (type: string, event: MessageEvent<string>): void => {
+      act(() => {
+        for (const listener of listeners.get(type) ?? []) {
+          listener(event);
+        }
+      });
+    };
+
+    dispatch(
+      'artifact.created',
+      {
+        type: 'artifact.created',
+        data: JSON.stringify({
+          id: 'evt-art-1',
+          type: 'artifact.created',
+          projectId: 'p2',
+          occurredAt: '2026-12-19T07:00:00.000Z',
+          payload: { artifactIds: ['a1'] },
+        }),
+      } as MessageEvent<string>,
+    );
+    await settle();
+    expect(artifactFetches).toBe(1);
+
+    dispatch(
+      'artifact.created',
+      {
+        type: 'artifact.created',
+        data: JSON.stringify({
+          id: 'evt-art-2',
+          type: 'artifact.created',
+          projectId: 'p1',
+          occurredAt: '2026-12-19T07:00:01.000Z',
+          payload: { artifactIds: ['a1'] },
+        }),
+      } as MessageEvent<string>,
+    );
+    await until(() => expect(artifactFetches).toBe(2));
+
+    dispatch(
+      'artifact.counts',
+      {
+        type: 'artifact.counts',
+        data: JSON.stringify({
+          id: 'evt-art-3',
+          type: 'artifact.counts',
+          projectId: 'p1',
+          occurredAt: '2026-12-19T07:00:02.000Z',
+          payload: { count: 1 },
+        }),
+      } as MessageEvent<string>,
+    );
+    await until(() => expect(artifactFetches).toBe(3));
+
+    dispatch('resync_required', {
+      type: 'resync_required',
+      data: 'resync_required',
+    } as MessageEvent<string>);
+    await until(() => expect(artifactFetches).toBe(4));
+  });
+});

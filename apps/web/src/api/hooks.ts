@@ -14,7 +14,9 @@ import { z } from 'zod';
 import {
   ConfirmedBodySchema,
   ActivitySchema,
+  ArtifactSchema,
   CreateProjectBodySchema,
+  DownloadZipBodySchema,
   OperationSchema,
   PatchProjectBodySchema,
   PatchTerminalBodySchema,
@@ -35,12 +37,15 @@ import {
 import {
   ApiError,
   apiFetch,
+  apiFetchBlobResponse,
   awaitOperation,
   createTerminal as createTerminalRequest,
   extractTerminal,
   fetchProjectDetail,
   fetchSession,
+  filenameFromContentDisposition,
   listHosts,
+  saveBlobFile,
   type SessionResponse,
 } from './client';
 import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree } from './client';
@@ -130,6 +135,314 @@ export const projectKeys = {
   list: (query?: string) => [...projectKeys.all, 'list', query ?? ''] as const,
   detail: (projectId: string) => [...projectKeys.all, 'detail', projectId] as const,
 };
+
+// ---------------------------------------------------------------------------
+// Artifacts (G4A fixed backend contract)
+// ---------------------------------------------------------------------------
+
+/** Artifact record: shared fields plus the optional branch snapshot. */
+const ArtifactRecordSchema = ArtifactSchema.extend({
+  branch: z.string().nullable().optional(),
+});
+
+export type ArtifactItem = z.infer<typeof ArtifactRecordSchema>;
+
+const ArtifactListPageSchema = z.object({
+  items: z.array(ArtifactRecordSchema),
+  nextCursor: z.string().nullable(),
+  totalCount: z.number().int().nonnegative(),
+  countsByTerminal: z.record(z.string(), z.number().int().nonnegative()),
+  projectOnlyCount: z.number().int().nonnegative(),
+});
+
+export interface ArtifactListPage {
+  items: ArtifactItem[];
+  nextCursor: string | null;
+  totalCount: number;
+  countsByTerminal: Record<string, number>;
+  projectOnlyCount: number;
+}
+
+export interface ArtifactListFilters {
+  terminalId?: string;
+  type?: string;
+  q?: string;
+  limit?: number;
+}
+
+export const artifactKeys = {
+  all: ['artifacts'] as const,
+  /** Prefix matching every list/detail/preview query for a project. */
+  project: (projectId: string) => ['projects', projectId, 'artifacts'] as const,
+  list: (projectId: string, filters: ArtifactListFilters = {}) =>
+    [
+      ...artifactKeys.project(projectId),
+      'list',
+      filters.terminalId ?? 'all',
+      filters.type ?? 'all',
+      filters.q ?? '',
+      filters.limit ?? 0,
+    ] as const,
+  detail: (projectId: string, artifactId: string) =>
+    [...artifactKeys.project(projectId), 'detail', artifactId] as const,
+  preview: (projectId: string, artifactId: string) =>
+    [...artifactKeys.project(projectId), 'preview', artifactId] as const,
+};
+
+function artifactListPath(
+  projectId: string,
+  filters: ArtifactListFilters,
+  cursor: string | null,
+): string {
+  const params = new URLSearchParams();
+  if (filters.terminalId !== undefined && filters.terminalId !== '' && filters.terminalId !== 'all') {
+    params.set('terminalId', filters.terminalId);
+  }
+  if (filters.type !== undefined && filters.type !== '' && filters.type !== 'all') {
+    params.set('type', filters.type);
+  }
+  if (filters.q !== undefined && filters.q.length > 0) {
+    params.set('q', filters.q);
+  }
+  if (filters.limit !== undefined) {
+    params.set('limit', String(filters.limit));
+  }
+  if (cursor !== null && cursor.length > 0) {
+    params.set('cursor', cursor);
+  }
+  const query = params.toString();
+  return `/projects/${encodeURIComponent(projectId)}/artifacts${query.length > 0 ? `?${query}` : ''}`;
+}
+
+/**
+ * Fetch enough pages to fill the drawer. The endpoint may page by default,
+ * so follow nextCursor until exhausted (loop-guarded against a stuck cursor).
+ */
+export async function fetchArtifacts(
+  projectId: string,
+  filters: ArtifactListFilters = {},
+): Promise<ArtifactListPage> {
+  const items: ArtifactItem[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const raw = await apiFetch<unknown>(artifactListPath(projectId, filters, cursor));
+    const page = ArtifactListPageSchema.parse(raw);
+    items.push(...page.items);
+    if (page.nextCursor === null || page.nextCursor.length === 0) {
+      return {
+        items,
+        nextCursor: null,
+        totalCount: page.totalCount,
+        countsByTerminal: page.countsByTerminal,
+        projectOnlyCount: page.projectOnlyCount,
+      };
+    }
+    if (seenCursors.has(page.nextCursor) || seenCursors.size >= 1000) {
+      throw new ApiError(0, 'ARTIFACT_PAGINATION', 'Artifact list pagination did not advance.');
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+}
+
+export function useArtifacts(
+  projectId: string | null,
+  filters: ArtifactListFilters = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: artifactKeys.list(projectId ?? '', filters),
+    queryFn: () => fetchArtifacts(projectId as string, filters),
+    enabled: projectId !== null && enabled,
+  });
+}
+
+export async function fetchArtifact(projectId: string, artifactId: string): Promise<ArtifactItem> {
+  const raw = await apiFetch<unknown>(
+    `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}`,
+  );
+  return ArtifactRecordSchema.parse(raw);
+}
+
+export function useArtifact(projectId: string | null, artifactId: string | null) {
+  return useQuery({
+    queryKey: artifactKeys.detail(projectId ?? '', artifactId ?? ''),
+    queryFn: () => fetchArtifact(projectId as string, artifactId as string),
+    enabled: projectId !== null && artifactId !== null,
+  });
+}
+
+export interface ArtifactPreviewEntry {
+  name: string;
+  sizeBytes: number;
+  compressedBytes?: number;
+}
+
+export type ArtifactPreview =
+  | { kind: 'text'; text: string; truncated: boolean }
+  | { kind: 'zip_entries'; entries: ArtifactPreviewEntry[]; truncated: boolean }
+  | {
+      kind: 'unsupported';
+      mime: string;
+      sizeBytes: number;
+      reason: 'unsupported' | 'too_large';
+      message?: string;
+    }
+  | { kind: 'image'; blob: Blob; mime: string };
+
+const ArtifactPreviewEntrySchema = z.object({
+  name: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  compressedBytes: z.number().int().nonnegative().optional(),
+});
+
+const ArtifactPreviewJsonSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('text'),
+    text: z.string(),
+    truncated: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('zip_entries'),
+    entries: z.array(ArtifactPreviewEntrySchema),
+    truncated: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('unsupported'),
+    mime: z.string(),
+    sizeBytes: z.number().int().nonnegative(),
+  }),
+]);
+
+const SAFE_RASTER_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/**
+ * GET /projects/:id/artifacts/:artifactId/preview. JSON previews stay inert;
+ * only the approved raster image content types are returned as blobs.
+ * 422/413 preview refusals map to an unsupported fallback with metadata.
+ */
+export async function fetchArtifactPreview(
+  projectId: string,
+  artifactId: string,
+): Promise<ArtifactPreview> {
+  try {
+    const result = await apiFetchBlobResponse(
+      `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/preview`,
+    );
+    if (result === null) {
+      throw new ApiError(204, 'ARTIFACT_PREVIEW_EMPTY', 'Preview response was empty.');
+    }
+    const contentType = result.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (SAFE_RASTER_TYPES.has(contentType)) {
+      return { kind: 'image', blob: result.blob, mime: contentType };
+    }
+    if (contentType === '' || contentType === 'application/json' || contentType.endsWith('+json')) {
+      const text = await result.blob.text();
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text) as unknown;
+      } catch {
+        throw new ApiError(502, 'ARTIFACT_PREVIEW_INVALID', 'Preview response was not valid JSON.');
+      }
+      const parsed = ArtifactPreviewJsonSchema.safeParse(raw);
+      if (!parsed.success) {
+        throw new ApiError(502, 'ARTIFACT_PREVIEW_INVALID', 'Preview response did not match the contract.');
+      }
+      if (parsed.data.kind === 'text') {
+        return { kind: 'text', text: parsed.data.text, truncated: parsed.data.truncated ?? false };
+      }
+      if (parsed.data.kind === 'zip_entries') {
+        return {
+          kind: 'zip_entries',
+          entries: parsed.data.entries.map((entry) =>
+            entry.compressedBytes === undefined
+              ? { name: entry.name, sizeBytes: entry.sizeBytes }
+              : { name: entry.name, sizeBytes: entry.sizeBytes, compressedBytes: entry.compressedBytes },
+          ),
+          truncated: parsed.data.truncated ?? false,
+        };
+      }
+      return {
+        kind: 'unsupported',
+        mime: parsed.data.mime,
+        sizeBytes: parsed.data.sizeBytes,
+        reason: 'unsupported',
+      };
+    }
+    // Any other content type (including HTML/SVG) is never rendered actively.
+    return {
+      kind: 'unsupported',
+      mime: contentType,
+      sizeBytes: result.blob.size,
+      reason: 'unsupported',
+    };
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 422 ||
+        error.status === 413 ||
+        error.code === 'ARTIFACT_PREVIEW_UNSUPPORTED' ||
+        error.code === 'ARTIFACT_TOO_LARGE')
+    ) {
+      const tooLarge = error.status === 413 || error.code === 'ARTIFACT_TOO_LARGE';
+      return {
+        kind: 'unsupported',
+        mime: '',
+        sizeBytes: 0,
+        reason: tooLarge ? 'too_large' : 'unsupported',
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+export function useArtifactPreview(projectId: string | null, artifactId: string | null) {
+  return useQuery({
+    queryKey: artifactKeys.preview(projectId ?? '', artifactId ?? ''),
+    queryFn: () => fetchArtifactPreview(projectId as string, artifactId as string),
+    enabled: projectId !== null && artifactId !== null,
+  });
+}
+
+/** POST /projects/:id/artifacts/download-zip then real object-URL download. */
+export async function downloadArtifactsZip(
+  projectId: string,
+  artifactIds: string[],
+  fallbackFilename?: string,
+): Promise<void> {
+  if (artifactIds.length === 0) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'Select at least one artifact.');
+  }
+  const body = DownloadZipBodySchema.parse({ artifactIds });
+  const result = await apiFetchBlobResponse(
+    `/projects/${encodeURIComponent(projectId)}/artifacts/download-zip`,
+    { method: 'POST', body },
+  );
+  if (result === null) {
+    throw new ApiError(204, 'ARTIFACT_ZIP_EMPTY', 'The server returned no ZIP file.');
+  }
+  const requested = fallbackFilename === undefined || fallbackFilename.length === 0
+    ? 'artifacts.zip'
+    : fallbackFilename;
+  const filename = filenameFromContentDisposition(result.contentDisposition) ?? requested;
+  saveBlobFile(result.blob, filename);
+}
+
+export function useDownloadArtifactsZip() {
+  return useMutation({
+    mutationFn: ({
+      projectId,
+      artifactIds,
+      fallbackFilename,
+    }: {
+      projectId: string;
+      artifactIds: string[];
+      fallbackFilename?: string;
+    }) => downloadArtifactsZip(projectId, artifactIds, fallbackFilename),
+  });
+}
 
 export const preferencesKey = ['preferences'] as const;
 
@@ -225,10 +538,20 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
         (typeof raw === 'object' && raw !== null && 'type' in raw && raw.type === 'resync_required')) {
         void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
         void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
         return;
       }
       const parsed = SseEventSchema.safeParse(raw);
       if (!parsed.success || parsed.data.projectId !== projectId) return;
+      if (
+        parsed.data.type === 'artifact.created' ||
+        parsed.data.type === 'artifact.updated' ||
+        parsed.data.type === 'artifact.availability' ||
+        parsed.data.type === 'artifact.counts'
+      ) {
+        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+        return;
+      }
       if (parsed.data.type === 'activity.read') {
         const readActivity = ActivitySchema.safeParse(parsed.data.payload);
         if (!readActivity.success || readActivity.data.projectId !== projectId) {
@@ -267,12 +590,19 @@ export function useActivityEvents(projectId: string | null, enabled: boolean) {
           };
         });
       }
+      if (activity.data.kind === 'artifacts_available') {
+        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+      }
       void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
       void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     };
     source.onmessage = handleMessage;
     source.addEventListener('activity.created', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('activity.read', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('artifact.created', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('artifact.updated', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('artifact.availability', (message) => handleMessage(message as MessageEvent<string>));
+    source.addEventListener('artifact.counts', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('resync_required', (message) => handleMessage(message as MessageEvent<string>));
     return () => source.close();
   }, [enabled, projectId, queryClient]);

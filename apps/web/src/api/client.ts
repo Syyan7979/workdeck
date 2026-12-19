@@ -103,11 +103,8 @@ async function toApiError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, code, message, { retryable, requestId, field });
 }
 
-/**
- * Authenticated same-origin request. Throws ApiError on any failure;
- * a 401 (by default) routes the app to /login.
- */
-export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
+/** Shared authenticated request path: credentials, JSON body and CSRF. */
+async function performApiRequest(path: string, options: ApiFetchOptions): Promise<Response> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = { ...options.headers };
   if (options.body !== undefined) {
@@ -134,11 +131,106 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   if (!response.ok) {
     throw await toApiError(response);
   }
+  return response;
+}
+
+/**
+ * Authenticated same-origin request. Throws ApiError on any failure;
+ * a 401 (by default) routes the app to /login.
+ */
+export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
+  const response = await performApiRequest(path, options);
   if (response.status === 204) {
     return undefined as T;
   }
   const text = await response.text();
   return (text.length > 0 ? (JSON.parse(text) as T) : (undefined as T));
+}
+
+/** Binary response metadata for previews and authenticated downloads. */
+export interface BlobFetchResult {
+  blob: Blob;
+  contentType: string;
+  contentDisposition: string | null;
+}
+
+/**
+ * Authenticated binary request (same CSRF/401 rules as apiFetch).
+ * 204 No Content returns null so callers never save an empty fake file.
+ */
+export async function apiFetchBlobResponse(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<BlobFetchResult | null> {
+  const response = await performApiRequest(path, options);
+  if (response.status === 204) {
+    return null;
+  }
+  const blob = await response.blob();
+  return {
+    blob,
+    contentType: response.headers.get('content-type') ?? '',
+    contentDisposition: response.headers.get('content-disposition'),
+  };
+}
+
+/** Convenience wrapper returning only the binary body (null on 204). */
+export async function apiFetchBlob(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<Blob | null> {
+  const result = await apiFetchBlobResponse(path, options);
+  return result === null ? null : result.blob;
+}
+
+/** Extract a safe filename suggestion from a Content-Disposition header. */
+export function filenameFromContentDisposition(header: string | null): string | null {
+  if (header === null) {
+    return null;
+  }
+  const extended = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (extended?.[1] !== undefined) {
+    try {
+      const decoded = decodeURIComponent(extended[1].trim());
+      if (decoded.length > 0) {
+        return decoded;
+      }
+    } catch {
+      // Fall through to the plain filename parameter.
+    }
+  }
+  const quoted = /filename="([^"]+)"/i.exec(header);
+  if (quoted?.[1] !== undefined && quoted[1].length > 0) {
+    return quoted[1];
+  }
+  const plain = /filename=([^;]+)/i.exec(header);
+  if (plain?.[1] !== undefined) {
+    const value = plain[1].trim().replace(/^"|"$/g, '');
+    if (value.length > 0) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Save a received Blob through a real object-URL anchor download. Callers
+ * only invoke this after a successful authenticated response.
+ */
+export function saveBlobFile(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+/** Authenticated streamed attachment URL for native anchor navigation. */
+export function artifactDownloadUrl(projectId: string, artifactId: string): string {
+  return `${API_BASE}/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/download`;
 }
 
 /**

@@ -37,7 +37,24 @@ const api = vi.hoisted(() => {
     runtimeMissingOnce: boolean;
     operationFailure: {code:string;message:string}|null;
     activities: Array<{id:string;projectId:string;terminalId:string|null;terminalName:string|null;branch:string|null;kind:string;title:string;detail?:string;observedAt:string;readAt:string|null}>;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [] };
+    artifacts: Array<{
+      id: string;
+      projectId: string;
+      terminalId: string|null;
+      terminalName: string|null;
+      branch?: string|null;
+      name: string;
+      path: string;
+      sizeBytes: number;
+      mime?: string;
+      source: 'registered'|'discovered';
+      registeredAt: string;
+      availability: 'available'|'missing'|'changed'|'unreachable'|'denied';
+    }>;
+    artifactCounts: Record<string, number>;
+    artifactTotalOverride: number | null;
+    artifactPreview: unknown;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -113,6 +130,31 @@ vi.mock('../../api/hooks', async () => {
   useMarkActivityRead: () => api.mutation('markActivityRead'),
   useMarkAllActivityRead: () => api.mutation('markAllActivityRead'),
   useDirectories: () => ({ data: api.state.directories ?? undefined }),
+  useArtifacts: () => ({
+    data: {
+      items: api.state.artifacts,
+      nextCursor: null,
+      totalCount: api.state.artifactTotalOverride ?? api.state.artifacts.length,
+      countsByTerminal: api.state.artifactCounts,
+      projectOnlyCount: api.state.artifacts.filter((artifact) => artifact.terminalId === null).length,
+    },
+    isPending: false,
+    isError: false,
+    error: null,
+  }),
+  useArtifact: (_projectId: string, artifactId: string | null) => ({
+    data: artifactId === null ? undefined : api.state.artifacts.find((artifact) => artifact.id === artifactId),
+    isPending: false,
+    isError: false,
+    error: null,
+  }),
+  useArtifactPreview: (_projectId: string, artifactId: string | null) => ({
+    data: artifactId === null ? undefined : (api.state.artifactPreview ?? { kind: 'text', text: '', truncated: false }),
+    isPending: false,
+    isError: false,
+    error: null,
+  }),
+  useDownloadArtifactsZip: () => api.mutation('downloadArtifactsZip'),
   };
 });
 
@@ -203,6 +245,39 @@ function makeTerminal(overrides: Partial<Terminal> = {}): Terminal {
     unreadCount: 0,
     createdAt: '2026-12-19T00:00:00.000Z',
     updatedAt: '2026-12-19T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+type ArtifactFixture = {
+  id: string;
+  projectId: string;
+  terminalId: string | null;
+  terminalName: string | null;
+  branch?: string | null;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  mime?: string;
+  source: 'registered' | 'discovered';
+  registeredAt: string;
+  availability: 'available' | 'missing' | 'changed' | 'unreachable' | 'denied';
+};
+
+function makeArtifact(overrides: Partial<ArtifactFixture> = {}): ArtifactFixture {
+  return {
+    id: 'a1',
+    projectId: 'p1',
+    terminalId: 't1',
+    terminalName: 'Main',
+    branch: 'main',
+    name: 'handoff.md',
+    path: '/home/dev/project/artifacts/handoff.md',
+    sizeBytes: 512,
+    mime: 'text/markdown',
+    source: 'registered',
+    registeredAt: '2026-12-19T06:00:00.000Z',
+    availability: 'available',
     ...overrides,
   };
 }
@@ -298,6 +373,11 @@ beforeEach(() => {
   api.state.planStaleOnce = false;
   api.state.runtimeMissingOnce = false;
   api.state.operationFailure = null;
+  api.state.activities = [];
+  api.state.artifacts = [];
+  api.state.artifactCounts = {};
+  api.state.artifactTotalOverride = null;
+  api.state.artifactPreview = null;
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -392,15 +472,16 @@ describe('workspace topbar', () => {
     expect(hostLine?.querySelector('.dot')?.className).toContain('green');
   });
 
-  it('renders the activity trigger enabled and hides zero badges', () => {
+  it('renders artifact and activity triggers enabled and hides zero badges', () => {
     renderWorkspace();
     const artifacts = container?.querySelector<HTMLButtonElement>('.artifact-trigger');
     const activity = container?.querySelector<HTMLButtonElement>('.activity-trigger');
-    expect(artifacts?.disabled).toBe(true);
+    expect(artifacts?.disabled).toBe(false);
     expect(activity?.disabled).toBe(false);
-    expect(artifacts?.getAttribute('aria-label')).toContain('arrives in G4A');
+    expect(artifacts?.getAttribute('aria-label')).toBe('Project artifacts, 0 files');
+    expect(artifacts?.getAttribute('title')).toBe('Artifacts · 0');
+    expect(artifacts?.getAttribute('aria-expanded')).toBe('false');
     expect(activity?.getAttribute('aria-label')).toContain('Project activity');
-    expect(activity?.getAttribute('aria-label')).toContain('0 unread');
     expect(activity?.getAttribute('aria-label')).toContain('0 unread');
     // Zero counts: no badges are rendered at all.
     expect(container?.querySelectorAll('.header-count').length).toBe(0);
@@ -459,6 +540,145 @@ describe('workspace topbar', () => {
   });
 });
 
+// --- artifact drawer integration ---------------------------------------------
+
+describe('workspace artifacts', () => {
+  it('shows real artifact counts and toggles the project-scoped drawer from the header', () => {
+    api.state.artifacts = [
+      makeArtifact({ id: 'a1', terminalId: 't1', terminalName: 'Main', name: 'handoff.md' }),
+      makeArtifact({ id: 'a2', terminalId: 't1', terminalName: 'Main', name: 'review.zip' }),
+      makeArtifact({ id: 'a3', terminalId: null, terminalName: null, name: 'project.json' }),
+    ];
+    api.state.artifactCounts = { t1: 2 };
+    renderWorkspace();
+    const trigger = container?.querySelector<HTMLButtonElement>('.artifact-trigger');
+    expect(trigger?.disabled).toBe(false);
+    expect(trigger?.getAttribute('aria-label')).toBe('Project artifacts, 3 files');
+    expect(trigger?.getAttribute('title')).toBe('Artifacts · 3');
+    expect(trigger?.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger?.querySelector('.header-count')?.textContent).toBe('3');
+    expect(container?.querySelectorAll('.card-artifacts')[0]?.textContent).toContain('2 artifacts');
+    expect(container?.querySelectorAll('.card-artifacts')[1]?.textContent).toContain('0 artifacts');
+
+    click(trigger);
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    expect(trigger?.getAttribute('aria-expanded')).toBe('true');
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+
+    click(trigger);
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+  });
+
+  it('keeps the project header badge hidden at zero artifacts', () => {
+    renderWorkspace();
+    const trigger = container?.querySelector<HTMLButtonElement>('.artifact-trigger');
+    expect(trigger?.querySelector('.header-count')).toBeNull();
+    expect(trigger?.getAttribute('aria-label')).toBe('Project artifacts, 0 files');
+  });
+
+  it('closes activity when artifacts open and closes artifacts when activity opens', () => {
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    click(container?.querySelector('.artifact-trigger'));
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    expect(container?.querySelector('.activity-panel')).toBeNull();
+    click(container?.querySelector('.activity-trigger'));
+    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+  });
+
+  it('opens a terminal-scoped artifact drawer from an artifact activity without focusing the shell', () => {
+    api.state.activities = [
+      {
+        id: 'a-artifact', projectId: 'p1', terminalId: 't2', terminalName: 'Props', branch: 'workdeck/props',
+        kind: 'artifacts_available', title: 'Artifacts available', detail: '2 files registered.',
+        observedAt: '2026-12-19T07:10:00Z', readAt: null,
+      },
+      {
+        id: 'a-project', projectId: 'p1', terminalId: null, terminalName: null, branch: null,
+        kind: 'artifacts_available', title: 'Artifacts available', detail: 'Project file registered.',
+        observedAt: '2026-12-19T07:11:00Z', readAt: null,
+      },
+    ];
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    click(container?.querySelector('.activity-event'));
+    expect(api.calls).toContainEqual({ name: 'markActivityRead', vars: { projectId: 'p1', eventId: 'a-artifact' } });
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
+    expect(useUiStore.getState().workspace.activityOpen).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'restartTerminal')).toBe(false);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+
+    click(container?.querySelector('.activity-trigger'));
+    const projectArtifactEvent = [...container!.querySelectorAll('.activity-event')]
+      .find((event) => event.textContent?.includes('Project file registered.'));
+    click(projectArtifactEvent);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+  });
+
+  it('dismisses the artifact drawer on top Back before leaving the workspace', () => {
+    renderWorkspace();
+    click(container?.querySelector('.artifact-trigger'));
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+
+  it('dismisses the artifact drawer when a terminal is selected', () => {
+    renderWorkspace();
+    click(container?.querySelector('.artifact-trigger'));
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    click(container?.querySelectorAll('.terminal-card')[1]);
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+    expect(api.calls).toContainEqual({
+      name: 'updateProject',
+      vars: { projectId: 'p1', body: { selectedTerminalId: 't2' } },
+    });
+  });
+
+  it('shows the production empty artifact state with no rows', () => {
+    renderWorkspace();
+    click(container?.querySelector('.artifact-trigger'));
+    expect(text('.artifact-panel .activity-empty')).toBe('No artifacts yet.');
+    expect(container?.querySelectorAll('.artifact-row').length).toBe(0);
+    const zip = [...container!.querySelectorAll('.artifact-foot button')]
+      .find((button) => button.textContent?.includes('Download ZIP')) as HTMLButtonElement;
+    expect(zip.disabled).toBe(true);
+  });
+
+  it('opens the source terminal from a preview without restarting it and closes the drawer', () => {
+    api.state.artifacts = [
+      makeArtifact({ id: 'a1', terminalId: 't2', terminalName: 'Props', name: 'handoff.md' }),
+    ];
+    api.state.artifactCounts = { t2: 1 };
+    api.state.artifactPreview = { kind: 'text', text: 'handoff', truncated: false };
+    renderWorkspace();
+    click(container?.querySelector('.artifact-trigger'));
+    click(container?.querySelector('.artifact-file'));
+    const openTerminal = [...container!.querySelectorAll('.artifact-preview-foot button')]
+      .find((button) => button.textContent?.includes('Open terminal'));
+    click(openTerminal);
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+    expect(api.calls).toContainEqual({
+      name: 'updateProject',
+      vars: { projectId: 'p1', body: { selectedTerminalId: 't2' } },
+    });
+    expect(api.calls.some((call) => call.name === 'restartTerminal')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'stopTerminal')).toBe(false);
+  });
+});
+
 // --- sidebar cards -----------------------------------------------------------
 
 describe('sidebar terminal cards', () => {
@@ -490,12 +710,29 @@ describe('sidebar terminal cards', () => {
     expect(cards[0]?.textContent).toContain('main');
   });
 
-  it('renders the card artifact control disabled with its G4A reason', () => {
+  it('renders the card artifact control clickable even at zero', () => {
     renderWorkspace();
     const control = container?.querySelector<HTMLButtonElement>('.card-artifacts');
-    expect(control?.disabled).toBe(true);
-    expect(control?.getAttribute('aria-label')).toContain('arrives in G4A');
+    expect(control?.disabled).toBe(false);
+    expect(control?.getAttribute('aria-label')).toBe('Artifacts for Main');
     expect(control?.textContent).toContain('0 artifacts');
+  });
+
+  it('opens the terminal-scoped artifact drawer from a card without selecting or restarting it', () => {
+    api.state.artifacts = [
+      makeArtifact({ id: 'a1', terminalId: 't1', terminalName: 'Main', name: 'report.md' }),
+      makeArtifact({ id: 'a2', terminalId: 't2', terminalName: 'Props', name: 'bundle.zip' }),
+    ];
+    api.state.artifactCounts = { t1: 1, t2: 1 };
+    renderWorkspace();
+    click(container?.querySelectorAll('.card-artifacts')[1]);
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
+    expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'restartTerminal')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'stopTerminal')).toBe(false);
   });
 
   it('selects a card server-side and enters mobile terminal focus', () => {
@@ -926,6 +1163,23 @@ describe('mobile flow', () => {
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
     // Back on the list: to all sessions.
+    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+
+  it('closes an open artifact drawer before navigating on the mobile back control', () => {
+    api.env.mobile = true;
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
+    click(container?.querySelector('.artifact-trigger'));
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
+    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
+    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     click(container?.querySelector('button[aria-label="All sessions"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });

@@ -47,14 +47,25 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
         {feed.isPending ? <div className="activity-empty">Loading activity…</div> : null}
         {feed.isError ? <div className="activity-empty">Activity could not be loaded.</div> : null}
         {activity?.items.map((event) => {
+          const isArtifactActivity = event.kind === 'artifacts_available';
           const available = event.terminalId !== null && terminals.some((terminal) => terminal.id === event.terminalId);
+          const targetName = isArtifactActivity
+            ? event.terminalName ?? (event.terminalId === null ? 'Project' : 'Removed terminal')
+            : event.terminalName ?? 'Project';
+          const ariaTarget = isArtifactActivity
+            ? event.terminalId === null
+              ? 'Project artifacts'
+              : targetName
+            : available
+              ? event.terminalName ?? 'Terminal'
+              : 'terminal unavailable';
           return (
             <button type="button" key={event.id} className={`activity-event${event.readAt === null ? ' unread' : ''}`}
-              aria-label={`${event.title}, ${available ? event.terminalName ?? 'Terminal' : 'terminal unavailable'}, ${eventTime(event.observedAt)}`}
+              aria-label={`${event.title}, ${ariaTarget}, ${eventTime(event.observedAt)}`}
               onClick={() => handleEvent(event)}>
               <span className="row" style={{ justifyContent: 'space-between' }}>
-                <strong>{event.terminalName ?? 'Project'}</strong>
-                {!available && event.terminalId !== null ? <span>Unavailable</span> : null}
+                <strong>{targetName}</strong>
+                {!isArtifactActivity && !available && event.terminalId !== null ? <span>Unavailable</span> : null}
               </span>
               <h3>{event.title}</h3>
               {event.detail ? <p>{event.detail}</p> : null}

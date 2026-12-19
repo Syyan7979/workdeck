@@ -48,12 +48,24 @@ export interface ContextMenu {
   targetId: string;
 }
 
+/** Artifact drawer view state (scope/filters/selection/preview). */
+export interface ArtifactViewState {
+  /** 'all' (project-wide) or a terminal ID. */
+  scope: string;
+  /** 'all' or a lowercase file extension. */
+  type: string;
+  query: string;
+  selectedIds: string[];
+  previewId: string | null;
+}
+
 /** Workspace chrome state (drawers, modals, mobile focus, context menu). */
 export interface WorkspaceUi {
   newTerminalOpen: boolean;
   settingsOpen: boolean;
   activityOpen: boolean;
   artifactsOpen: boolean;
+  artifactView: ArtifactViewState;
   mobileTerminalFocus: boolean;
   contextMenu: ContextMenu | null;
 }
@@ -72,6 +84,16 @@ export interface UiState {
   setSettingsOpen(open: boolean): void;
   setActivityOpen(open: boolean): void;
   setArtifactsOpen(open: boolean): void;
+  openArtifacts(scope?: string | null): void;
+  closeArtifacts(): void;
+  setArtifactScope(scope: string): void;
+  setArtifactType(type: string): void;
+  setArtifactQuery(query: string): void;
+  toggleArtifactSelected(id: string): void;
+  setArtifactsSelected(ids: string[], selected: boolean): void;
+  clearArtifactSelection(): void;
+  openArtifactPreview(id: string): void;
+  closeArtifactPreview(): void;
   setMobileTerminalFocus(focused: boolean): void;
   openContextMenu(kind: ContextMenuKind, targetId: string, anchorRect: AnchorRect): void;
   closeContextMenu(): void;
@@ -90,19 +112,28 @@ const closedWizard: Omit<WizardDraft, 'open'> = {
   name: '',
 };
 
-const initialWorkspace: WorkspaceUi = {
+const initialArtifactView = (): ArtifactViewState => ({
+  scope: 'all',
+  type: 'all',
+  query: '',
+  selectedIds: [],
+  previewId: null,
+});
+
+const initialWorkspace = (): WorkspaceUi => ({
   newTerminalOpen: false,
   settingsOpen: false,
   activityOpen: false,
   artifactsOpen: false,
+  artifactView: initialArtifactView(),
   mobileTerminalFocus: false,
   contextMenu: null,
-};
+});
 
 export const useUiStore = create<UiState>()((set) => ({
   landing: { query: '' },
   wizard: { ...closedWizard, open: false },
-  workspace: initialWorkspace,
+  workspace: initialWorkspace(),
 
   setLandingQuery: (query) => set({ landing: { query } }),
 
@@ -115,8 +146,134 @@ export const useUiStore = create<UiState>()((set) => ({
   setNewTerminalOpen: (open) =>
     set((state) => ({ workspace: { ...state.workspace, newTerminalOpen: open } })),
   setSettingsOpen: (open) => set((state) => ({ workspace: { ...state.workspace, settingsOpen: open } })),
-  setActivityOpen: (open) => set((state) => ({ workspace: { ...state.workspace, activityOpen: open } })),
-  setArtifactsOpen: (open) => set((state) => ({ workspace: { ...state.workspace, artifactsOpen: open } })),
+  setActivityOpen: (open) =>
+    set((state) => ({
+      workspace: open
+        ? {
+            ...state.workspace,
+            activityOpen: true,
+            artifactsOpen: false,
+            artifactView: initialArtifactView(),
+          }
+        : { ...state.workspace, activityOpen: false },
+    })),
+  setArtifactsOpen: (open) =>
+    set((state) => ({
+      workspace: open
+        ? {
+            ...state.workspace,
+            activityOpen: false,
+            artifactsOpen: true,
+            artifactView: state.workspace.artifactsOpen
+              ? state.workspace.artifactView
+              : initialArtifactView(),
+          }
+        : {
+            ...state.workspace,
+            artifactsOpen: false,
+            artifactView: initialArtifactView(),
+          },
+    })),
+  openArtifacts: (scope) =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        activityOpen: false,
+        artifactsOpen: true,
+        artifactView: {
+          scope: scope === undefined || scope === null || scope.length === 0 ? 'all' : scope,
+          type: 'all',
+          query: '',
+          selectedIds: [],
+          previewId: null,
+        },
+      },
+    })),
+  closeArtifacts: () =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactsOpen: false,
+        artifactView: initialArtifactView(),
+      },
+    })),
+  setArtifactScope: (scope) =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: {
+          ...state.workspace.artifactView,
+          scope,
+          selectedIds: [],
+          previewId: null,
+        },
+      },
+    })),
+  setArtifactType: (type) =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: { ...state.workspace.artifactView, type, previewId: null },
+      },
+    })),
+  setArtifactQuery: (query) =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: { ...state.workspace.artifactView, query },
+      },
+    })),
+  toggleArtifactSelected: (id) =>
+    set((state) => {
+      const selected = state.workspace.artifactView.selectedIds;
+      const next = selected.includes(id)
+        ? selected.filter((candidate) => candidate !== id)
+        : [...selected, id];
+      return {
+        workspace: {
+          ...state.workspace,
+          artifactView: { ...state.workspace.artifactView, selectedIds: next },
+        },
+      };
+    }),
+  setArtifactsSelected: (ids, selected) =>
+    set((state) => {
+      const next = new Set(state.workspace.artifactView.selectedIds);
+      for (const id of ids) {
+        if (selected) {
+          next.add(id);
+        } else {
+          next.delete(id);
+        }
+      }
+      return {
+        workspace: {
+          ...state.workspace,
+          artifactView: { ...state.workspace.artifactView, selectedIds: [...next] },
+        },
+      };
+    }),
+  clearArtifactSelection: () =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: { ...state.workspace.artifactView, selectedIds: [] },
+      },
+    })),
+  openArtifactPreview: (id) =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: { ...state.workspace.artifactView, previewId: id },
+      },
+    })),
+  closeArtifactPreview: () =>
+    set((state) => ({
+      workspace: {
+        ...state.workspace,
+        artifactView: { ...state.workspace.artifactView, previewId: null },
+      },
+    })),
   setMobileTerminalFocus: (focused) =>
     set((state) => ({ workspace: { ...state.workspace, mobileTerminalFocus: focused } })),
   openContextMenu: (kind, targetId, anchorRect) =>
@@ -125,5 +282,5 @@ export const useUiStore = create<UiState>()((set) => ({
     })),
   closeContextMenu: () =>
     set((state) => ({ workspace: { ...state.workspace, contextMenu: null } })),
-  resetWorkspace: () => set({ workspace: initialWorkspace }),
+  resetWorkspace: () => set({ workspace: initialWorkspace() }),
 }));

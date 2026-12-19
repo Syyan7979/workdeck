@@ -2,9 +2,8 @@
  * Terminal card (reference `card()`): status dot with the reference's color
  * semantics applied to the server's REAL process/activity observations,
  * name, unread badge (hidden at zero), branch or short cwd, runtime label,
- * the per-terminal artifact access control (rendered per design, disabled
- * with its reason — the artifact registry arrives in G4A, so zero is the
- * honest count today) and the ⋮ terminal menu.
+ * the per-terminal artifact access control (always clickable, including a
+ * zero count) and the ⋮ terminal menu.
  */
 import type { Terminal } from '@workdeck/shared';
 import Icon from '../../components/Icon';
@@ -23,15 +22,22 @@ export interface CardAnchorRect {
 export interface TerminalCardProps {
   terminal: Terminal;
   selected: boolean;
+  /** Real per-terminal count from GET /projects/:id/artifacts countsByTerminal. */
+  artifactCount?: number;
   onSelect: () => void;
+  onArtifacts?: () => void;
   onMenu: (anchorRect: CardAnchorRect) => void;
 }
 
-export default function TerminalCard({ terminal, selected, onSelect, onMenu }: TerminalCardProps) {
+export default function TerminalCard({
+  terminal,
+  selected,
+  artifactCount = 0,
+  onSelect,
+  onArtifacts,
+  onMenu,
+}: TerminalCardProps) {
   const status = terminalStatus(terminal);
-  // The artifact registry arrives in G4A; until then the real count is 0
-  // and the control stays visibly disabled instead of pretending.
-  const artifactCount: number = 0;
   return (
     <div
       className={selected ? 'terminal-card selected' : 'terminal-card'}
@@ -40,6 +46,9 @@ export default function TerminalCard({ terminal, selected, onSelect, onMenu }: T
       aria-label={`Terminal ${terminal.name}`}
       onClick={onSelect}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) {
+          return;
+        }
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           onSelect();
@@ -80,10 +89,11 @@ export default function TerminalCard({ terminal, selected, onSelect, onMenu }: T
       <button
         type="button"
         className="card-artifacts"
-        disabled
-        title="Artifact management arrives in G4A"
-        aria-label={`Artifacts for ${terminal.name} — artifact management arrives in G4A`}
-        onClick={(event) => event.stopPropagation()}
+        aria-label={`Artifacts for ${terminal.name}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          onArtifacts?.();
+        }}
       >
         <Icon name="folder" />
         <span>

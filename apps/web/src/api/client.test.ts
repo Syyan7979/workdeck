@@ -131,3 +131,70 @@ describe('apiFetch', () => {
     expect((init.headers as Record<string, string>)['x-csrf-token']).toBe('csrf-login');
   });
 });
+
+describe('binary helpers and artifact URLs', () => {
+  it('sends CSRF on binary POSTs and returns blob metadata', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-binary' });
+      }
+      if (url === '/api/v1/projects/p1/artifacts/download-zip') {
+        return new Response(new Uint8Array([80, 75, 3, 4]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/zip',
+            'content-disposition': 'attachment; filename="bundle.zip"',
+          },
+        });
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    const result = await api.apiFetchBlobResponse('/projects/p1/artifacts/download-zip', {
+      method: 'POST',
+      body: { artifactIds: ['a1'] },
+    });
+
+    expect(result?.contentType).toBe('application/zip');
+    expect(result?.contentDisposition).toBe('attachment; filename="bundle.zip"');
+    expect(new Uint8Array(await result!.blob.arrayBuffer())).toEqual(new Uint8Array([80, 75, 3, 4]));
+    const [, init] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(init.credentials).toBe('same-origin');
+    expect((init.headers as Record<string, string>)['x-csrf-token']).toBe('csrf-binary');
+  });
+
+  it('returns null for a 204 binary response and throws safe ApiError on failure', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(api.apiFetchBlob('/projects/p1/artifacts/a1/preview')).resolves.toBeNull();
+
+    fetchMock.mockResolvedValue(
+      jsonResponse(404, {
+        error: {
+          code: 'ARTIFACT_NOT_FOUND',
+          message: 'Artifact not found.',
+          retryable: false,
+          requestId: 'req-a',
+        },
+      }),
+    );
+    let thrown: unknown;
+    try {
+      await api.apiFetchBlob('/projects/p1/artifacts/a1/download');
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(api.ApiError);
+    expect((thrown as ApiErrorInstance).code).toBe('ARTIFACT_NOT_FOUND');
+    expect((thrown as ApiErrorInstance).message).toBe('Artifact not found.');
+  });
+
+  it('builds encoded authenticated download URLs and parses safe filenames', () => {
+    expect(api.artifactDownloadUrl('p 1', 'a/1')).toBe('/api/v1/projects/p%201/artifacts/a%2F1/download');
+    expect(api.filenameFromContentDisposition('attachment; filename="review.zip"')).toBe('review.zip');
+    expect(api.filenameFromContentDisposition("attachment; filename*=UTF-8''my%20bundle.zip")).toBe(
+      'my bundle.zip',
+    );
+    expect(api.filenameFromContentDisposition(null)).toBeNull();
+  });
+});

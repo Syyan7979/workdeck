@@ -3,17 +3,23 @@
  * the fixed 258px sidebar with real terminal cards from useProject, the
  * terminal pane for the selected terminal, the new-terminal modal, the
  * stop/restart/delete/rename lifecycle through the real 202-Operation
- * mutations, and the reference's ≤680px mobile flow (list ↔ focused
- * terminal via the UI store). Header folder/bell triggers are rendered per
- * the approved v8 design but DISABLED with honest reasons — artifacts
- * arrive in G4A, the activity feed in G4; nothing pretends to be live.
+ * mutations, the reference's ≤680px mobile flow (list ↔ focused terminal
+ * via the UI store), the real activity drawer and the G4A artifact drawer
+ * over the live artifact API.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { FONT_SIZES, type FontSize, type Project, type Terminal } from '@workdeck/shared';
+import {
+  FONT_SIZES,
+  type Activity,
+  type FontSize,
+  type Project,
+  type Terminal,
+} from '@workdeck/shared';
 import { ApiError } from '../../api/client';
 import {
   useActivityEvents,
+  useArtifacts,
   useDeleteTerminal,
   useProject,
   useRestartTerminal,
@@ -32,6 +38,7 @@ import { connectionColor, headerCount, hostLine, shortPath } from './status';
 import TerminalCard, { type CardAnchorRect } from './TerminalCard';
 import TerminalPaneSection from './TerminalPaneSection';
 import ActivityDrawer from './ActivityDrawer';
+import ArtifactsDrawer from './ArtifactsDrawer';
 import { useMediaQuery } from './useMediaQuery';
 
 interface TerminalMenuState {
@@ -73,6 +80,10 @@ export default function WorkspacePage() {
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const activityOpen = useUiStore((state) => state.workspace.activityOpen);
   const setActivityOpen = useUiStore((state) => state.setActivityOpen);
+  const artifactsOpen = useUiStore((state) => state.workspace.artifactsOpen);
+  const artifactScope = useUiStore((state) => state.workspace.artifactView.scope);
+  const openArtifacts = useUiStore((state) => state.openArtifacts);
+  const closeArtifacts = useUiStore((state) => state.closeArtifacts);
   const setMobileTerminalFocus = useUiStore((state) => state.setMobileTerminalFocus);
 
   const updateProject = useUpdateProject();
@@ -80,7 +91,16 @@ export default function WorkspacePage() {
   const stopTerminal = useStopTerminal();
   const restartTerminal = useRestartTerminal();
   const deleteTerminal = useDeleteTerminal();
+  const artifactsQuery = useArtifacts(projectId);
   useActivityEvents(projectId, true);
+
+  // Navigating to another project (or away) dismisses the temporary drawer.
+  useEffect(() => {
+    closeArtifacts();
+    return () => {
+      closeArtifacts();
+    };
+  }, [projectId, closeArtifacts]);
 
   const [terminalMenu, setTerminalMenu] = useState<TerminalMenuState | null>(null);
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
@@ -121,6 +141,10 @@ export default function WorkspacePage() {
   const backLabel = isMobile && mobileTerminalFocus && selected !== null ? 'Project terminals' : 'All sessions';
 
   function handleBack(): void {
+    if (artifactsOpen) {
+      closeArtifacts();
+      return;
+    }
     if (isMobile && mobileTerminalFocus && selected !== null) {
       setMobileTerminalFocus(false);
       return;
@@ -129,6 +153,7 @@ export default function WorkspacePage() {
   }
 
   function handleSelect(terminal: Terminal): void {
+    closeArtifacts();
     // Selecting enters terminal focus; the CSS gates it to ≤680px.
     setMobileTerminalFocus(true);
     if (terminal.id !== project.selectedTerminalId) {
@@ -139,7 +164,11 @@ export default function WorkspacePage() {
     }
   }
 
-  function handleActivitySelect(event: import('@workdeck/shared').Activity): void {
+  function handleActivitySelect(event: Activity): void {
+    if (event.kind === 'artifacts_available') {
+      openArtifacts(event.terminalId ?? 'all');
+      return;
+    }
     setActivityOpen(false);
     if (event.terminalId === null) {
       showToast('This activity is not associated with a terminal.');
@@ -150,6 +179,24 @@ export default function WorkspacePage() {
       showToast('This terminal is no longer available.');
       return;
     }
+    handleSelect(terminal);
+  }
+
+  function handleHeaderArtifacts(): void {
+    if (artifactsOpen && artifactScope === 'all') {
+      closeArtifacts();
+      return;
+    }
+    openArtifacts('all');
+  }
+
+  function handleOpenArtifactTerminal(terminalId: string): void {
+    const terminal = terminals.find((candidate) => candidate.id === terminalId);
+    if (terminal === undefined) {
+      showToast('This terminal is no longer available.');
+      return;
+    }
+    closeArtifacts();
     handleSelect(terminal);
   }
 
@@ -229,9 +276,8 @@ export default function WorkspacePage() {
     showToast('Terminal created');
   }
 
-  // The artifact registry arrives in G4A; until it exists the real total
-  // count is 0 and the badge stays hidden rather than fabricated.
-  const artifactCount: number = 0;
+  const artifactCount = artifactsQuery.data?.totalCount ?? artifactsQuery.data?.items.length ?? 0;
+  const countsByTerminal = artifactsQuery.data?.countsByTerminal ?? {};
   const unread = project.unreadCount;
 
   return (
@@ -254,9 +300,10 @@ export default function WorkspacePage() {
           <button
             type="button"
             className="ghost header-icon artifact-trigger"
-            disabled
-            title="Artifact management arrives in G4A"
-            aria-label={`Project artifacts, ${artifactCount} file${artifactCount === 1 ? '' : 's'} — artifact management arrives in G4A`}
+            title={`Artifacts · ${artifactCount}`}
+            aria-label={`Project artifacts, ${artifactCount} file${artifactCount === 1 ? '' : 's'}`}
+            aria-expanded={artifactsOpen}
+            onClick={handleHeaderArtifacts}
           >
             <Icon name="folder" />
             {artifactCount > 0 ? <span className="header-count" aria-hidden="true">{headerCount(artifactCount)}</span> : null}
@@ -300,7 +347,9 @@ export default function WorkspacePage() {
                   key={terminal.id}
                   terminal={terminal}
                   selected={terminal.id === selectedId}
+                  artifactCount={countsByTerminal[terminal.id] ?? 0}
                   onSelect={() => handleSelect(terminal)}
+                  onArtifacts={() => openArtifacts(terminal.id)}
                   onMenu={(anchorRect) => setTerminalMenu({ terminal, anchorRect })}
                 />
               ))
@@ -347,15 +396,24 @@ export default function WorkspacePage() {
             </div>
           </section>
         )}
+        {activityOpen ? (
+          <ActivityDrawer
+            projectId={project.id}
+            terminals={terminals}
+            onClose={() => setActivityOpen(false)}
+            onSelect={handleActivitySelect}
+          />
+        ) : null}
+        {artifactsOpen ? (
+          <ArtifactsDrawer
+            projectId={project.id}
+            projectName={project.name}
+            terminals={terminals}
+            onClose={closeArtifacts}
+            onOpenTerminal={handleOpenArtifactTerminal}
+          />
+        ) : null}
       </main>
-      {activityOpen ? (
-        <ActivityDrawer
-          projectId={project.id}
-          terminals={terminals}
-          onClose={() => setActivityOpen(false)}
-          onSelect={handleActivitySelect}
-        />
-      ) : null}
       {terminalMenu !== null ? (
         <Menu
           anchorRect={terminalMenu.anchorRect}

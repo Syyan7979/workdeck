@@ -132,3 +132,49 @@ Landed on main and pushed to https://github.com/Syyan7979/workdeck (main @ `e7b5
 
 - **G1 is COMPLETE** on its G1-scope exit evidence: real xterm.js, authenticated same-origin REST/WSS, node-pty + local isolated tmux, resize, detach/reconnect with process survival, unauthorized access rejected. The coverage gaps above are recorded as G2+ follow-ups, not silently assumed.
 - G2 (Project and terminal lifecycle) is the active next gate; G2–G6/G4A remain not started.
+
+---
+
+## 2026-12-19 — G2: production UI + session/terminal lifecycle
+
+Landed on main in two rounds and pushed (main @ `7a4ef81ff3af`).
+
+**Round 1 — lifecycle, data layer, visual baseline (3 commits)**
+
+- `dfed19f` — "server: project/terminal lifecycle": PATCH/open/DELETE with confirmedStop + `409 TERMINAL_ACTIVE`; metadata-only deletes that never touch files; per-ID authorization; Idempotency-Key on all operations; local directory browse (directories-only, realpath, accessible flags) + git probe endpoints; custom-directory terminal mode; terminal rename/font PATCH; stop/restart/delete with real tmux truth (kill-session verified via list-sessions); preferences GET/PATCH with version conflict (`409 VERSION_CONFLICT`); boot reconcile probing desired state against real tmux sessions — verified by a 3-cycle restart test (running → stopped).
+- `4068f4f` — "web core": router with auth guards; typed TanStack Query hook layer (202-Operation aware, invalidations); Zustand UI store; shared Icon/ModalShell/Menu/ConfirmDialog/toast components reproducing the reference mechanics.
+- `9750435` — "visual": 20 committed state baseline PNGs at 1440×810 and 390×844 — 10 states × desktop/mobile (activity, artifact-preview, artifacts, landing, new-terminal, settings, wizard-connection, wizard-directory, wizard-name, workspace) — byte-identical re-captures, UPDATE_BASELINES-gated; production compare spec (RUN_VISUAL-gated); `tests/visual/KNOWN-DIFFERENCES.md` cataloguing intentional production-vs-reference deltas.
+
+**Round 2 — production surfaces (3 commits)**
+
+- `2224b83` — "landing/wizard/settings": real sessions page (whole-card open, search, rename/delete with the 409→stop-confirm retry); three-step wizard (local connection, real Browse + live git probe, basename default, no-double-submit; Remote SSH honestly disabled with an "arrives in G3" reason); autosaving settings dialog (no Done CTA; visual rollback; VERSION_CONFLICT re-sync); the temporary G1 harness removed; login redirects to `/`.
+- `84efa62` — "workspace": reference-fidelity 258px sidebar with real status-mapped cards; terminal pane header/footer (branch/UTF-8/xterm/font menu 10–22); new-terminal modal with exactly three directory modes (auto worktree disabled with no-repo/G3 reason) and only Default shell enabled (G3 reasons); lifecycle menus with reference confirm copy; mobile list↔focus flow with kbd-bar (Esc/Tab/Ctrl/Alt/arrows/Paste); additive TerminalPane inputHandle; full-stack e2e rewritten to drive the real UI.
+- `7a4ef81` — "integration fixes" — three real bugs found by the merged-state e2e, each fixed with a regression test:
+  - Menu same-click race (all menus affected) — fixed with an opening-timestamp guard.
+  - Zombie-writer server bug in `stream.ts` — the close watcher was registered before the async spawn, so a fast disconnect could miss the close; reordered with a regression test.
+  - Client policy fix: no blind reconnect on control-frame errors.
+  - Also: `WORKDECK_RATE_LIMIT_MAX` env override (default unchanged at 30/min); visual compare locator fix + ceiling ratio TIGHTENING.
+
+**Verification (integrate verify PASS, 83s)**
+
+- `pnpm install --frozen-lockfile`, `-r typecheck`, `lint`, `-r build`, `pnpm test` — shared **74/74**, database **16/16**, server **97/97**, web **109/109**.
+- `pnpm test:e2e` — **2/2**: (1) unauthenticated access → 401; (2) login → wizard → workspace → terminal → echo → resize → font 16 persisted across reload → reload-reattach → confirmed Stop/Restart/Delete.
+- RUN_VISUAL compare — **2/2** (desktop + mobile): measured production-vs-reference diff **0.01–0.07 per state** against tightened ceilings 0.03–0.10; every ratio TIGHTENED from its starting value. The remaining deltas are exactly the catalogued intentional differences in `tests/visual/KNOWN-DIFFERENCES.md` — no demo label, real empty states, real filesystem, unseeded workspace.
+
+**Honest gaps / deferred — not claimed as done**
+
+- SSH connections, automatic worktrees, claude/opencode/custom launch runtimes → **G3** (rendered disabled with accessible reasons).
+- Activity bell and artifacts drawer → **G4/G4A** (disabled with reasons).
+- Web Push delivery → **G5** (preference stored only).
+- Full mobile keyboard/visualViewport handling → **G5** (basic kbd-bar only).
+- Cookie `Secure` flag → **G6** per decision D1.
+
+**Noted risks**
+
+- The 30/min rate-limit default can brush against dev StrictMode request patterns; `WORKDECK_RATE_LIMIT_MAX` override is documented, default kept for security.
+- Triple `GET /auth/session` per page load — minor redundancy, left for later.
+
+**Gate status after this round**
+
+- **G2 is COMPLETE**: SQLite CRUD, empty sessions, persisted selection, root/custom modes, lifecycle/reconciliation, preferences/font — with restart survival, 409 stop-confirm, rollback-on-conflict and the visual-fidelity comparison as exit evidence. No capabilities beyond G0–G2 are claimed.
+- G3 (SSH and Git/worktrees) is the active next gate; G3–G6/G4A remain not started.

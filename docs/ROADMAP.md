@@ -59,12 +59,16 @@ implementation has progressed and does not modify any exit evidence.
   - Verified: integrate verify PASS 47s — typecheck 5 packages, lint, build, vitest 74/74 + 16/16 + 65/65 + 13/13, and e2e 2/2 against real servers, real browser and real tmux, including a full reload + reattach proving process survival; unauthenticated REST access rejected.
   - Known coverage gaps, tracked as G2+ follow-ups (not claimed as done): both-widths resize comparison (arrives with G2 visual-baseline work); Ctrl-C/Tab and native TUI colors (G3/G4 runtime launches); cookie `Secure` flag (G6 HTTPS per D1); terminal modes beyond root+shell (auto/custom modes and claude/opencode/custom runtimes arrive G3).
   - Details, commands and outcomes in docs/WORKLOG.md.
-- **G2 — Project and terminal lifecycle: NOT STARTED — active next gate.**
-- **G3 — SSH and Git/worktrees: not started.**
+- **G2 — Project and terminal lifecycle: COMPLETE** (round 1 `dfed19f`, `4068f4f`, `9750435`; round 2 `2224b83`, `84efa62`, `7a4ef81`; main @ `7a4ef81ff3af`).
+  - SQLite CRUD with rollback-on-conflict, empty sessions, persisted selection, root/custom directory modes, real tmux-truth lifecycle (409 stop-confirm, kill verified via list-sessions, boot reconcile with 3-cycle restart test), preferences/font autosave with 409 VERSION_CONFLICT re-sync, and the production UI on the reference 258px sidebar mechanics.
+  - Verified: integrate verify PASS 83s — typecheck, lint, build, vitest 74/74 + 16/16 + 97/97 + 109/109; e2e 2/2 driving the real UI (unauthenticated 401; login → wizard → workspace → terminal → echo → resize → font persisted → reload-reattach → confirmed Stop/Restart/Delete); RUN_VISUAL compare 2/2 at 1440×810 and 390×844 with measured diffs 0.01–0.07 against tightened ceilings 0.03–0.10, remaining deltas exactly the catalogued intentional differences (tests/visual/KNOWN-DIFFERENCES.md).
+  - Known gaps, tracked as G3+ follow-ups (not claimed as done): SSH connections, automatic worktrees, claude/opencode/custom runtimes → G3; activity bell and artifacts drawer → G4/G4A; Web Push delivery → G5 (preference stored only); full mobile keyboard handling → G5; cookie `Secure` flag → G6 per D1. Noted risks: 30/min rate-limit default vs dev StrictMode patterns (`WORKDECK_RATE_LIMIT_MAX` override documented); triple session-check per page load (minor, deferred).
+  - Details, commands and outcomes in docs/WORKLOG.md.
+- **G3 — SSH and Git/worktrees: NOT STARTED — active next gate.** (Scope per the gate table: remote SSH connection/challenges, directory browser/probes, branch search, grouped sibling worktrees, reuse/validation.)
 - **G4 — Activity/runtime integration: not started.**
 - **G4A — Artifacts: not started.**
 - **G5 — Mobile/PWA/notifications: not started.**
 - **G6 — Deploy/reliability: not started.**
 
-Nothing beyond G0 and G1 has been implemented or verified; no capability listed in
-G2–G6/G4A exists in production code yet, and no untested capability is claimed.
+Nothing beyond G0–G2 has been implemented or verified; no capability listed in
+G3–G6/G4A exists in production code yet, and no untested capability is claimed.

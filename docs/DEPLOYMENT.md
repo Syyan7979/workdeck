@@ -28,7 +28,7 @@ sudo $EDITOR /etc/workdeck/workdeck.env      # set WORKDECK_SESSION_SECRET on th
 sudo chown root:workdeck /etc/workdeck/workdeck.env && sudo chmod 0640 /etc/workdeck/workdeck.env
 ```
 
-Values (see `.env.example` for the full list): `WORKDECK_BIND=127.0.0.1`, `WORKDECK_PORT=8787`, `WORKDECK_DATA_DIR=/var/lib/workdeck` (system) or a private dir under `$HOME` (user unit), `WORKDECK_LOG_LEVEL=info`. The session secret lives only in this file; never in the repo, docs, or logs.
+Values (see `.env.example` for the full list): `WORKDECK_BIND=127.0.0.1`, `WORKDECK_PORT=8787`, `WORKDECK_DATA_DIR=/var/lib/workdeck` (system) or a private dir under `$HOME` (user unit), `WORKDECK_LOG_LEVEL=info`. The session secret lives only in this file; never in the repo, docs, or logs. For the tailnet HTTPS front you additionally set `WORKDECK_TRUST_PROXY`, `WORKDECK_COOKIE_SECURE` and `WORKDECK_SHUTDOWN_TIMEOUT_MS` — exact values and rationale in §5; unset they keep the local-safe plain-HTTP loopback defaults.
 
 ## 3. systemd — system unit (recommended; hardened)
 
@@ -47,10 +47,11 @@ ss -ltnp | grep 8787              # must show 127.0.0.1:8787 only, never 0.0.0.0
 
 ### Graceful stop/restart — truthful expectations
 
-- The Node service currently has **no in-process SIGTERM handler** (nothing in `apps/server/src/index.ts` catches signals). `systemctl stop|restart workdeck` sends SIGTERM (plus SIGCONT) to the main process; Node's default SIGTERM disposition terminates it immediately. Nothing drains in-flight requests; WSS terminal streams drop. This is the honest state at G6.
-- A stop-initiated SIGTERM is a **clean exit** for systemd: `Restart=on-failure` does **not** restart it. `systemctl stop` leaves the service down.
+- The Node service **registers an in-process graceful-shutdown handler**: `apps/server/src/index.ts` calls `registerGracefulShutdown(app)`, covered by `apps/server/src/shutdown.test.ts`. `systemctl stop|restart workdeck` sends SIGTERM (plus SIGCONT) to the main process (`KillMode=mixed`); the handler runs `app.close()`, which drains the registered onClose hooks in registration order — SQLite database close, tmux manager disposal, connection-draft disposal — so the database, PTYs and tmux sockets are not torn down mid-write. In-flight WSS terminal streams are closed by the drain instead of being killed abruptly.
+- The drain is **bounded** by `WORKDECK_SHUTDOWN_TIMEOUT_MS`: default 10s, capped at 60s (non-positive or invalid values fall back to the default). A clean drain exits **0**; a hook failure, or a hook that hangs past the bound, exits **1** — a truthful failure exit, never a hung stop. The default 10s sits below the unit's `TimeoutStopSec=25`, so the in-process bound always fires first. If you raise `WORKDECK_SHUTDOWN_TIMEOUT_MS` above ~20s, raise `TimeoutStopSec` above it too (e.g. a 60s bound → `TimeoutStopSec=70`), or systemd SIGKILLs the cgroup first and the in-process bound never gets to run.
+- A stop-initiated SIGTERM that drains cleanly is a **clean exit (0)** for systemd: `Restart=on-failure` does **not** restart it. `systemctl stop` leaves the service down.
 - A crash (non-zero exit, SIGSEGV, OOM) is **not** clean: the unit restarts after `RestartSec=5`, at most `StartLimitBurst=5` per `StartLimitIntervalSec=60`. If it keeps crashing, `systemctl status workdeck` and `journalctl -u workdeck -e` tell the truth; do not paper over a crash-loop with `Restart=always`.
-- `TimeoutStopSec=25` bounds how long systemd waits after SIGTERM before SIGKILL to the whole cgroup. tmux servers spawned by node-pty may take the SIGKILL with the cgroup; see the reboot/tmux reconciliation section below — Workdeck never assumes tmux survived.
+- `TimeoutStopSec=25` is the systemd backstop: it bounds how long systemd waits after SIGTERM before SIGKILL to the whole cgroup, and only bites if the process somehow outlives its own in-process bound. tmux servers spawned by node-pty may take that SIGKILL with the cgroup; see the reboot/tmux reconciliation section below — Workdeck never assumes tmux survived.
 
 ### Scheduled backups
 
@@ -97,6 +98,34 @@ Serve proxies the whole origin (API, WSS at `/terminal-stream`, SSE), manages th
 
 In both cases: `ss -ltnp` must show Node on loopback only; the proxy is the sole TLS endpoint.
 
+### Behind TLS: proxy-aware application settings (both options)
+
+TLS at the proxy is not enough on its own. The Node service must be told it sits behind a trusted TLS-terminating proxy, or a tailnet HTTPS deployment misbehaves in two visible ways:
+
+1. The activity SSE stream (`/api/v1/events`) returns **403 `Same-origin event stream required.`** — the browser sends `Origin: https://<tailnet-host>`, but without proxy trust the forwarded proto/host headers are ignored and only the direct `Host` header (`127.0.0.1:8787`) can match.
+2. The session/CSRF cookies are emitted **without** the `Secure` attribute.
+
+Both behaviors are covered by the repo suite (`apps/server/src/proxy-security.test.ts`, `apps/server/src/shutdown.test.ts`); the live tailnet verification belongs to the devbox acceptance run (§10). Operator steps: add the three variables to the EnvironmentFile (`/etc/workdeck/workdeck.env`, template `deploy/systemd/workdeck.env.example`), then restart the service:
+
+```bash
+sudo $EDITOR /etc/workdeck/workdeck.env        # add the three lines below
+sudo systemctl restart workdeck
+```
+
+Example values for a same-host proxy (both Option A and Option B):
+
+```bash
+WORKDECK_TRUST_PROXY=127.0.0.1
+WORKDECK_COOKIE_SECURE=true
+WORKDECK_SHUTDOWN_TIMEOUT_MS=10000
+```
+
+- **`WORKDECK_TRUST_PROXY`** — who may speak `X-Forwarded-For`/`X-Forwarded-Proto`/`X-Forwarded-Host` into `request.ip`/`protocol`/`host`. Prefer the reverse proxy's address exactly as Node sees it: both Tailscale Serve and the Caddy sample proxy from the same host, so the direct peer is loopback — `127.0.0.1`. If the proxy runs on a different tailnet node, use that node's tailscale IP (e.g. `WORKDECK_TRUST_PROXY=100.101.102.103`) or the tailnet CGNAT range (`WORKDECK_TRUST_PROXY=100.64.0.0/10`). Any non-empty value other than `true`/`1` is a comma-separated IP/CIDR trust list, so spoofed forwarded headers from every other peer stay ignored and per-IP rate limits keep working. `WORKDECK_TRUST_PROXY=true` trusts **every** peer's forwarded headers — only safe when the port is reachable solely through the proxy (a loopback bind with a same-host proxy is exactly that case); the explicit address is still the better setting. Unset/`false`/`0` keeps the local-safe default — forwarded headers ignored, which is correct for plain-HTTP loopback use and wrong behind TLS.
+- **`WORKDECK_COOKIE_SECURE`** — sets `Secure` on the session cookie, the CSRF cookie and the logout clear-cookie, so the browser only carries them over the TLS front. `true` (also `1`/`yes`/`on`) or the public origin itself (e.g. `WORKDECK_COOKIE_SECURE=https://workdeck.tail.ts.net`) enables it. Leave unset only for plain-HTTP loopback logins — browsers drop `Secure` cookies over http, so enabling it without TLS breaks login.
+- **`WORKDECK_SHUTDOWN_TIMEOUT_MS`** — bound on the graceful-shutdown drain (§3): default `10000`, capped at `60000`; non-positive or invalid values fall back to the default. Keep it below the unit's `TimeoutStopSec`; §3 explains the pairing.
+
+Browser verification (acceptance run — not yet executed on the devbox): log in over `https://<tailnet-host>`, open the project activity feed — the `/api/v1/events` request must stream (network tab: no 403), and the session cookie must show the `Secure` attribute. The Caddy sample preserves the public `Host` and sends `X-Forwarded-Proto: https`, which is exactly what the SSE check accepts. If SSE still 403s behind Serve, compare what Serve delivers (`Host` vs `X-Forwarded-Host`) with the Caddy sample and record the finding in `docs/WORKLOG.md`; do not loosen the origin check to work around a proxy that hides the public host.
+
 ## 6. Backup and restore operations
 
 Scripts: `scripts/backup-workdeck.mjs`, `scripts/restore-workdeck.mjs` (also exposed as `pnpm backup` / `pnpm restore`, pass args after `--`). Both use the SQLite online backup API through `@workdeck/database` (better-sqlite3 13.2.0 `.backup()`): the server keeps running, and `-wal`/`-shm` files are never copied manually.
@@ -142,6 +171,7 @@ These reconciliation expectations are exercised in the repo suite (`apps/server`
 | --- | --- | --- |
 | Unit crash-looping (`NRestarts` climbing) | `journalctl -u workdeck -e` | Read the real error; fix root cause. Do not switch to `Restart=always`. |
 | Service up, proxy 502 | `curl -fsS http://127.0.0.1:8787/` on the host | If loopback ok, fix `tailscale serve status` / Caddy; if not, journalctl. |
+| SSE 403 `Same-origin event stream required.` behind tailnet HTTPS | EnvironmentFile: is `WORKDECK_TRUST_PROXY` set to the proxy address? | Set it (plus `WORKDECK_COOKIE_SECURE=true`), restart — see §5; if it persists the proxy hides the public host. |
 | PTY errors (`openpty` failed) right after install | `journalctl -u workdeck -e`, sandbox note in the unit file | Relax the one blocking directive (`SystemCallFilter` first), record in docs/WORKLOG.md. |
 | Backup timer never fired | `systemctl list-timers workdeck-backup.timer` | `Persistent=true` catches missed runs; check the unit's journal for script errors. |
 | Restore refused | stderr message | It tells the truth: missing sidecar (`--skip-checksum`), existing target (`--replace`, service stopped first), or a corrupt backup (take an older one). |
@@ -152,4 +182,4 @@ These reconciliation expectations are exercised in the repo suite (`apps/server`
 
 Verified by automated tests (run with `pnpm -r test`, ops subset `node --test scripts/`): online backup under an open WAL connection, single-file clean output, sidecar checksum correctness, restore → migrations/integrity, stale `-wal`/`-shm` cleanup, in-place refusal, tampered-checksum and corrupt-backup rejection, `--dry-run`, static validation of every unit/proxy file above.
 
-Pending the devbox acceptance run (do them in order, record in docs/WORKLOG.md): fresh-host install of the system unit, PTY allocation under the sandbox, `tailscale serve` browser check (login, terminal streaming over WSS, SSE activity), user-unit variant, host reboot drill, backup timer firing, and a full stop → restore → start drill against the real data directory.
+Pending the devbox acceptance run (do them in order, record in docs/WORKLOG.md): fresh-host install of the system unit, PTY allocation under the sandbox, `tailscale serve` browser check (login over HTTPS with a `Secure` cookie, terminal streaming over WSS, SSE activity without the §5 403), user-unit variant, host reboot drill, backup timer firing, and a full stop → restore → start drill against the real data directory.

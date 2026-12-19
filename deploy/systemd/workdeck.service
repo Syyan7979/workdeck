@@ -33,11 +33,18 @@ WorkingDirectory=/opt/workdeck
 EnvironmentFile=/etc/workdeck/workdeck.env
 ExecStart=/usr/bin/node apps/server/dist/index.js
 
-# Lifecycle: SIGTERM goes to the main process only. The service currently
-# has NO in-process SIGTERM handler, so shutdown is immediate; a
-# systemctl-stop SIGTERM counts as a clean exit and Restart=on-failure does
-# NOT restart it. Crashes (non-zero exit, unclean signals) restart after 5s.
-# TimeoutStopSec bounds the wait before SIGKILL to the whole cgroup.
+# Lifecycle: SIGTERM (KillSignal) and SIGINT are handled in-process —
+# apps/server/src/index.ts registers registerGracefulShutdown(app), so a
+# stop request runs app.close(): the onClose hooks drain in registration
+# order (SQLite close, tmux manager disposal, connection-draft disposal),
+# bounded by WORKDECK_SHUTDOWN_TIMEOUT_MS (default 10s, capped at 60s;
+# covered by apps/server/src/shutdown.test.ts). A clean drain exits 0 — a
+# systemctl-stop SIGTERM is a clean exit and Restart=on-failure does NOT
+# restart it; a hook failure or a drain that hangs past its bound exits 1
+# truthfully. Crashes (non-zero exit, unclean signals) restart after 5s.
+# Keep TimeoutStopSec ABOVE the WORKDECK_SHUTDOWN_TIMEOUT_MS bound (25s vs
+# the 10s default): if the bound is raised, raise TimeoutStopSec too, or
+# systemd SIGKILLs the whole cgroup before the in-process bound can fire.
 KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=25

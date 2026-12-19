@@ -33,7 +33,7 @@ Pass criteria: exit 0 with `[4/4] restore complete`; the migrations report shows
 ## Real recovery (service down or data lost)
 
 ```bash
-sudo systemctl stop workdeck
+sudo systemctl stop workdeck                 # drains gracefully (SQLite/tmux/draft hooks, bounded by WORKDECK_SHUTDOWN_TIMEOUT_MS — see DEPLOYMENT.md §3), then is down
 BACKUP=/var/lib/workdeck/backups/<file>.sqlite
 sha256sum -c "$BACKUP.sha256"                 # 1. confirm the backup itself
 node scripts/restore-workdeck.mjs --backup "$BACKUP" \

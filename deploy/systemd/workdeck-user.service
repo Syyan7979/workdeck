@@ -25,8 +25,11 @@ WorkingDirectory=%h/workdeck
 EnvironmentFile=%h/.config/workdeck/workdeck.env
 ExecStart=/usr/bin/node apps/server/dist/index.js
 
-# Same lifecycle contract as the system unit: stop-initiated SIGTERM is a
-# clean exit (no restart); crashes restart after 5s.
+# Same lifecycle contract as the system unit: SIGTERM/SIGINT drain
+# in-process (registerGracefulShutdown → app.close(), bounded by
+# WORKDECK_SHUTDOWN_TIMEOUT_MS, default 10s/cap 60s); a clean drain exits 0
+# so a stop is a clean exit (no restart), crashes restart after 5s.
+# Keep TimeoutStopSec above the WORKDECK_SHUTDOWN_TIMEOUT_MS bound.
 KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=25

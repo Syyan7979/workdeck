@@ -188,6 +188,38 @@ async function handleConnection(
     }
   }
 
+  // Watch the socket from the very start of the (async) setup below: a
+  // client that vanishes mid-setup — a browser reload landing inside
+  // ensureSession/pty spawn — must still reap this connection. The close
+  // listener used to be attached only after setup completed, so such a
+  // disconnect was missed entirely and left a zombie writer registered in
+  // the map forever, rejecting every later attach with WRITER_CONFLICT.
+  const conn: TerminalConnection = {
+    socket,
+    projectId: record.projectId,
+    terminalId: record.terminalId,
+    isWriter: wantsWriter,
+    closed: false,
+    observerWarned: false,
+  };
+  let pty: IPty | null = null;
+  socket.on('close', () => {
+    conn.closed = true;
+    if (writers.get(key) === conn) {
+      writers.delete(key);
+    }
+    // Disconnect detaches only — the pty attachment process is killed, the
+    // tmux session keeps running for the next attach.
+    try {
+      pty?.kill();
+    } catch {
+      // already gone
+    }
+  });
+  socket.on('error', () => {
+    // ws emits 'error' then 'close'; cleanup happens in the close handler.
+  });
+
   // Lazy session creation is the agreed seam with the terminal CRUD task:
   // attaching is what guarantees the tmux session exists (idempotently).
   try {
@@ -209,10 +241,13 @@ async function handleConnection(
     }
     return;
   }
+  // The socket may have died while ensureSession was running.
+  if (conn.closed) {
+    return;
+  }
 
   // The attachment process only; the tmux session lives in the project's
   // tmux server and outlives this connection.
-  let pty: IPty;
   try {
     pty = spawn('tmux', manager.attachArgs(record.projectId, record.terminalId), {
       name: 'xterm-256color',
@@ -225,30 +260,32 @@ async function handleConnection(
     socket.close(1011, 'failed to attach to tmux session');
     return;
   }
-
-  const conn: TerminalConnection = {
-    socket,
-    projectId: record.projectId,
-    terminalId: record.terminalId,
-    isWriter: wantsWriter,
-    closed: false,
-    observerWarned: false,
-  };
-  if (wantsWriter) writers.set(key, conn);
-
-  const cleanupWriter = (): void => {
-    if (writers.get(key) === conn) writers.delete(key);
-  };
+  if (conn.closed) {
+    // Died mid-spawn: the close handler ran before `pty` existed, so the
+    // just-spawned attachment process needs the explicit kill here.
+    try {
+      pty.kill();
+    } catch {
+      // already gone
+    }
+    return;
+  }
+  if (wantsWriter) {
+    writers.set(key, conn);
+  }
 
   // Raw VT output → binary WS frames, with a per-connection pending-output
   // cap: a stalled consumer never exhausts backend memory.
-  pty.onData((chunk: string) => {
+  const attached: IPty = pty;
+  attached.onData((chunk: string) => {
     if (conn.closed || socket.readyState !== WS_OPEN) return;
     if (socket.bufferedAmount >= MAX_PENDING_OUTPUT_BYTES) {
       conn.closed = true;
-      cleanupWriter();
+      if (writers.get(key) === conn) {
+        writers.delete(key);
+      }
       try {
-        pty.kill();
+        attached.kill();
       } catch {
         // already gone
       }
@@ -258,10 +295,12 @@ async function handleConnection(
     socket.send(Buffer.from(chunk, 'utf8'), { binary: true });
   });
 
-  pty.onExit(() => {
+  attached.onExit(() => {
     if (conn.closed) return;
     conn.closed = true;
-    cleanupWriter();
+    if (writers.get(key) === conn) {
+      writers.delete(key);
+    }
     if (socket.readyState === WS_OPEN) socket.close(1011, 'tmux attachment ended');
   });
 
@@ -283,7 +322,7 @@ async function handleConnection(
         }
         return;
       }
-      pty.write(input);
+      attached.write(input);
       return;
     }
 
@@ -304,7 +343,7 @@ async function handleConnection(
         // Already attached; a repeat attach is ignored.
         return;
       case 'resize':
-        pty.resize(frame.cols, frame.rows);
+        attached.resize(frame.cols, frame.rows);
         return;
       case 'ping':
         sendText(socket, { type: 'pong' });
@@ -313,22 +352,6 @@ async function handleConnection(
         socket.close(1000, 'detach');
         return;
     }
-  });
-
-  socket.on('close', () => {
-    conn.closed = true;
-    cleanupWriter();
-    // Disconnect detaches only — the pty attachment process is killed, the
-    // tmux session keeps running for the next attach.
-    try {
-      pty.kill();
-    } catch {
-      // already gone
-    }
-  });
-
-  socket.on('error', () => {
-    // ws emits 'error' then 'close'; cleanup happens in the close handler.
   });
 
   sendText(socket, {

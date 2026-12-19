@@ -94,3 +94,35 @@ it('does not close when a menu item is clicked', () => {
   });
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it('does not close on the click that opened it (same-event listener race)', async () => {
+  // Regression (browser-observed in the e2e run): React 19 flushes the
+  // discrete open update and this component's document-listener attach
+  // before the opening click finishes propagating to document, so the
+  // opening click itself reaches the outside-close listener and would
+  // instantly close the menu it just opened. The guard ignores clicks
+  // whose timeStamp predates the attach.
+  //
+  // jsdom diverges from the spec here: it stamps events with epoch
+  // Date.now() at construction instead of a DOMHighResTimeStamp on
+  // performance.now()'s clock. Model the browser value explicitly: the
+  // stamp below is taken BEFORE the fresh mount, so it predates the
+  // listener attach exactly like the real opening click.
+  const openingClick = new MouseEvent('click', { bubbles: true });
+  Object.defineProperty(openingClick, 'timeStamp', { value: performance.now() });
+  await act(async () => {
+    root?.unmount();
+  });
+  container?.remove();
+  renderMenu({ left: 1000, top: 700, right: 1040, bottom: 720 });
+  act(() => {
+    document.dispatchEvent(openingClick);
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // A later, genuinely outside click still closes.
+  act(() => {
+    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});

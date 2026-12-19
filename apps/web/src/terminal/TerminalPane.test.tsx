@@ -385,6 +385,34 @@ it('surfaces server error control frames as a visible error', async () => {
   expect(container.textContent).toContain('Transport gone.');
 });
 
+it('does not blind-retry after a server error frame (policy failures are terminal)', async () => {
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+
+  // A policy rejection (e.g. a live writer conflict) arrives as an error
+  // control frame; the server then closes with an abnormal code. Blindly
+  // reconnecting would death-loop ticket requests against the same
+  // rejection (observed in the e2e: reconnect spam until the REST rate
+  // limit 429'd the whole pane).
+  await act(async () => {
+    ws.message(JSON.stringify({ type: 'error', code: 'WRITER_CONFLICT', message: 'another writer is attached' }));
+  });
+  expect(paneStatus()).toBe('error');
+
+  await act(async () => {
+    ws.abnormalClose();
+  });
+  expect(paneStatus()).toBe('error'); // NOT 'reconnecting'
+
+  // Well past every reconnect backoff: no fresh ticket, no new socket.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(FakeWebSocketClass.instances.length).toBe(1);
+});
+
 it('exposes the imperative send path through inputHandle and clears it on dispose', async () => {
   const handle: { current: { send: (data: string) => void } | null } = { current: null };
   container = document.createElement('div');

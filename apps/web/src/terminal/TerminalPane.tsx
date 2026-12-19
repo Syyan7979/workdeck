@@ -96,6 +96,7 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
     let attempt = 0;
     let revokedWriter = false;
     let reattached = false;
+    let terminalFailed = false;
     let lastCols = term.cols;
     let lastRows = term.rows;
 
@@ -208,6 +209,10 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
                 setRevoked(true);
                 break;
               case 'error':
+                // Policy failures (writer conflict, invalid ticket, …) are
+                // terminal for this connection: surfaced below and never
+                // blind-retried, matching the ApiError handling in attach().
+                terminalFailed = true;
                 setStatus('error');
                 setErrorMessage(parsed.data.message);
                 break;
@@ -226,6 +231,9 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
           }
           socket = null;
           stopPing();
+          if (terminalFailed) {
+            return; // the server already explained this close: no blind retry
+          }
           if (event.code === 1000 || event.code === 1001) {
             return; // intentional close; stop/restart is REST, never inferred
           }

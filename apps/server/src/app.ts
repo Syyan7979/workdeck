@@ -36,7 +36,7 @@ export interface CreateAppOptions {
   sessionSecret?: string;
   /** First-run bootstrap password; defaults to WORKDECK_INITIAL_PASSWORD. */
   initialPassword?: string;
-  /** Global per-IP rate limit per minute; defaults to 30 (production). */
+  /** Global per-IP rate limit per minute; defaults to 30 (production) or WORKDECK_RATE_LIMIT_MAX. */
   rateLimitMax?: number;
   /** Workdeck data dir (tmux.conf); defaults to WORKDECK_DATA_DIR (./data). */
   dataDir?: string;

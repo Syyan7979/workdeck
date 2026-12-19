@@ -24,12 +24,12 @@
  * reference's dialog/aria semantics. If integration renames copy or
  * semantics, update the selectors here — never the reference.
  *
- * Production↔reference comparison policy: maxDiffPixelRatio is generous
- * per state, tuned to catch structural/token drift (layout, chrome,
- * colors, type), not font-raster noise or the legitimate data
- * differences catalogued in tests/visual/KNOWN-DIFFERENCES.md. The
- * ratios below are honest starting values; they are expected to be
- * re-tuned at integration against the real production screens.
+ * Production↔reference comparison policy: maxDiffPixelRatio is tuned per
+ * state against the real production screens at integration (measured
+ * with Playwright's reported ratios, ceiling ≈2× measured) to catch
+ * structural/token drift (layout, chrome, colors, type), not font-raster
+ * noise or the legitimate data differences catalogued in
+ * tests/visual/KNOWN-DIFFERENCES.md.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -246,16 +246,19 @@ test.describe.serial('production visual comparison vs reference baselines', () =
     // fixture cards; the comparison is layout/chrome/token fidelity of
     // the topbar, heading, search and New session CTA against the seeded
     // reference landing (the whole card region is legitimately absent —
-    // see KNOWN-DIFFERENCES.md, hence the generous ratio).
+    // see KNOWN-DIFFERENCES.md). Measured diff ≤0.01 (demo label removed
+    // + card region swapped for the approved empty state); 0.03 is the
+    // tuned honest ceiling.
     await settle(page);
-    await expectReferenceMatch(page, 'landing', view, 0.2);
+    await expectReferenceMatch(page, 'landing', view, 0.03);
 
     // ---- wizard-connection: step 1 at rest (Local machine default).
     await page.getByRole('button', { name: 'New session' }).click();
     await expect(page.getByRole('dialog', { name: 'New session' })).toBeVisible();
     await expect(page.getByText('Where will this session run?')).toBeVisible();
     await settle(page);
-    await expectReferenceMatch(page, 'wizard-connection', view, 0.12);
+    // Measured diff ≤0.01 (mock demo notices absent, backdrop differs).
+    await expectReferenceMatch(page, 'wizard-connection', view, 0.03);
 
     // ---- wizard-directory: the real directory browser open over a real
     // temp directory (reference lists its fictional example filesystem —
@@ -267,7 +270,9 @@ test.describe.serial('production visual comparison vs reference baselines', () =
     await page.getByRole('button', { name: 'Browse' }).click();
     await expect(page.getByRole('button', { name: 'Select directory' })).toBeVisible();
     await settle(page);
-    await expectReferenceMatch(page, 'wizard-directory', view, 0.12);
+    // Measured diff 0.03 desktop / 0.05 mobile (real filesystem listing in
+    // place of the fictional one).
+    await expectReferenceMatch(page, 'wizard-directory', view, 0.07);
 
     // ---- Complete the wizard: a real empty session.
     await page.getByRole('button', { name: 'Select directory' }).click();
@@ -280,11 +285,16 @@ test.describe.serial('production visual comparison vs reference baselines', () =
     // yet") against the reference workspace with its seeded Props
     // terminal. Desktop shows the empty-workspace pane; mobile shows the
     // empty terminal list while the reference baseline is the focused
-    // terminal screen — the largest legitimate diff, hence the most
-    // generous ratios.
-    await expect(page.getByText('No terminals yet')).toBeVisible({ timeout: 30_000 });
+    // terminal screen — the largest legitimate diff.
+    await expect(page.locator('.empty-workspace h2')).toHaveText('No terminals yet', {
+      timeout: 30_000,
+    });
     await settle(page);
-    await expectReferenceMatch(page, 'workspace', view, view === 'mobile' ? 0.4 : 0.3);
+    // Measured diff 0.03 desktop / 0.07 mobile (seeded sidebar + Props
+    // terminal vs the approved empty state); 0.10 is the tuned ceiling —
+    // it still catches chrome drift (a missing 258px sidebar alone would
+    // move ~0.17 of all pixels).
+    await expectReferenceMatch(page, 'workspace', view, 0.1);
 
     // ---- settings: same modal chrome (Sound/Push switches, no Done CTA);
     // only the dimmed backdrop differs (empty vs seeded workspace).
@@ -293,6 +303,7 @@ test.describe.serial('production visual comparison vs reference baselines', () =
     await expect(page.getByText('Sound alerts')).toBeVisible();
     await expect(page.getByText('Push notifications')).toBeVisible();
     await settle(page);
-    await expectReferenceMatch(page, 'settings', view, 0.12);
+    // Measured diff ≤0.02 (dimmed backdrop content only).
+    await expectReferenceMatch(page, 'settings', view, 0.04);
   });
 });

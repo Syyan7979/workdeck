@@ -478,4 +478,26 @@ describe('/terminal-stream', () => {
 
     expect(await listSessionsDirect()).toEqual([tmuxSessionName(terminalId)]);
   }, 30_000);
+
+  it('reaps a writer that vanishes mid-setup (no zombie WRITER_CONFLICT)', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+
+    // The browser-reload case: abrupt teardown with NO graceful close
+    // frame, landing while the server is still inside its async attach
+    // setup (ensureSession spawning the project's tmux server). The close
+    // listener must already be watching, or this connection registers a
+    // zombie writer that rejects every later attach with 1008.
+    const vanished = await attachWith(await issueTicket(terminalId));
+    vanished.socket.terminate();
+
+    // The abandoned setup still finishes creating the session — the exact
+    // moment a late-registered zombie would enter the writer map.
+    await waitUntil(async () => (await hasSessionDirect(terminalId)) === true, 10_000);
+
+    // A brand-new writer must NOT be answered with WRITER_CONFLICT.
+    const next = await attachWith(await issueTicket(terminalId));
+    await readyWriter(next);
+    sendBinary(next, 'echo wd-after-abrupt\n');
+    await waitUntil(() => next.output().includes('wd-after-abrupt'));
+  }, 30_000);
 });

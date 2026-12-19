@@ -59,7 +59,20 @@ export default function Menu({ anchorRect, onClose, 'aria-label': ariaLabel, chi
   }, [anchorRect]);
 
   useEffect(() => {
+    // The reference closes the menu on an outside click — but the click
+    // that OPENED the menu must not close it again. React 19 flushes the
+    // discrete open update together with this effect's listener attach
+    // before that same click finishes propagating to document, so the
+    // opening click would otherwise land here and instantly close the
+    // menu (browser-observed: menu added, removed ~10ms later by the very
+    // click that opened it). The opening click's timeStamp always
+    // predates the listener attach; every later click is genuinely
+    // outside and must close.
+    const openedAt = performance.now();
     const onPointerDown = (event: MouseEvent) => {
+      if (event.timeStamp <= openedAt) {
+        return;
+      }
       if (menuRef.current !== null && !menuRef.current.contains(event.target as Node)) {
         onClose();
       }

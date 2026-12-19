@@ -122,6 +122,13 @@ test.describe.serial('G1+G2 terminal full stack', () => {
         WORKDECK_DB_PATH: path.join(dataDir, 'workdeck.sqlite'),
         WORKDECK_SESSION_SECRET: 'test-secret',
         WORKDECK_INITIAL_PASSWORD: password,
+        // The scripted acceptance flow drives the UI at superhuman speed:
+        // its legitimate request pattern (wizard probes + StrictMode-doubled
+        // dev fetches + reconnect tickets) is ~3× what any human issues in
+        // a minute, so it needs the deploy/test ceiling override. The
+        // product default (30/min) is unchanged; integration tests use the
+        // same knob via createApp({ rateLimitMax }).
+        WORKDECK_RATE_LIMIT_MAX: '300',
         WORKDECK_LOG_LEVEL: 'warn',
       },
       stdio: ['ignore', 'pipe', 'pipe'],

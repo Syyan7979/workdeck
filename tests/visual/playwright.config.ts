@@ -13,6 +13,13 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],
+  // compare.spec.ts asserts with expect(page).toHaveScreenshot(name); this
+  // template resolves that name against the committed reference baselines:
+  // {arg} is the assertion's name argument ("reference-<state>-<view>"),
+  // so the immutable baseline PNGs in baseline/ are the comparison images.
+  // NEVER run --update-snapshots against this config: it would overwrite
+  // the immutable baselines in place.
+  snapshotPathTemplate: '{testDir}/baseline/{arg}{ext}',
   projects: [
     {
       name: 'desktop',

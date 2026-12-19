@@ -1,0 +1,5 @@
+# toHaveScreenshot failure artifacts are written next to the expected
+# image (the committed baselines) — keep them out of the tree.
+baseline/*-actual.png
+baseline/*-diff.png
+baseline/*-expected.png

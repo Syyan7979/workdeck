@@ -23,6 +23,9 @@ import {
   PreferencesPatchSchema,
   ProjectSchema,
   TerminalSchema,
+  type ArtifactRoot,
+  type ArtifactRootCreateBody,
+  type ArtifactRootPatchBody,
   type CreateProjectBody,
   type CreateTerminalBody,
   type Operation,
@@ -39,12 +42,17 @@ import {
   apiFetch,
   apiFetchBlobResponse,
   awaitOperation,
+  createArtifactRoot as createArtifactRootRequest,
   createTerminal as createTerminalRequest,
+  deleteArtifactRoot as deleteArtifactRootRequest,
   extractTerminal,
   fetchProjectDetail,
   fetchSession,
   filenameFromContentDisposition,
+  listArtifactRoots,
   listHosts,
+  patchArtifactRoot as patchArtifactRootRequest,
+  refreshArtifacts as refreshArtifactsRequest,
   saveBlobFile,
   type SessionResponse,
 } from './client';
@@ -187,6 +195,7 @@ export const artifactKeys = {
     [...artifactKeys.project(projectId), 'detail', artifactId] as const,
   preview: (projectId: string, artifactId: string) =>
     [...artifactKeys.project(projectId), 'preview', artifactId] as const,
+  roots: (projectId: string) => [...artifactKeys.project(projectId), 'roots'] as const,
 };
 
 function artifactListPath(
@@ -441,6 +450,78 @@ export function useDownloadArtifactsZip() {
       artifactIds: string[];
       fallbackFilename?: string;
     }) => downloadArtifactsZip(projectId, artifactIds, fallbackFilename),
+  });
+}
+
+export interface ArtifactRootCreateVars {
+  projectId: string;
+  body: ArtifactRootCreateBody;
+}
+
+export interface ArtifactRootPatchVars {
+  projectId: string;
+  rootId: string;
+  body: ArtifactRootPatchBody;
+}
+
+export function useArtifactRoots(projectId: string | null) {
+  return useQuery({
+    queryKey: artifactKeys.roots(projectId ?? ''),
+    queryFn: () => listArtifactRoots(projectId as string),
+    enabled: projectId !== null,
+  });
+}
+
+function invalidateArtifactRoots(
+  queryClient: ReturnType<typeof useQueryClient>,
+  projectId: string,
+): void {
+  void queryClient.invalidateQueries({ queryKey: artifactKeys.roots(projectId) });
+}
+
+export function useCreateArtifactRoot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, body }: ArtifactRootCreateVars) =>
+      createArtifactRootRequest(projectId, body),
+    onSuccess: (_root: ArtifactRoot, { projectId }: ArtifactRootCreateVars) => {
+      invalidateArtifactRoots(queryClient, projectId);
+    },
+  });
+}
+
+export function useUpdateArtifactRoot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, rootId, body }: ArtifactRootPatchVars) =>
+      patchArtifactRootRequest(projectId, rootId, body),
+    onSuccess: (_root: ArtifactRoot, { projectId }: ArtifactRootPatchVars) => {
+      invalidateArtifactRoots(queryClient, projectId);
+    },
+  });
+}
+
+export function useDeleteArtifactRoot() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, rootId }: { projectId: string; rootId: string }) =>
+      deleteArtifactRootRequest(projectId, rootId),
+    onSuccess: (_result: void, { projectId }: { projectId: string; rootId: string }) => {
+      invalidateArtifactRoots(queryClient, projectId);
+    },
+  });
+}
+
+export function useRefreshArtifacts() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ projectId, rootIds }: { projectId: string; rootIds?: string[] }) =>
+      refreshArtifactsRequest(projectId, rootIds),
+    onSuccess: (_operation: Operation, { projectId }: { projectId: string; rootIds?: string[] }) => {
+      invalidateArtifactRoots(queryClient, projectId);
+      void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+    },
   });
 }
 

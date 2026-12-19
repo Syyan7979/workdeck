@@ -19,6 +19,7 @@ import {
 import Icon, { type IconName } from '../../components/Icon';
 import { showToast } from '../../components/toast';
 import { useUiStore } from '../../store/ui';
+import ArtifactRootsDialog from './ArtifactRootsDialog';
 
 export interface ArtifactsDrawerProps {
   projectId: string;
@@ -80,6 +81,11 @@ export function artifactAttribution(artifact: ArtifactItem): string {
     return artifact.terminalName;
   }
   return artifact.terminalId === null ? 'Project' : 'Removed terminal';
+}
+
+/** Source label comes from the API field, never inferred from the path. */
+export function artifactSourceLabel(source: ArtifactItem['source']): string {
+  return source === 'discovered' ? 'Discovered' : 'Registered';
 }
 
 export function artifactTypeLabel(type: string): string {
@@ -176,6 +182,7 @@ export default function ArtifactsDrawer({
   onClose,
   onOpenTerminal,
 }: ArtifactsDrawerProps) {
+  const [rootsOpen, setRootsOpen] = useState(false);
   const view = useUiStore((state) => state.workspace.artifactView);
   const setArtifactScope = useUiStore((state) => state.setArtifactScope);
   const setArtifactType = useUiStore((state) => state.setArtifactType);
@@ -306,19 +313,38 @@ export default function ArtifactsDrawer({
     }
   }
 
+  const rootsDialog = rootsOpen ? (
+    <ArtifactRootsDialog
+      projectId={projectId}
+      terminals={terminals}
+      onClose={() => setRootsOpen(false)}
+    />
+  ) : null;
+
   const head = (
     <div className="artifact-head">
       <div className="row space">
         <h2>Artifacts</h2>
-        <button
-          type="button"
-          className="icon ghost"
-          aria-label="Close artifacts"
-          title="Close artifacts"
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
+        <div className="row">
+          <button
+            type="button"
+            className="icon ghost"
+            aria-label="Configure artifact roots"
+            title="Configure artifact roots"
+            onClick={() => setRootsOpen(true)}
+          >
+            <Icon name="folder" />
+          </button>
+          <button
+            type="button"
+            className="icon ghost"
+            aria-label="Close artifacts"
+            title="Close artifacts"
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
       </div>
       <div className="small">
         {projectName}
@@ -404,7 +430,8 @@ export default function ArtifactsDrawer({
     }
 
     return (
-      <aside className="artifact-panel" aria-label="Artifacts">
+      <>
+        <aside className="artifact-panel" aria-label="Artifacts">
         {head}
         <div className="artifact-preview">
           <div className="row">
@@ -421,7 +448,9 @@ export default function ArtifactsDrawer({
             <>
               <h3>{previewArtifact.name}</h3>
               <div className="small">
-                {artifactAttribution(previewArtifact)} · {formatArtifactBytes(previewArtifact.sizeBytes)}
+                {artifactAttribution(previewArtifact)} ·{' '}
+                {artifactSourceLabel(previewArtifact.source)} ·{' '}
+                {formatArtifactBytes(previewArtifact.sizeBytes)}
               </div>
               <div className="artifact-path mono">{previewArtifact.path}</div>
               <div className="artifact-preview-content">{previewMessage}</div>
@@ -452,7 +481,9 @@ export default function ArtifactsDrawer({
             </a>
           </div>
         ) : null}
-      </aside>
+        </aside>
+        {rootsDialog}
+      </>
     );
   }
 
@@ -490,8 +521,8 @@ export default function ArtifactsDrawer({
         >
           <span className="artifact-name">{artifact.name}</span>
           <span className="artifact-meta">
-            {artifactAttribution(artifact)} · {formatArtifactBytes(artifact.sizeBytes)} ·{' '}
-            {artifactAge(artifact.registeredAt)}
+            {artifactAttribution(artifact)} · {artifactSourceLabel(artifact.source)} ·{' '}
+            {formatArtifactBytes(artifact.sizeBytes)} · {artifactAge(artifact.registeredAt)}
           </span>
         </button>
         <a
@@ -508,6 +539,7 @@ export default function ArtifactsDrawer({
   }
 
   return (
+    <>
     <aside className="artifact-panel" aria-label="Artifacts">
       {head}
       <div className="artifact-tools">
@@ -587,5 +619,7 @@ export default function ArtifactsDrawer({
         </button>
       </div>
     </aside>
+    {rootsDialog}
+    </>
   );
 }

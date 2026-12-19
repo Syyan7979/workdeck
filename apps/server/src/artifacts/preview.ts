@@ -352,20 +352,48 @@ export interface ZipRangeReadOptions {
   signal?: AbortSignal;
 }
 
+export interface ZipPreviewReadOptions {
+  /** Overall deadline across all target metadata reads (EOCD, ZIP64, central). */
+  timeoutMs?: number;
+}
+
 /**
  * Read ZIP entry metadata from the central directory. Only the EOCD tail and
  * bounded central directory bytes are requested from the target; entry data
- * is never read or extracted. Entry count/directory size are capped and the
- * `truncated` flag reports when the bound was reached.
+ * is never read or extracted. Entry count, directory size and total read time
+ * are capped and the `truncated` flag reports when a bound was reached.
  */
 export async function readZipCentralDirectory(
   fileSize: number,
   readRange: (offset: number, length: number) => Promise<Buffer>,
+  options: ZipPreviewReadOptions = {},
 ): Promise<ZipPreviewResult> {
   if (fileSize < 22) unsupportedZip('This file is not a readable ZIP archive.');
+  const deadline = options.timeoutMs === undefined ? null : Date.now() + options.timeoutMs;
+  const boundedRead = async (offset: number, length: number): Promise<Buffer> => {
+    if (deadline === null) return readRange(offset, length);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      unsupportedZip('This archive metadata preview timed out.');
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        readRange(offset, length),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new AppError('ARTIFACT_PREVIEW_UNSUPPORTED', 'This archive metadata preview timed out.'));
+          }, remainingMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   const tailLength = Math.min(fileSize, ZIP_EOCD_TAIL_BYTES);
   const tailStart = fileSize - tailLength;
-  const tail = await readRange(tailStart, tailLength);
+  const tail = await boundedRead(tailStart, tailLength);
   if (tail.length < 22) unsupportedZip('This file is not a readable ZIP archive.');
 
   let eocdOffsetInTail = -1;
@@ -392,13 +420,15 @@ export async function readZipCentralDirectory(
   if (totalEntries === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
     const eocdAbsolute = tailStart + eocdOffsetInTail;
     if (eocdAbsolute < 20) unsupportedZip('This ZIP64 archive is malformed.');
-    const locator = await readRange(eocdAbsolute - 20, 20);
+    const locator = await boundedRead(eocdAbsolute - 20, 20);
     if (locator.length < 20 || locator.readUInt32LE(0) !== 0x07064b50) {
       unsupportedZip('This ZIP64 archive is missing its locator record.');
     }
     const zip64Offset = safeUInt64(locator, 8);
-    if (zip64Offset + 56 > fileSize) unsupportedZip('This ZIP64 archive is malformed.');
-    const record = await readRange(zip64Offset, 56);
+    if (zip64Offset > fileSize || fileSize - zip64Offset < 56) {
+      unsupportedZip('This ZIP64 archive is malformed.');
+    }
+    const record = await boundedRead(zip64Offset, 56);
     if (record.length < 56 || record.readUInt32LE(0) !== 0x06064b50) {
       unsupportedZip('This ZIP64 archive is malformed.');
     }
@@ -416,13 +446,13 @@ export async function readZipCentralDirectory(
     }
   }
 
-  if (centralOffset + centralSize > fileSize) {
+  if (centralOffset > fileSize || centralSize > fileSize - centralOffset) {
     unsupportedZip('This ZIP archive has an invalid central directory.');
   }
 
   let truncated = totalEntries > ZIP_MAX_ENTRIES || centralSize > ZIP_MAX_CENTRAL_DIRECTORY_BYTES;
   const readSize = Math.min(centralSize, ZIP_MAX_CENTRAL_DIRECTORY_BYTES);
-  const central = readSize === 0 ? Buffer.alloc(0) : await readRange(centralOffset, readSize);
+  const central = readSize === 0 ? Buffer.alloc(0) : await boundedRead(centralOffset, readSize);
   const entries: ZipPreviewEntry[] = [];
   let position = 0;
   let parsed = 0;

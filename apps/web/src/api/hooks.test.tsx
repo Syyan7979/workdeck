@@ -948,3 +948,128 @@ describe('artifact data hooks', () => {
     await until(() => expect(artifactFetches).toBe(4));
   });
 });
+
+describe('artifact root data hooks', () => {
+  const rootFixture = {
+    id: 'r1',
+    projectId: 'p1',
+    terminalId: null as string | null,
+    path: '/srv/artifacts',
+    discoveryEnabled: true,
+  };
+
+  it('loads roots and invalidates the root query after create, patch and delete', async () => {
+    let rootFetches = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/projects/p1/artifact-roots' && method === 'GET') {
+        rootFetches += 1;
+        return jsonResponse(200, [rootFixture]);
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse(201, { ...rootFixture, ...body, id: 'r2' });
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots/r1' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse(200, { ...rootFixture, ...body });
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots/r1' && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(404, {});
+    });
+    const harness = await renderHook(() => ({
+      roots: hooks.useArtifactRoots('p1'),
+      createRoot: hooks.useCreateArtifactRoot(),
+      updateRoot: hooks.useUpdateArtifactRoot(),
+      deleteRoot: hooks.useDeleteArtifactRoot(),
+    }));
+    await until(() => {
+      expect(harness.read()?.roots.data).toEqual([rootFixture]);
+      expect(rootFetches).toBe(1);
+    });
+
+    await act(async () => {
+      await harness.read()?.createRoot.mutateAsync({
+        projectId: 'p1',
+        body: { terminalId: 't1', path: '/srv/terminal', discoveryEnabled: false },
+      });
+    });
+    expect(JSON.parse(String(callsTo('/projects/p1/artifact-roots')[1]?.[1]?.body))).toEqual({
+      terminalId: 't1',
+      path: '/srv/terminal',
+      discoveryEnabled: false,
+    });
+    await until(() => expect(rootFetches).toBe(2));
+
+    await act(async () => {
+      await harness.read()?.updateRoot.mutateAsync({
+        projectId: 'p1',
+        rootId: 'r1',
+        body: { path: '/srv/edited', discoveryEnabled: false },
+      });
+    });
+    const patchCall = fetchMock.mock.calls.find(
+      (call: unknown[]) =>
+        call[0] === '/api/v1/projects/p1/artifact-roots/r1' &&
+        (call[1] as RequestInit | undefined)?.method === 'PATCH',
+    ) as [string, RequestInit] | undefined;
+    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
+      path: '/srv/edited',
+      discoveryEnabled: false,
+    });
+    await until(() => expect(rootFetches).toBe(3));
+
+    await act(async () => {
+      await harness.read()?.deleteRoot.mutateAsync({ projectId: 'p1', rootId: 'r1' });
+    });
+    const deleteCall = fetchMock.mock.calls.find(
+      (call: unknown[]) =>
+        call[0] === '/api/v1/projects/p1/artifact-roots/r1' &&
+        (call[1] as RequestInit | undefined)?.method === 'DELETE',
+    ) as [string, RequestInit] | undefined;
+    expect(deleteCall).toBeDefined();
+    await until(() => expect(rootFetches).toBe(4));
+  });
+
+  it('triggers bounded refresh with optional rootIds and invalidates artifact queries', async () => {
+    let artifactFetches = 0;
+    const operation = { id: 'op-refresh', state: 'succeeded' };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/projects/p1/artifacts' && method === 'GET') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([artifactFixture]));
+      }
+      if (url === '/api/v1/projects/p1/artifacts/refresh' && method === 'POST') {
+        return jsonResponse(202, operation);
+      }
+      return jsonResponse(404, {});
+    });
+    const harness = await renderHook(() => ({
+      artifacts: hooks.useArtifacts('p1'),
+      refresh: hooks.useRefreshArtifacts(),
+    }));
+    await until(() => {
+      expect(harness.read()?.artifacts.data?.items).toHaveLength(1);
+      expect(artifactFetches).toBe(1);
+    });
+
+    let refreshed: unknown;
+    await act(async () => {
+      refreshed = await harness.read()?.refresh.mutateAsync({ projectId: 'p1' });
+    });
+    expect(refreshed).toEqual(operation);
+    expect(JSON.parse(String(callsTo('/projects/p1/artifacts/refresh')[0]?.[1]?.body))).toEqual({});
+    await until(() => expect(artifactFetches).toBe(2));
+
+    await act(async () => {
+      await harness.read()?.refresh.mutateAsync({ projectId: 'p1', rootIds: ['r1'] });
+    });
+    expect(JSON.parse(String(callsTo('/projects/p1/artifacts/refresh')[1]?.[1]?.body))).toEqual({
+      rootIds: ['r1'],
+    });
+    await until(() => expect(artifactFetches).toBe(3));
+  });
+});

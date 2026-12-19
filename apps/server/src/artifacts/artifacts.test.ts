@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -17,7 +17,11 @@ import {
   openSession,
   type AuthedSession,
 } from '../ssh-harness/http.js';
-import { readZipCentralDirectory } from './preview.js';
+import {
+  ZIP_MAX_CENTRAL_DIRECTORY_BYTES,
+  ZIP_MAX_ENTRIES,
+  readZipCentralDirectory,
+} from './preview.js';
 import type {
   Artifact,
   ArtifactList,
@@ -65,6 +69,9 @@ async function buildCtx(options: {
 
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) {
+    if (ctx.app.server.listening) {
+      ctx.app.server.closeAllConnections();
+    }
     await ctx.app.close();
     cleanupTestDir(ctx.dir);
   }
@@ -153,11 +160,191 @@ function zipEntriesFromBytes(bytes: Buffer): Promise<Array<{ name: string; sizeB
   ).then((result) => result.entries);
 }
 
+interface SyntheticZipEntry {
+  name: string;
+  uncompressedSize?: number;
+  compressedSize?: number;
+  extra?: Buffer;
+  localHeaderOffset?: number;
+}
+
+interface SyntheticZipOptions {
+  prefixBytes?: number;
+  payloadBytes?: number;
+  overrides?: Partial<{
+    diskNumber: number;
+    centralStartDisk: number;
+    entriesOnDisk: number;
+    totalEntries: number;
+    centralSize: number;
+    centralOffset: number;
+  }>;
+}
+
+/** Build a ZIP whose only meaningful part is its bounded central directory. */
+function buildZipWithCentral(
+  entries: SyntheticZipEntry[],
+  options: SyntheticZipOptions = {},
+): Buffer {
+  const prefixBytes = options.prefixBytes ?? 0;
+  const prefix = Buffer.alloc(prefixBytes);
+  if (options.payloadBytes !== undefined && prefixBytes > 0) {
+    const payloadBytes = Math.min(options.payloadBytes, prefixBytes);
+    for (let index = 0; index < payloadBytes; index += 1) {
+      prefix[index] = (index * 31 + 7) % 251;
+    }
+  }
+  const records = entries.map((entry) => {
+    const name = Buffer.from(entry.name, 'utf8');
+    const extra = entry.extra ?? Buffer.alloc(0);
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50, 0);
+    record.writeUInt16LE(20, 4);
+    record.writeUInt16LE(20, 6);
+    record.writeUInt16LE(0, 8);
+    record.writeUInt16LE(0, 10);
+    record.writeUInt16LE(0, 12);
+    record.writeUInt16LE(0, 14);
+    record.writeUInt32LE(0, 16);
+    record.writeUInt32LE(entry.compressedSize ?? 0, 20);
+    record.writeUInt32LE(entry.uncompressedSize ?? 0, 24);
+    record.writeUInt16LE(name.length, 28);
+    record.writeUInt16LE(extra.length, 30);
+    record.writeUInt16LE(0, 32);
+    record.writeUInt16LE(0, 34);
+    record.writeUInt16LE(0, 36);
+    record.writeUInt32LE(0, 38);
+    record.writeUInt32LE(entry.localHeaderOffset ?? 0, 42);
+    return Buffer.concat([record, name, extra]);
+  });
+  const central = Buffer.concat(records);
+  const values = {
+    diskNumber: 0,
+    centralStartDisk: 0,
+    entriesOnDisk: entries.length,
+    totalEntries: entries.length,
+    centralSize: central.length,
+    centralOffset: prefix.length,
+    ...(options.overrides ?? {}),
+  };
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(values.diskNumber, 4);
+  eocd.writeUInt16LE(values.centralStartDisk, 6);
+  eocd.writeUInt16LE(values.entriesOnDisk, 8);
+  eocd.writeUInt16LE(values.totalEntries, 10);
+  eocd.writeUInt32LE(values.centralSize, 12);
+  eocd.writeUInt32LE(values.centralOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([prefix, central, eocd]);
+}
+
 const PNG_BYTES = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
   0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
   0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ]);
+
+describe('ZIP preview metadata bounds', () => {
+  it('caps entry count, bounds metadata reads and handles huge declared sizes without reading entry data', async () => {
+    const entries = Array.from({ length: ZIP_MAX_ENTRIES + 75 }, (_, index) => ({
+      name: `item-${String(index).padStart(3, '0')}.txt`,
+      uncompressedSize: 10,
+      compressedSize: 5,
+    }));
+    const payloadBytes = 16 * 1024;
+    const zip = buildZipWithCentral(entries, { prefixBytes: 256 * 1024, payloadBytes });
+    const reads: Array<{ offset: number; length: number }> = [];
+    const started = Date.now();
+    const result = await readZipCentralDirectory(zip.length, async (offset, length) => {
+      reads.push({ offset, length });
+      expect(offset).toBeGreaterThanOrEqual(0);
+      expect(offset + length).toBeLessThanOrEqual(zip.length);
+      expect(length).toBeLessThanOrEqual(
+        Math.max(ZIP_MAX_CENTRAL_DIRECTORY_BYTES, 65_557),
+      );
+      return zip.subarray(offset, offset + length);
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.entries).toHaveLength(ZIP_MAX_ENTRIES);
+    expect(result.truncated).toBe(true);
+    expect(result.entries[0]?.name).toBe('item-000.txt');
+    expect(result.entries[ZIP_MAX_ENTRIES - 1]?.name).toBe(
+      `item-${String(ZIP_MAX_ENTRIES - 1).padStart(3, '0')}.txt`,
+    );
+    expect(reads.length).toBeLessThanOrEqual(2);
+    // Only EOCD tail + central directory bytes are read; the declared entry
+    // data region is never touched or decompressed.
+    expect(reads.every((read) => read.offset >= payloadBytes)).toBe(true);
+
+    const huge = buildZipWithCentral(
+      [{ name: 'bomb.bin', uncompressedSize: 0xfffffff0, compressedSize: 16 }],
+      { prefixBytes: 128 * 1024, payloadBytes: 1024 },
+    );
+    const hugeReads: Array<{ offset: number; length: number }> = [];
+    const hugeResult = await readZipCentralDirectory(huge.length, async (offset, length) => {
+      hugeReads.push({ offset, length });
+      return huge.subarray(offset, offset + length);
+    });
+    expect(hugeResult.entries).toEqual([
+      { name: 'bomb.bin', sizeBytes: 0xfffffff0, compressedBytes: 16 },
+    ]);
+    expect(hugeReads.every((read) => read.offset >= 1024)).toBe(true);
+  });
+
+  it('returns honest errors for malformed, invalid-offset, unsafe ZIP64 and timed-out metadata', async () => {
+    const malformed = buildZipWithCentral([{ name: 'a.txt' }]);
+    malformed.writeUInt32LE(0xdeadbeef, 0);
+    await expect(
+      readZipCentralDirectory(malformed.length, async (offset, length) =>
+        malformed.subarray(offset, offset + length),
+      ),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_PREVIEW_UNSUPPORTED' });
+
+    await expect(
+      readZipCentralDirectory(64, async () => Buffer.alloc(64)),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_PREVIEW_UNSUPPORTED' });
+
+    const invalidOffset = buildZipWithCentral([{ name: 'bad.txt' }], {
+      overrides: { centralOffset: 999_999 },
+    });
+    await expect(
+      readZipCentralDirectory(invalidOffset.length, async (offset, length) =>
+        invalidOffset.subarray(offset, offset + length),
+      ),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_PREVIEW_UNSUPPORTED' });
+
+    const unsafeExtra = Buffer.alloc(20);
+    unsafeExtra.writeUInt16LE(0x0001, 0);
+    unsafeExtra.writeUInt16LE(16, 2);
+    unsafeExtra.writeBigUInt64LE(0xffffffffffffffffn, 4);
+    unsafeExtra.writeBigUInt64LE(0xffffffffffffffffn, 12);
+    const unsafeZip64 = buildZipWithCentral([
+      {
+        name: 'huge.bin',
+        uncompressedSize: 0xffffffff,
+        compressedSize: 0xffffffff,
+        extra: unsafeExtra,
+      },
+    ]);
+    await expect(
+      readZipCentralDirectory(unsafeZip64.length, async (offset, length) =>
+        unsafeZip64.subarray(offset, offset + length),
+      ),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_PREVIEW_UNSUPPORTED' });
+
+    const timeoutZip = buildZipWithCentral([{ name: 'slow.txt' }]);
+    const started = Date.now();
+    await expect(
+      readZipCentralDirectory(
+        timeoutZip.length,
+        () => new Promise<Buffer>(() => undefined),
+        { timeoutMs: 25 },
+      ),
+    ).rejects.toMatchObject({ code: 'ARTIFACT_PREVIEW_UNSUPPORTED' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
 
 describe('artifact roots and discovery', () => {
   it('validates root paths, supports terminal-relative roots, and deletion never removes host files', async () => {
@@ -893,6 +1080,224 @@ describe('scoped CLI registration, downloads, previews, ZIP and activity', () =>
       cleanupTestDir(outside);
     }
   });
+
+  it('bounds malformed and large-entry-count ZIP previews through the API without extracting', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-zip-bounds-api-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Preview');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const manyEntries = Array.from({ length: ZIP_MAX_ENTRIES + 60 }, (_, index) => ({
+        name: `item-${String(index).padStart(3, '0')}.txt`,
+        uncompressedSize: 10,
+        compressedSize: 5,
+      }));
+      const manyZip = buildZipWithCentral(manyEntries, {
+        prefixBytes: 256 * 1024,
+        payloadBytes: 16 * 1024,
+      });
+      const hugeZip = buildZipWithCentral(
+        [{ name: 'bomb.bin', uncompressedSize: 0xfffffff0, compressedSize: 16 }],
+        { prefixBytes: 128 * 1024, payloadBytes: 1024 },
+      );
+      const brokenZip = buildZipWithCentral([{ name: 'a.txt' }]);
+      brokenZip.writeUInt32LE(0xdeadbeef, 0);
+      const noEocdZip = Buffer.alloc(100, 0);
+      fs.writeFileSync(path.join(root, 'many.zip'), manyZip);
+      fs.writeFileSync(path.join(root, 'huge.zip'), hugeZip);
+      fs.writeFileSync(path.join(root, 'broken.zip'), brokenZip);
+      fs.writeFileSync(path.join(root, 'no-eocd.zip'), noEocdZip);
+      const registration = await register(ctx, token, {
+        paths: ['many.zip', 'huge.zip', 'broken.zip', 'no-eocd.zip'],
+        cwd: root,
+        registrationId: 'zip-preview-bounds',
+      });
+      expect(registration.statusCode, registration.body).toBe(200);
+      const items = (registration.json() as { items: Artifact[] }).items;
+      const idByName = new Map(items.map((item) => [item.name, item.id]));
+
+      const started = Date.now();
+      const manyPreview = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${project.id}/artifacts/${idByName.get('many.zip')}/preview`,
+      );
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(manyPreview.statusCode, manyPreview.body).toBe(200);
+      const manyBody = manyPreview.json() as {
+        kind: string;
+        entries: Array<{ name: string; sizeBytes: number }>;
+        truncated: boolean;
+      };
+      expect(manyBody.kind).toBe('zip_entries');
+      expect(manyBody.entries).toHaveLength(ZIP_MAX_ENTRIES);
+      expect(manyBody.truncated).toBe(true);
+      expect(manyBody.entries[0]?.name).toBe('item-000.txt');
+      expect(manyPreview.body.length).toBeLessThan(200_000);
+
+      const hugePreview = await inject(
+        ctx,
+        'GET',
+        `/api/v1/projects/${project.id}/artifacts/${idByName.get('huge.zip')}/preview`,
+      );
+      expect(hugePreview.statusCode, hugePreview.body).toBe(200);
+      const hugeBody = hugePreview.json() as {
+        kind: string;
+        entries: Array<{ name: string; sizeBytes: number; compressedBytes?: number }>;
+        truncated: boolean;
+      };
+      expect(hugeBody).toEqual({
+        kind: 'zip_entries',
+        entries: [{ name: 'bomb.bin', sizeBytes: 0xfffffff0, compressedBytes: 16 }],
+        truncated: false,
+      });
+
+      for (const invalid of ['broken.zip', 'no-eocd.zip']) {
+        const preview = await inject(
+          ctx,
+          'GET',
+          `/api/v1/projects/${project.id}/artifacts/${idByName.get(invalid)}/preview`,
+        );
+        expectErrorBody(preview, 422, 'ARTIFACT_PREVIEW_UNSUPPORTED');
+      }
+    } finally {
+      cleanupTestDir(root);
+    }
+  });
+
+  it('streams a substantial download over a real socket with exact hash and multiple chunks', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-large-stream-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Streamer');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const bytes = randomBytes(8 * 1024 * 1024);
+      const expectedHash = createHash('sha256').update(bytes).digest('hex');
+      fs.writeFileSync(path.join(root, 'large.bin'), bytes);
+      const registration = await register(ctx, token, {
+        paths: ['large.bin'],
+        cwd: root,
+        registrationId: 'large-stream',
+      });
+      expect(registration.statusCode, registration.body).toBe(200);
+      const item = (registration.json() as { items: Artifact[] }).items[0]!;
+      const address = await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+      const response = await fetch(
+        `${address}/api/v1/projects/${project.id}/artifacts/${item.id}/download`,
+        { headers: authHeaders(ctx.session) },
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-length')).toBe(String(bytes.length));
+      const reader = response.body!.getReader();
+      const hash = createHash('sha256');
+      let total = 0;
+      let chunkCount = 0;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (chunk.value !== undefined) {
+          chunkCount += 1;
+          total += chunk.value.length;
+          hash.update(chunk.value);
+        }
+      }
+      expect(total).toBe(bytes.length);
+      expect(chunkCount).toBeGreaterThan(1);
+      expect(hash.digest('hex')).toBe(expectedHash);
+    } finally {
+      cleanupTestDir(root);
+    }
+  }, 30_000);
+
+  it('handles client-aborted download and ZIP transfers without unhandled rejection or server crash', async () => {
+    const ctx = await buildCtx();
+    const root = makeTempDir('workdeck-art-abort-');
+    try {
+      const project = await createProject(ctx, root);
+      const terminal = await createTerminal(ctx, project.id, 'Streamer');
+      const token = issueToken(ctx, project.id, terminal.id);
+      const bytes = randomBytes(16 * 1024 * 1024);
+      fs.writeFileSync(path.join(root, 'large.bin'), bytes);
+      fs.writeFileSync(path.join(root, 'small.txt'), 'after aborts');
+      const registration = await register(ctx, token, {
+        paths: ['large.bin', 'small.txt'],
+        cwd: root,
+        registrationId: 'abort-stream',
+      });
+      expect(registration.statusCode, registration.body).toBe(200);
+      const items = (registration.json() as { items: Artifact[] }).items;
+      const byName = new Map(items.map((item) => [item.name, item.id]));
+      const address = await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const downloadController = new AbortController();
+        const downloadResponse = await fetch(
+          `${address}/api/v1/projects/${project.id}/artifacts/${byName.get('large.bin')}/download`,
+          { headers: authHeaders(ctx.session), signal: downloadController.signal },
+        );
+        expect(downloadResponse.status).toBe(200);
+        const downloadReader = downloadResponse.body!.getReader();
+        const firstDownloadChunk = await downloadReader.read();
+        expect(firstDownloadChunk.done).toBe(false);
+        expect(firstDownloadChunk.value?.length).toBeGreaterThan(0);
+        downloadController.abort();
+        await downloadReader.cancel().catch(() => undefined);
+
+        const zipController = new AbortController();
+        const zipResponse = await fetch(
+          `${address}/api/v1/projects/${project.id}/artifacts/download-zip`,
+          {
+            method: 'POST',
+            headers: {
+              ...authHeaders(ctx.session),
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ artifactIds: [byName.get('large.bin')] }),
+            signal: zipController.signal,
+          },
+        );
+        expect(zipResponse.status).toBe(200);
+        const zipReader = zipResponse.body!.getReader();
+        const firstZipChunk = await zipReader.read();
+        expect(firstZipChunk.done).toBe(false);
+        expect(firstZipChunk.value?.length).toBeGreaterThan(0);
+        zipController.abort();
+        await zipReader.cancel().catch(() => undefined);
+
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(unhandled).toEqual([]);
+
+        const list = await inject(ctx, 'GET', `/api/v1/projects/${project.id}/artifacts`);
+        expect(list.statusCode, list.body).toBe(200);
+        const smallZip = await inject(
+          ctx,
+          'POST',
+          `/api/v1/projects/${project.id}/artifacts/download-zip`,
+          { artifactIds: [byName.get('small.txt')] },
+        );
+        expect(smallZip.statusCode, smallZip.body).toBe(200);
+        expect((await zipEntriesFromBytes(smallZip.rawPayload)).map((entry) => entry.name)).toEqual([
+          'Streamer/small.txt',
+        ]);
+        const smallDownload = await fetch(
+          `${address}/api/v1/projects/${project.id}/artifacts/${byName.get('small.txt')}/download`,
+          { headers: authHeaders(ctx.session) },
+        );
+        expect(smallDownload.status).toBe(200);
+        expect(await smallDownload.text()).toBe('after aborts');
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    } finally {
+      cleanupTestDir(root);
+    }
+  }, 30_000);
 
   it('streams collision-safe ZIPs with valid CRC, validates every item before responding, and enforces limits', async () => {
     const ctx = await buildCtx({ artifactLimits: { zipMaxTotalBytes: 200_000 } });

@@ -8,7 +8,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
-import type { Terminal } from '@workdeck/shared';
+import type { ArtifactRoot, Terminal } from '@workdeck/shared';
 import { ApiError } from '../../api/client';
 import { useUiStore } from '../../store/ui';
 import ArtifactsDrawer, {
@@ -16,6 +16,7 @@ import ArtifactsDrawer, {
   artifactAttribution,
   artifactExtension,
   artifactIconName,
+  artifactSourceLabel,
   artifactTypeLabel,
   formatArtifactBytes,
 } from './ArtifactsDrawer';
@@ -52,6 +53,10 @@ const api = vi.hoisted(() => {
     previewData: unknown;
     previewError: unknown;
     downloadError: unknown;
+    roots: ArtifactRoot[];
+    rootsPending: boolean;
+    rootsError: unknown;
+    mutationErrors: Record<string, unknown | null>;
   } = {
     artifacts: [],
     countsByTerminal: {},
@@ -63,6 +68,10 @@ const api = vi.hoisted(() => {
     previewData: null,
     previewError: null,
     downloadError: null,
+    roots: [],
+    rootsPending: false,
+    rootsError: null,
+    mutationErrors: {},
   };
 
   const mutation = (name: string) => ({
@@ -73,6 +82,11 @@ const api = vi.hoisted(() => {
       calls.push({ name, vars });
       if (name === 'downloadArtifactsZip' && state.downloadError !== null) {
         options?.onError?.(state.downloadError);
+        return;
+      }
+      const mutationError = state.mutationErrors[name];
+      if (mutationError !== undefined && mutationError !== null) {
+        options?.onError?.(mutationError);
         return;
       }
       options?.onSuccess?.();
@@ -117,6 +131,16 @@ vi.mock('../../api/hooks', () => ({
     error: api.state.previewError,
   }),
   useDownloadArtifactsZip: () => api.mutation('downloadArtifactsZip'),
+  useArtifactRoots: () => ({
+    data: api.state.rootsPending ? undefined : api.state.roots,
+    isPending: api.state.rootsPending,
+    isError: api.state.rootsError !== null,
+    error: api.state.rootsError,
+  }),
+  useCreateArtifactRoot: () => api.mutation('createArtifactRoot'),
+  useUpdateArtifactRoot: () => api.mutation('updateArtifactRoot'),
+  useDeleteArtifactRoot: () => api.mutation('deleteArtifactRoot'),
+  useRefreshArtifacts: () => api.mutation('refreshArtifacts'),
 }));
 
 function makeTerminal(overrides: Partial<Terminal> = {}): Terminal {
@@ -255,6 +279,10 @@ beforeEach(() => {
   api.state.previewData = null;
   api.state.previewError = null;
   api.state.downloadError = null;
+  api.state.roots = [];
+  api.state.rootsPending = false;
+  api.state.rootsError = null;
+  api.state.mutationErrors = {};
   clipboardWrites.length = 0;
   useUiStore.getState().resetWorkspace();
   Object.defineProperty(navigator, 'clipboard', {
@@ -312,6 +340,8 @@ describe('artifact display helpers', () => {
       'Removed terminal',
     );
     expect(artifactAttribution(makeArtifact({ terminalId: null, terminalName: null }))).toBe('Project');
+    expect(artifactSourceLabel('registered')).toBe('Registered');
+    expect(artifactSourceLabel('discovered')).toBe('Discovered');
   });
 });
 
@@ -367,7 +397,9 @@ describe('artifact list view', () => {
     expect(firstRow?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.getAttribute('aria-label')).toBe(
       'Select handoff.md',
     );
-    expect(firstRow?.querySelector('.artifact-meta')?.textContent).toBe('Main · 512 B · 5 min ago');
+    expect(firstRow?.querySelector('.artifact-meta')?.textContent).toBe(
+      'Main · Registered · 512 B · 5 min ago',
+    );
     expect(firstRow?.querySelector('.artifact-file-icon')).not.toBeNull();
     const anchor = firstRow?.querySelector<HTMLAnchorElement>('a.artifact-download');
     expect(anchor?.getAttribute('href')).toBe('/api/v1/projects/p1/artifacts/a-new/download');
@@ -537,7 +569,7 @@ describe('artifact preview and actions', () => {
     click(container?.querySelector('.artifact-file'));
 
     expect(text('.artifact-preview h3')).toBe('handoff.md');
-    expect(text('.artifact-preview .small')).toBe('Main · 512 B');
+    expect(text('.artifact-preview .small')).toBe('Main · Registered · 512 B');
     expect(text('.artifact-path')).toBe('/home/dev/project/artifacts/handoff.md');
     expect(text('.artifact-text')).toBe('<script>alert(1)</script> literal');
     expect(container?.querySelector('.artifact-preview-content script')).toBeNull();
@@ -681,7 +713,7 @@ describe('artifact preview and actions', () => {
     expect(text('.artifact-preview-content')).toContain('Preview unavailable');
     expect(text('.artifact-preview-content')).toContain('application/pdf');
     expect(text('.artifact-preview-content')).toContain('cannot be previewed');
-    expect(text('.artifact-preview .small')).toBe('Main · 4.0 KB');
+    expect(text('.artifact-preview .small')).toBe('Main · Registered · 4.0 KB');
     expect(text('.artifact-path')).toBe('/srv/spec.pdf');
     expect(container?.querySelector('.artifact-preview-foot a.artifact-download')).not.toBeNull();
     click(container?.querySelector('.artifact-preview-close'));
@@ -782,5 +814,209 @@ describe('artifact preview and actions', () => {
     click(container?.querySelector('.artifact-file'));
     expect(text('.artifact-preview h3')).toBe('fresh.md');
     expect(text('.artifact-path')).toBe('/fresh/fresh.md');
+  });
+
+  it('shows Registered vs Discovered source labels from the API in rows and preview metadata', () => {
+    api.state.artifacts = [
+      makeArtifact({
+        id: 'a-discovered',
+        terminalId: null,
+        terminalName: null,
+        name: 'found.txt',
+        path: '/srv/found.txt',
+        source: 'discovered',
+      }),
+    ];
+    api.state.previewData = { kind: 'text', text: 'found', truncated: false };
+    renderDrawer();
+    const meta = container?.querySelector('.artifact-row .artifact-meta')?.textContent ?? '';
+    expect(meta).toContain('Project · Discovered');
+    expect(meta).not.toContain('Registered');
+    click(container?.querySelector('.artifact-file'));
+    const previewMeta = text('.artifact-preview .small');
+    expect(previewMeta).toContain('Project · Discovered');
+    expect(previewMeta).not.toContain('Registered');
+  });
+});
+
+describe('artifact root configuration dialog', () => {
+  function openRootsDialog(): Element {
+    click(container?.querySelector('button[aria-label="Configure artifact roots"]'));
+    const dialog = container?.querySelector('[role="dialog"]');
+    if (dialog === null || dialog === undefined) {
+      throw new Error('artifact roots dialog did not open');
+    }
+    return dialog;
+  }
+
+  it('opens from the artifact drawer header and shows an honest empty state', () => {
+    renderDrawer();
+    expect(container?.querySelector('button[aria-label="Configure artifact roots"]')?.getAttribute('title')).toBe(
+      'Configure artifact roots',
+    );
+    const dialog = openRootsDialog();
+    expect(dialog.getAttribute('aria-label')).toBe('Artifact roots');
+    expect(dialog.textContent).toContain('No artifact roots configured.');
+    expect(dialog.textContent).toContain('never deleted');
+    expect(container?.querySelectorAll('[data-root-id]')).toHaveLength(0);
+  });
+
+  it('lists real roots with scope, path and discovery state, then adds terminal-scoped and project-wide roots', () => {
+    api.state.roots = [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        terminalId: null,
+        path: '/srv/project-artifacts',
+        discoveryEnabled: true,
+      },
+      {
+        id: 'r2',
+        projectId: 'p1',
+        terminalId: 't2',
+        path: '/srv/props-artifacts',
+        discoveryEnabled: false,
+      },
+    ];
+    renderDrawer();
+    const dialog = openRootsDialog();
+    const rows = [...(container?.querySelectorAll('[data-root-id]') ?? [])];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.textContent).toContain('Project-wide');
+    expect(rows[0]?.textContent).toContain('/srv/project-artifacts');
+    expect(rows[0]?.textContent).toContain('Discovery enabled');
+    expect(rows[1]?.textContent).toContain('Props');
+    expect(rows[1]?.textContent).toContain('/srv/props-artifacts');
+    expect(rows[1]?.textContent).toContain('Discovery disabled');
+
+    const pathInput = () => dialog.querySelector('#artifact-root-path');
+    const addForm = () => pathInput()?.closest('form') ?? null;
+    const addButton = () =>
+      [...(addForm()?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Add root'),
+      );
+    type(pathInput(), '/srv/project-wide');
+    click(addButton());
+    expect(api.calls).toContainEqual({
+      name: 'createArtifactRoot',
+      vars: {
+        projectId: 'p1',
+        body: { path: '/srv/project-wide', discoveryEnabled: true },
+      },
+    });
+    const projectBody = (
+      api.calls.find((call) => call.name === 'createArtifactRoot')?.vars as {
+        body: Record<string, unknown>;
+      }
+    ).body;
+    expect('terminalId' in projectBody).toBe(false);
+
+    selectValue(dialog.querySelector('#artifact-root-scope'), 't2');
+    type(pathInput(), '/srv/terminal-root');
+    clickCheckbox(addForm()?.querySelector('input[type="checkbox"]'));
+    click(addButton());
+    expect(api.calls).toContainEqual({
+      name: 'createArtifactRoot',
+      vars: {
+        projectId: 'p1',
+        body: { terminalId: 't2', path: '/srv/terminal-root', discoveryEnabled: false },
+      },
+    });
+  });
+
+  it('edits discoveryEnabled and path through a patch request', () => {
+    api.state.roots = [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        terminalId: 't1',
+        path: '/srv/root',
+        discoveryEnabled: false,
+      },
+    ];
+    renderDrawer();
+    const dialog = openRootsDialog();
+    click(dialog.querySelector('button[aria-label="Edit root /srv/root"]'));
+    const editInput = dialog.querySelector('input[aria-label="Edit root path"]');
+    expect((editInput as HTMLInputElement).value).toBe('/srv/root');
+    type(editInput, '/srv/edited-root');
+    const editForm = editInput?.closest('form');
+    clickCheckbox(editForm?.querySelector('input[type="checkbox"]'));
+    click(
+      [...(editForm?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Save root'),
+      ),
+    );
+    expect(api.calls).toContainEqual({
+      name: 'updateArtifactRoot',
+      vars: {
+        projectId: 'p1',
+        rootId: 'r1',
+        body: { path: '/srv/edited-root', discoveryEnabled: true },
+      },
+    });
+    expect(dialog.querySelector('input[aria-label="Edit root path"]')).toBeNull();
+  });
+
+  it('deletes root configuration only after confirming and notes that host files are never deleted', () => {
+    api.state.roots = [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        terminalId: null,
+        path: '/srv/root',
+        discoveryEnabled: true,
+      },
+    ];
+    renderDrawer();
+    const dialog = openRootsDialog();
+    click(dialog.querySelector('button[aria-label="Remove root /srv/root"]'));
+    const confirm = container?.querySelector('[role="dialog"][aria-label="Remove artifact root"]');
+    expect(confirm?.textContent).toContain('/srv/root');
+    expect(confirm?.textContent).toContain('configuration only');
+    expect(confirm?.textContent).toContain('never deleted');
+    click(
+      [...(confirm?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Remove root'),
+      ),
+    );
+    expect(api.calls).toContainEqual({
+      name: 'deleteArtifactRoot',
+      vars: { projectId: 'p1', rootId: 'r1' },
+    });
+    expect(toastText()).toBe('Artifact root configuration removed');
+  });
+
+  it('triggers artifact discovery refresh and reports API list/mutation failures honestly', () => {
+    api.state.rootsError = new ApiError(403, 'PATH_POLICY', 'Artifact roots could not be loaded.');
+    renderDrawer();
+    let dialog = openRootsDialog();
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(
+      'Artifact roots could not be loaded.',
+    );
+    click([...dialog.querySelectorAll('button')].find((button) => button.textContent?.includes('Close')));
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+
+    api.state.rootsError = null;
+    api.state.mutationErrors = {
+      createArtifactRoot: new ApiError(400, 'INVALID_PATH', 'path does not exist on the host.'),
+      refreshArtifacts: new ApiError(503, 'HOST_UNREACHABLE', 'The target host is unreachable.'),
+    };
+    dialog = openRootsDialog();
+    click([...dialog.querySelectorAll('button')].find((button) => button.textContent?.includes('Refresh artifacts')));
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('The target host is unreachable.');
+    type(dialog.querySelector('#artifact-root-path'), '/srv/missing');
+    const addForm = dialog.querySelector('#artifact-root-path')?.closest('form');
+    click([...(addForm?.querySelectorAll('button') ?? [])].find((button) => button.textContent?.includes('Add root')));
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('path does not exist on the host.');
+    expect((dialog.querySelector('#artifact-root-path') as HTMLInputElement | null)?.value).toBe('/srv/missing');
+
+    api.state.mutationErrors = {};
+    click([...dialog.querySelectorAll('button')].find((button) => button.textContent?.includes('Refresh artifacts')));
+    expect(api.calls).toContainEqual({
+      name: 'refreshArtifacts',
+      vars: { projectId: 'p1' },
+    });
+    expect(toastText()).toBe('Artifact discovery refresh finished');
   });
 });

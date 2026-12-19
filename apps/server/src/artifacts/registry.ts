@@ -1435,10 +1435,13 @@ export class ArtifactRegistryService {
     }
     if (classification.category === 'zip') {
       try {
-        const result = await readZipCentralDirectory(sizeBytes, (offset, length) =>
-          readTargetRange(host, this.dataDir, row.canonicalPath, offset, length, {
-            timeoutMs: this.limits.previewTimeoutMs,
-          }),
+        const result = await readZipCentralDirectory(
+          sizeBytes,
+          (offset, length) =>
+            readTargetRange(host, this.dataDir, row.canonicalPath, offset, length, {
+              timeoutMs: this.limits.previewTimeoutMs,
+            }),
+          { timeoutMs: this.limits.previewTimeoutMs },
         );
         return {
           body: {

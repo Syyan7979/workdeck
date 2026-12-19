@@ -198,3 +198,89 @@ describe('binary helpers and artifact URLs', () => {
     expect(api.filenameFromContentDisposition(null)).toBeNull();
   });
 });
+
+describe('artifact root client helpers', () => {
+  it('lists, creates, patches, deletes and refreshes roots with contract parsing', async () => {
+    const root = {
+      id: 'r 1',
+      projectId: 'p1',
+      terminalId: 't1',
+      path: '/srv/artifacts',
+      discoveryEnabled: true,
+    };
+    const operation = { id: 'op1', state: 'succeeded' };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/v1/projects/p1/artifact-roots' && method === 'GET') {
+        return jsonResponse(200, [root]);
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots' && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (body['terminalId'] === undefined) {
+          return jsonResponse(201, {
+            id: 'r-project',
+            projectId: 'p1',
+            terminalId: null,
+            path: body['path'],
+            discoveryEnabled: body['discoveryEnabled'],
+          });
+        }
+        return jsonResponse(201, { ...root, id: 'r-terminal', ...body });
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots/r%201' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse(200, { ...root, ...body });
+      }
+      if (url === '/api/v1/projects/p1/artifact-roots/r%201' && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (url === '/api/v1/projects/p1/artifacts/refresh' && method === 'POST') {
+        return jsonResponse(202, operation);
+      }
+      return jsonResponse(404, {});
+    });
+
+    await expect(api.listArtifactRoots('p1')).resolves.toEqual([root]);
+    await expect(
+      api.createArtifactRoot('p1', { path: '/srv/project', discoveryEnabled: true }),
+    ).resolves.toEqual({
+      id: 'r-project',
+      projectId: 'p1',
+      terminalId: null,
+      path: '/srv/project',
+      discoveryEnabled: true,
+    });
+    await expect(
+      api.createArtifactRoot('p1', {
+        terminalId: 't1',
+        path: '/srv/terminal',
+        discoveryEnabled: false,
+      }),
+    ).resolves.toMatchObject({ id: 'r-terminal', terminalId: 't1', path: '/srv/terminal' });
+    await expect(
+      api.patchArtifactRoot('p1', 'r 1', { path: '/srv/edited', discoveryEnabled: false }),
+    ).resolves.toEqual({ ...root, path: '/srv/edited', discoveryEnabled: false });
+    await expect(api.deleteArtifactRoot('p1', 'r 1')).resolves.toBeUndefined();
+    await expect(api.refreshArtifacts('p1')).resolves.toEqual(operation);
+    await expect(api.refreshArtifacts('p1', ['r 1'])).resolves.toEqual(operation);
+
+    const calls = fetchMock.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls[0]?.[0]).toBe('/api/v1/projects/p1/artifact-roots');
+    expect(calls[0]?.[1].method).toBe('GET');
+    expect(calls[1]?.[1].body).toBe(
+      JSON.stringify({ path: '/srv/project', discoveryEnabled: true }),
+    );
+    expect(calls[2]?.[1].body).toBe(
+      JSON.stringify({ terminalId: 't1', path: '/srv/terminal', discoveryEnabled: false }),
+    );
+    expect(calls[3]?.[0]).toBe('/api/v1/projects/p1/artifact-roots/r%201');
+    expect(calls[3]?.[1].method).toBe('PATCH');
+    expect(JSON.parse(String(calls[3]?.[1].body))).toEqual({
+      path: '/srv/edited',
+      discoveryEnabled: false,
+    });
+    expect(calls[4]?.[1].method).toBe('DELETE');
+    expect(calls[5]?.[1].body).toBe('{}');
+    expect(calls[6]?.[1].body).toBe(JSON.stringify({ rootIds: ['r 1'] }));
+  });
+});

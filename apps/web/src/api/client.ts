@@ -7,6 +7,10 @@
  * state-changing requests. A 401 anywhere else routes the app to /login.
  */
 import {
+  ArtifactRefreshBodySchema,
+  ArtifactRootCreateBodySchema,
+  ArtifactRootPatchBodySchema,
+  ArtifactRootSchema,
   CreateProjectBodySchema,
   CreateTerminalBodySchema,
   ErrorBodySchema,
@@ -15,6 +19,9 @@ import {
   ProjectSchema,
   TerminalSchema,
   AttachTicketBodySchema,
+  type ArtifactRoot,
+  type ArtifactRootCreateBody,
+  type ArtifactRootPatchBody,
   type CreateProjectBody,
   type CreateTerminalBody,
   type Host,
@@ -231,6 +238,53 @@ export function saveBlobFile(blob: Blob, filename: string): void {
 /** Authenticated streamed attachment URL for native anchor navigation. */
 export function artifactDownloadUrl(projectId: string, artifactId: string): string {
   return `${API_BASE}/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/download`;
+}
+
+/** GET /projects/:id/artifact-roots — configured discovery roots. */
+export function listArtifactRoots(projectId: string): Promise<ArtifactRoot[]> {
+  return apiFetch<unknown>(
+    `/projects/${encodeURIComponent(projectId)}/artifact-roots`,
+  ).then((body) => ArtifactRootSchema.array().parse(body));
+}
+
+/** POST /projects/:id/artifact-roots — validated on the target host. */
+export function createArtifactRoot(
+  projectId: string,
+  body: ArtifactRootCreateBody,
+): Promise<ArtifactRoot> {
+  return apiFetch<unknown>(`/projects/${encodeURIComponent(projectId)}/artifact-roots`, {
+    method: 'POST',
+    body: ArtifactRootCreateBodySchema.parse(body),
+  }).then((root) => ArtifactRootSchema.parse(root));
+}
+
+/** PATCH /projects/:id/artifact-roots/:rootId — metadata/config only. */
+export function patchArtifactRoot(
+  projectId: string,
+  rootId: string,
+  body: ArtifactRootPatchBody,
+): Promise<ArtifactRoot> {
+  return apiFetch<unknown>(
+    `/projects/${encodeURIComponent(projectId)}/artifact-roots/${encodeURIComponent(rootId)}`,
+    { method: 'PATCH', body: ArtifactRootPatchBodySchema.parse(body) },
+  ).then((root) => ArtifactRootSchema.parse(root));
+}
+
+/** DELETE /projects/:id/artifact-roots/:rootId — 204, never deletes host files. */
+export function deleteArtifactRoot(projectId: string, rootId: string): Promise<void> {
+  return apiFetch<void>(
+    `/projects/${encodeURIComponent(projectId)}/artifact-roots/${encodeURIComponent(rootId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+/** POST /projects/:id/artifacts/refresh — 202 Operation for bounded discovery. */
+export function refreshArtifacts(projectId: string, rootIds?: string[]): Promise<Operation> {
+  const body = ArtifactRefreshBodySchema.parse(rootIds === undefined ? {} : { rootIds });
+  return apiFetch<unknown>(`/projects/${encodeURIComponent(projectId)}/artifacts/refresh`, {
+    method: 'POST',
+    body,
+  }).then((operation) => OperationSchema.parse(operation));
 }
 
 /**

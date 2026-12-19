@@ -109,7 +109,11 @@ describe('real SSH terminal stream', () => {
     socket.send(JSON.stringify({ type: 'attach', ticket: token }));
     const until = async (predicate: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 15_000;
-      while (!predicate()) { if (Date.now() > deadline) throw new Error(`timeout; frames=${JSON.stringify(frames)}`); await sleep(20); }
+      for (;;) {
+        if (await predicate()) return;
+        if (Date.now() >= deadline) throw new Error(`timeout; frames=${JSON.stringify(frames)}`);
+        await sleep(20);
+      }
     };
     return { socket, frames, output, until };
   }

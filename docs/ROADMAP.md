@@ -54,13 +54,17 @@ implementation has progressed and does not modify any exit evidence.
   - Decision records D1–D6 in docs/DECISIONS.md; stack pinned; auth choice recorded (D1); immutable visual baseline at exactly 1440×810 and 390×844.
   - Combined integration verify passed: `pnpm install --frozen-lockfile && pnpm -r typecheck && pnpm lint && pnpm -r build && pnpm test` on Node v26.13.0.
   - Details, commands and outcomes in docs/WORKLOG.md.
-- **G1 — Terminal foundation: NOT STARTED — active next gate.**
-- **G2 — Project and terminal lifecycle: not started.**
+- **G1 — Terminal foundation: COMPLETE** (commits `79bda18`, `88a6b4d`, `3ee44f9`, `a19fb42`, `e7b54ac`; main @ `e7b54ac630e7`).
+  - Real xterm.js terminal pane; single-user auth (argon2 bootstrap, HMAC session cookie, central CSRF, rate limits); authenticated same-origin REST/WSS; per-project/per-terminal isolated tmux with single-use attach tickets; resize; one-writer takeover; pty-only kill on disconnect so the tmux session survives.
+  - Verified: integrate verify PASS 47s — typecheck 5 packages, lint, build, vitest 74/74 + 16/16 + 65/65 + 13/13, and e2e 2/2 against real servers, real browser and real tmux, including a full reload + reattach proving process survival; unauthenticated REST access rejected.
+  - Known coverage gaps, tracked as G2+ follow-ups (not claimed as done): both-widths resize comparison (arrives with G2 visual-baseline work); Ctrl-C/Tab and native TUI colors (G3/G4 runtime launches); cookie `Secure` flag (G6 HTTPS per D1); terminal modes beyond root+shell (auto/custom modes and claude/opencode/custom runtimes arrive G3).
+  - Details, commands and outcomes in docs/WORKLOG.md.
+- **G2 — Project and terminal lifecycle: NOT STARTED — active next gate.**
 - **G3 — SSH and Git/worktrees: not started.**
 - **G4 — Activity/runtime integration: not started.**
 - **G4A — Artifacts: not started.**
 - **G5 — Mobile/PWA/notifications: not started.**
 - **G6 — Deploy/reliability: not started.**
 
-Nothing beyond G0 has been implemented or verified; no capability listed in
-G1–G6/G4A exists in production code yet, and no untested capability is claimed.
+Nothing beyond G0 and G1 has been implemented or verified; no capability listed in
+G2–G6/G4A exists in production code yet, and no untested capability is claimed.

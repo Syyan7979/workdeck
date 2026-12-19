@@ -92,3 +92,43 @@
 
 - **G0 is COMPLETE**: all roadmap G0 exit criteria are met — approved reference committed, production skeleton, typed interfaces, migrations, decision records, pinned stack, auth choice, CI, and the immutable visual baseline at 1440×810 and 390×844.
 - G1 (Terminal foundation) is the active next gate; G1–G6/G4A remain not started.
+
+---
+
+## 2026-12-19 — G1: terminal foundation
+
+Landed on main and pushed to https://github.com/Syyan7979/workdeck (main @ `e7b54ac630e7`).
+
+**What landed (five commits, in order)**
+
+- `79bda18` — "server: auth sessions": argon2 bootstrap from `WORKDECK_INITIAL_PASSWORD` stored hashed in `app_config`; stateless HMAC session cookie `wd_session`; CSRF double-submit enforced centrally; rate limits 30/min general + 10/min login; DB migration bootstrap at boot with a persistent local host row; hosts/projects/terminals REST at G1 scope — **root+shell terminals only; other modes/runtimes honestly rejected with 422**, not faked; `app_config` table + migration `0001`.
+- `88a6b4d` — "server: terminal create aligned to the approved API contract": 202 Operation envelope; `GET /operations/:id` returning the live Terminal DTO; Idempotency-Key replay/conflict semantics. `OPERATION_NOT_FOUND` (404) added to the shared error map as a documented refinement.
+- `3ee44f9` — "integrate: merged the tmux/WSS terminal lane" together with conflict resolutions and the `@workdeck/database` build entry (main/exports/dist + root imports replacing deep `src` imports). Terminal lane contents: per-project tmux sockets `wd-<projectId>`; per-terminal sessions `wd-t-<terminalId>`; a dedicated status-off tmux.conf used only for Workdeck's own servers; lazy idempotent session creation; single-use 60s attach tickets; authenticated same-origin `/terminal-stream` WSS with raw binary VT relay; one-writer/takeover with writer-revoked demotion; 2MiB output cap → error 1013; 64KiB input bound; pty-only kill on disconnect so the **tmux session survives** browser/server interruption.
+- `a19fb42` — "web": production login view; xterm.js TerminalPane (FitAddon resize, ping/pong, writer-revoked read-only overlay, reconnect backoff 1s→10s with a fresh single-use ticket per attempt, resync clear); real-data temporary G1 harness — **explicitly marked for replacement in G2**; typed API client with CSRF, 401 redirect and operation polling.
+- `e7b54ac` — e2e harness hardening (see incidents below).
+
+**Verification (integrate verify PASS, 47s, includes everything below)**
+
+- `pnpm install --frozen-lockfile`, `pnpm -r typecheck` (5 packages), `pnpm lint`, `pnpm -r build`, `pnpm test` — shared **74/74**, database **16/16**, server **65/65**, web **13/13**.
+- `pnpm test:e2e` — **2/2**, against real servers, a real browser and real tmux:
+  1. Unauthenticated REST access rejected.
+  2. Login → create project → create terminal → attach → `echo wd-g1-e2e-ok` rendered in xterm → viewport resize → `echo after-resize-ok` → full reload + reattach → `echo reattached-ok`. This proves the tmux session and shell survive a browser disconnect.
+- No product bugs were found by the full-stack run: 202 polling, CSRF on the attach-ticket flow, ticket/attach frames, and the vite-proxied WSS origin check all worked as merged.
+
+**Integration incidents (honest record)**
+
+- Two `pnpm-lock.yaml` conflicts resolved by regeneration — never hand-merged.
+- The parallel helper's rewrite guard required an explicit `--allow-rewrite apps/web/src/App.tsx` for the intended G0-placeholder → G1-routed-app replacement.
+- The first e2e run failed on environment causes, not product behavior: vite 8 bound `::1`-only so the 127.0.0.1 probe never connected (fixed by spawning the vite binary directly with `--host 127.0.0.1 --strictPort`); a missing project-row click; and a zsh-theme-dependent prompt sniff replaced by a relayed-bytes gate. All were harness fixes; no product bugs surfaced.
+
+**Honest coverage gaps — not claimed as done**
+
+- Resize asserted at one viewport only; the 1440×810 + 390×844 both-widths comparison arrives with G2's visual-baseline work.
+- Ctrl-C/Tab and native TUI color coverage not yet explicitly asserted; runtime launches arrive G3/G4.
+- Cookie `Secure` flag deferred to G6 HTTPS per decision D1.
+- G1 terminal creation intentionally supports only root+shell; auto/custom modes and claude/opencode/custom runtimes arrive G3.
+
+**Gate status after this round**
+
+- **G1 is COMPLETE** on its G1-scope exit evidence: real xterm.js, authenticated same-origin REST/WSS, node-pty + local isolated tmux, resize, detach/reconnect with process survival, unauthorized access rejected. The coverage gaps above are recorded as G2+ follow-ups, not silently assumed.
+- G2 (Project and terminal lifecycle) is the active next gate; G2–G6/G4A remain not started.

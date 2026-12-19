@@ -19,6 +19,7 @@ import {
 import { createDatabase, resolveDbPath, type WorkdeckDatabase } from '@workdeck/database';
 import { AppError, appErrorResponseBody, isAppError } from './errors.js';
 import { verifySession } from './session-check.js';
+import { targetHostOf, type TargetHost } from '../target/runner.js';
 
 /**
  * The parallel auth task's hook contract: `requireAuth(request, reply):
@@ -49,6 +50,7 @@ export interface AttachTicketRecord {
   readonly projectId: string;
   readonly terminalId: string;
   readonly cwd: string;
+  readonly host?: TargetHost;
   readonly mode: AttachTicketBody['mode'];
   readonly takeover: boolean;
   readonly cols: number;
@@ -109,6 +111,11 @@ interface TerminalRow {
   id: string;
   project_id: string;
   cwd: string;
+  kind: string;
+  hostname: string | null;
+  port: number | null;
+  username: string | null;
+  host?: TargetHost;
 }
 
 /**
@@ -118,18 +125,19 @@ interface TerminalRow {
  */
 function loadTerminal(projectId: string, terminalId: string): TerminalRow {
   const { sqlite } = getDatabase();
-  const project = sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId) as
-    { id: string } | undefined;
+  const project = sqlite.prepare('SELECT id, host_id FROM projects WHERE id = ?').get(projectId) as
+    { id: string; host_id: string } | undefined;
   if (project === undefined) {
     throw new AppError(ERROR_CODES.PROJECT_NOT_FOUND, 'project not found');
   }
-  const terminal = sqlite
-    .prepare('SELECT id, project_id, cwd FROM terminals WHERE id = ?')
-    .get(terminalId) as TerminalRow | undefined;
+  const terminal = sqlite.prepare(
+    `SELECT t.id, t.project_id, t.cwd, h.kind, h.hostname, h.port, h.username
+       FROM terminals t JOIN hosts h ON h.id = ? WHERE t.id = ?`,
+  ).get(project.host_id, terminalId) as TerminalRow | undefined;
   if (terminal === undefined || terminal.project_id !== projectId) {
     throw new AppError(ERROR_CODES.TERMINAL_NOT_FOUND, 'terminal not found');
   }
-  return terminal;
+  return { ...terminal, host: targetHostOf(terminal) };
 }
 
 // Route registration -----------------------------------------------------------
@@ -178,6 +186,7 @@ export async function registerAttachTicketRoute(app: FastifyInstance): Promise<v
           projectId: params.id,
           terminalId: params.tid,
           cwd: terminal.cwd,
+          host: terminal.host!,
           mode: body.mode,
           takeover: body.takeover === true,
           cols: body.cols,

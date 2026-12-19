@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX } from '@workdeck/shared';
 import { AppError } from './errors.js';
+import { runTarget, type TargetHost } from '../target/runner.js';
 
 /** Minimal project reference needed to address a project's tmux server. */
 export interface TmuxProjectRef {
@@ -22,6 +23,12 @@ export interface TmuxProjectRef {
 export interface TmuxTerminalRef {
   readonly id: string;
   readonly cwd: string;
+}
+
+export type TmuxHost = TargetHost;
+
+function remoteArgs(projectId: string, ...args: string[]): string[] {
+  return ['tmux', '-L', tmuxSocketName(projectId), '-f', '/dev/null', ...args];
 }
 
 /** Workdeck's dedicated tmux config (applies only to Workdeck `-L` servers). */
@@ -102,6 +109,47 @@ export class TmuxManager {
 
   constructor(readonly dataDir: string) {
     this.confPath = path.join(dataDir, 'tmux.conf');
+  }
+
+  /** Remote tmux commands always use the project's isolated server/socket. */
+  async remoteCommand(host: TmuxHost, projectId: string, args: string[]): Promise<void> {
+    const result = await runTarget(host, remoteArgs(projectId, ...args), {
+      dataDir: this.dataDir,
+      timeoutMs: 20_000,
+    });
+    if (result.code !== 0) {
+      if (/Permission denied|Authentication failed/i.test(result.stderr)) {
+        throw new AppError('SSH_AUTH_FAILED', 'SSH authentication failed; configure a key or agent.');
+      }
+      throw new AppError('TMUX_UNAVAILABLE', 'remote tmux command failed');
+    }
+  }
+
+  async remoteHasSession(host: TmuxHost, projectId: string, terminalId: string): Promise<boolean> {
+    const result = await runTarget(host, remoteArgs(projectId, 'has-session', '-t', tmuxSessionName(terminalId)), {
+      dataDir: this.dataDir, timeoutMs: 20_000,
+    });
+    return result.code === 0;
+  }
+
+  async ensureRemoteSession(host: TmuxHost, projectId: string, terminal: TmuxTerminalRef, cols: number, rows: number): Promise<void> {
+    if (await this.remoteHasSession(host, projectId, terminal.id)) return;
+    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows)]);
+    // This isolated server has no user config; turn off Workdeck's status line.
+    await this.remoteCommand(host, projectId, ['set-option', '-g', 'status', 'off']);
+    await this.remoteCommand(host, projectId, ['set-option', '-g', 'default-terminal', 'xterm-256color']);
+  }
+
+  async killRemoteSession(host: TmuxHost, projectId: string, terminalId: string): Promise<void> {
+    await this.remoteCommand(host, projectId, ['kill-session', '-t', tmuxSessionName(terminalId)]);
+  }
+
+  async remoteSessionList(host: TmuxHost, projectId: string): Promise<string[]> {
+    const result = await runTarget(host, remoteArgs(projectId, 'list-sessions', '-F', '#{session_name}'), {
+      dataDir: this.dataDir, timeoutMs: 20_000,
+    });
+    if (result.code !== 0) return [];
+    return result.stdout.split('\n').filter(Boolean);
   }
 
   /** argv prefix shared by every Workdeck tmux invocation. */

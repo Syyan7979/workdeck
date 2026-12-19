@@ -19,6 +19,8 @@ import { isAppError } from './errors.js';
 import { TmuxManager, resolveDataDir } from './manager.js';
 import { noteProcessState } from './observe.js';
 import { verifySession } from './session-check.js';
+import { sshTargetArgs } from '../target/runner.js';
+import { tmuxSocketName, tmuxSessionName } from './manager.js';
 
 /** Bounded wait for the first control frame after connect. */
 const ATTACH_WINDOW_MS = 10_000;
@@ -173,6 +175,7 @@ async function handleConnection(
   }
 
   const key = writerKey(record.projectId, record.terminalId);
+  const host = record.host ?? { kind: 'local' as const, hostname: null, port: null, username: null };
   const wantsWriter = record.mode === 'write';
   if (wantsWriter) {
     const prior = writers.get(key);
@@ -223,12 +226,16 @@ async function handleConnection(
   // Lazy session creation is the agreed seam with the terminal CRUD task:
   // attaching is what guarantees the tmux session exists (idempotently).
   try {
-    await manager.ensureSession(
-      { id: record.projectId },
-      { id: record.terminalId, cwd: record.cwd },
-      record.cols,
-      record.rows,
-    );
+    if (host.kind === 'ssh') {
+      await manager.ensureRemoteSession(host, record.projectId, { id: record.terminalId, cwd: record.cwd }, record.cols, record.rows);
+    } else {
+      await manager.ensureSession(
+        { id: record.projectId },
+        { id: record.terminalId, cwd: record.cwd },
+        record.cols,
+        record.rows,
+      );
+    }
     // The session really exists now — record the observation so the REST
     // DTOs report `running` instead of the pre-attach `starting`.
     noteProcessState(record.terminalId, 'running');
@@ -249,11 +256,15 @@ async function handleConnection(
   // The attachment process only; the tmux session lives in the project's
   // tmux server and outlives this connection.
   try {
-    pty = spawn('tmux', manager.attachArgs(record.projectId, record.terminalId), {
+    const remote = host.kind === 'ssh';
+    const args = remote
+      ? sshTargetArgs(host, ['tmux', '-L', tmuxSocketName(record.projectId), '-f', '/dev/null', 'attach', '-t', tmuxSessionName(record.terminalId)], { dataDir: manager.dataDir, batch: true }).slice(1)
+      : manager.attachArgs(record.projectId, record.terminalId);
+    pty = spawn(remote ? 'ssh' : 'tmux', args, {
       name: 'xterm-256color',
       cols: record.cols,
       rows: record.rows,
-      cwd: record.cwd,
+      ...(remote ? {} : { cwd: record.cwd }),
       env: attachEnv(),
     });
   } catch {

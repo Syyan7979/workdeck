@@ -2,8 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useState, type ReactElement } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
 import { fetchSession } from './api/client';
+import LandingPage from './views/landing/LandingPage';
 import HarnessView from './views/HarnessView';
 import LoginView from './views/LoginView';
+import WorkspacePage from './views/workspace/WorkspacePage';
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
@@ -34,15 +36,7 @@ function useSessionProbe(): SessionState {
   return state;
 }
 
-/** / — redirect by real session state: authenticated → /harness, else /login. */
-function RootRedirect() {
-  const session = useSessionProbe();
-  if (session === 'unknown') {
-    return null;
-  }
-  return <Navigate to={session === 'authenticated' ? '/harness' : '/login'} replace />;
-}
-
+/** Route guard: any unauthenticated route redirects to /login. */
 function RequireAuth({ children }: { children: ReactElement }) {
   const session = useSessionProbe();
   if (session === 'unknown') {
@@ -68,7 +62,22 @@ export default function App() {
               </RequireAuth>
             }
           />
-          <Route path="/" element={<RootRedirect />} />
+          <Route
+            path="/"
+            element={
+              <RequireAuth>
+                <LandingPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/projects/:id"
+            element={
+              <RequireAuth>
+                <WorkspacePage />
+              </RequireAuth>
+            }
+          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>

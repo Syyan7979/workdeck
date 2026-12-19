@@ -112,6 +112,10 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
     const mobileBlock = appCss.slice(mediaStart);
     expect(mobileBlock).toContain('height: var(--wd-viewport-height, 100dvh)');
     expect(mobileBlock).toContain('env(safe-area-inset-bottom)');
+    expect(mobileBlock).toContain('calc(54px + env(safe-area-inset-top))');
+    expect(mobileBlock).toContain('.topbar.landing');
+    expect(mobileBlock).toContain('.settings-dialog');
+    expect(mobileBlock).toContain('padding-top: env(safe-area-inset-top)');
     expect(mobileBlock).toContain('.workspace.mobile-terminal .terminal-pane');
     expect(mobileBlock).toContain('.artifact-feed');
     expect(mobileBlock).toContain('max-width: 100%');

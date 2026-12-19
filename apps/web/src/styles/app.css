@@ -175,6 +175,16 @@
     min-width: 0;
     max-width: 100%;
   }
+  .topbar,
+  .topbar.landing {
+    height: calc(54px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+  .dialog,
+  .dialog.wide,
+  .settings-dialog {
+    padding-top: env(safe-area-inset-top);
+  }
   .terminal-footer {
     height: calc(25px + env(safe-area-inset-bottom));
     padding-bottom: env(safe-area-inset-bottom);

@@ -853,10 +853,13 @@ describe('preferences', () => {
 });
 
 describe('two-device shared state', () => {
-  it('a second authenticated client reads persisted selection and unread/activity state through REST', async () => {
+  it('a second authenticated client receives live project.updated and terminal.updated SSE events and refetches', async () => {
     const t2 = { ...terminalFixture, id: 't2', name: 'Props' };
     const server = {
-      selectedTerminalId: 't1',
+      name: 'The Life Archives',
+      selectedTerminalId: 't1' as string | null,
+      terminalName: 'Main',
+      detailFetches: 0,
       activities: [
         {
           id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
@@ -866,22 +869,31 @@ describe('two-device shared state', () => {
     };
     const projectState = () => ({
       ...projectFixture,
+      name: server.name,
       selectedTerminalId: server.selectedTerminalId,
       terminalCount: 2,
       unreadCount: server.activities.filter((item) => item.readAt === null).length,
     });
+    const terminalState = () => ({ ...terminalFixture, name: server.terminalName });
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       if (url === '/api/v1/projects/p1' && method === 'PATCH') {
-        const body = JSON.parse(String(init?.body)) as { selectedTerminalId?: string };
-        server.selectedTerminalId = body.selectedTerminalId ?? server.selectedTerminalId;
+        const body = JSON.parse(String(init?.body)) as { name?: string; selectedTerminalId?: string | null };
+        if (body.name !== undefined) server.name = body.name;
+        if (body.selectedTerminalId !== undefined) server.selectedTerminalId = body.selectedTerminalId;
         return jsonResponse(200, projectState());
       }
       if (url === '/api/v1/projects/p1' && method === 'GET') {
+        server.detailFetches += 1;
         return jsonResponse(200, {
           project: projectState(),
-          terminals: [terminalFixture, t2],
+          terminals: [terminalState(), t2],
         });
+      }
+      if (url === '/api/v1/projects/p1/terminals/t1' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as { name?: string };
+        if (body.name !== undefined) server.terminalName = body.name;
+        return jsonResponse(200, terminalState());
       }
       if (url.startsWith('/api/v1/projects/p1/activity?')) {
         const unreadOnly = url.includes('unread=true');
@@ -900,39 +912,95 @@ describe('two-device shared state', () => {
       return jsonResponse(404, {});
     });
 
-    // Client A changes the server-persisted terminal selection.
-    const first = await renderHook(() => ({
-      detail: hooks.useProject('p1'),
-      update: hooks.useUpdateProject(),
-    }));
-    await until(() => expect(first.read()?.detail.data?.project.selectedTerminalId).toBe('t1'));
-    await act(async () => {
-      await first.read()?.update.mutateAsync({
-        projectId: 'p1',
-        body: { selectedTerminalId: 't2' },
+    const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        const list = listeners.get(type) ?? [];
+        list.push(listener as (event: MessageEvent<string>) => void);
+        listeners.set(type, list);
+      }
+      close(): void {}
+      constructor(_url: string, options?: EventSourceInit) {
+        expect(options?.withCredentials).toBe(true);
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const dispatchSse = (type: string, event: Record<string, unknown>): void => {
+      const message = { type, data: JSON.stringify(event) } as MessageEvent<string>;
+      act(() => {
+        for (const listener of listeners.get(type) ?? []) {
+          listener(message);
+        }
       });
-    });
-    await until(() => expect(first.read()?.detail.data?.project.selectedTerminalId).toBe('t2'));
-    await act(async () => {
-      root?.unmount();
-    });
-    root = null;
-    container?.remove();
-    container = null;
+    };
 
-    // Client B starts fresh and fetches the shared persisted state.
-    const second = await renderHook(() => ({
-      detail: hooks.useProject('p1'),
-      activity: hooks.useActivity('p1', true),
-      mark: hooks.useMarkActivityRead(),
-    }));
+    // Device B holds only its own query client and listens on the live stream.
+    const second = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return {
+        detail: hooks.useProject('p1'),
+        activity: hooks.useActivity('p1', true),
+        mark: hooks.useMarkActivityRead(),
+      };
+    });
     await until(() => {
-      expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t2');
+      expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t1');
+      expect(second.read()?.detail.data?.terminals[0]?.name).toBe('Main');
       expect(second.read()?.detail.data?.project.unreadCount).toBe(1);
       expect(second.read()?.activity.data?.items.map((item) => item.id)).toEqual(['a1']);
     });
+    const initialFetches = server.detailFetches;
 
-    // Marking read on client B is reflected in that client's shared caches.
+    // Device A changes the persisted terminal selection via its own REST
+    // client; the server broadcasts project.updated to Device B's stream.
+    await hooks.patchProject('p1', { selectedTerminalId: 't2' });
+    expect(server.detailFetches).toBe(initialFetches);
+    dispatchSse('project.updated', {
+      id: 'evt-project-updated',
+      type: 'project.updated',
+      projectId: 'p1',
+      occurredAt: '2026-12-19T07:20:00.000Z',
+      payload: projectState(),
+    });
+    await until(() => {
+      expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t2');
+    });
+    expect(server.detailFetches).toBeGreaterThan(initialFetches);
+
+    // Device A renames a terminal; terminal.updated refetches the project
+    // detail cache (including its Terminal[] list).
+    const beforeRename = server.detailFetches;
+    await hooks.patchTerminal('p1', 't1', { name: 'Renamed remotely' });
+    expect(server.detailFetches).toBe(beforeRename);
+    dispatchSse('terminal.updated', {
+      id: 'evt-terminal-updated',
+      type: 'terminal.updated',
+      projectId: 'p1',
+      occurredAt: '2026-12-19T07:21:00.000Z',
+      payload: terminalState(),
+    });
+    await until(() => {
+      expect(second.read()?.detail.data?.terminals[0]?.name).toBe('Renamed remotely');
+    });
+    expect(server.detailFetches).toBeGreaterThan(beforeRename);
+
+    // Another project's event is ignored by this project-scoped client.
+    server.selectedTerminalId = 't1';
+    const beforeOtherProject = server.detailFetches;
+    dispatchSse('project.updated', {
+      id: 'evt-other-project',
+      type: 'project.updated',
+      projectId: 'p2',
+      occurredAt: '2026-12-19T07:22:00.000Z',
+      payload: { selectedTerminalId: 't1' },
+    });
+    await settle();
+    expect(server.detailFetches).toBe(beforeOtherProject);
+    expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t2');
+    server.selectedTerminalId = 't2';
+
+    // Marking read on Device B is reflected in its shared caches.
     await act(async () => {
       await second.read()?.mark.mutateAsync({ projectId: 'p1', eventId: 'a1' });
     });

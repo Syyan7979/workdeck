@@ -249,6 +249,9 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
     }
     reply.hijack();
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    // Establish the stream immediately so clients (EventSource/fetch) resolve
+    // before the first event is published.
+    reply.raw.flushHeaders();
     const write = (entry: SseEvent): void => {
       reply.raw.write(`id: ${entry.id}\nevent: ${entry.type}\ndata: ${JSON.stringify(entry)}\n\n`);
     };

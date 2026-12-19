@@ -273,8 +273,17 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
     if (row === undefined) {
       throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project could not be persisted.');
     }
+    const project = await toProjectDTOFull(row);
+    // Two-device sync: publish safe changed fields (no host paths) on the
+    // shared SSE stream so remote clients refetch the authoritative Project.
+    fastify.activityPublisher.publishEvent('project.updated', id, {
+      id,
+      name: project.name,
+      selectedTerminalId: project.selectedTerminalId,
+      created: true,
+    });
     reply.code(201);
-    return toProjectDTOFull(row);
+    return project;
   });
 
   fastify.get(`${apiPrefix}/projects`, { preHandler: requireAuth }, async (request) => {
@@ -351,7 +360,18 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
         })
         .where(eq(projectsTable.id, id))
         .run();
-      return toProjectDTOFull(findProject(id));
+      const project = await toProjectDTOFull(findProject(id));
+      // Two-device sync: remote selection/name changes refetch the authoritative
+      // Project; publish only safe changed fields (never host paths).
+      fastify.activityPublisher.publishEvent('project.updated', id, {
+        id,
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.selectedTerminalId !== undefined
+          ? { selectedTerminalId: body.selectedTerminalId }
+          : {}),
+        updatedAt: now,
+      });
+      return project;
     },
   );
 

@@ -655,12 +655,11 @@ export function useActivityEvents(
         return;
       }
       if (parsed.data.type === 'project.updated' || parsed.data.type === 'terminal.updated') {
-        // Two-device resume/sync: remote selection, unread counts or terminal
-        // metadata changes refetch the authoritative project detail.
+        // Two-device resume/sync: remote selection, name, unread counts or
+        // terminal metadata/status changes refetch the authoritative project
+        // detail (Terminal[] included) and the project list summaries.
         void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
-        if (parsed.data.type === 'project.updated') {
-          void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
-        }
+        void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
         return;
       }
       if (parsed.data.type === 'activity.read') {

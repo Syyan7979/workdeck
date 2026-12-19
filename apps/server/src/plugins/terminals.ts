@@ -97,6 +97,28 @@ function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey
 const CREATE_TERMINAL_OPERATION_TYPE = 'create_terminal';
 
 /**
+ * Safe terminal.updated SSE payload: identity, display metadata and observed
+ * states only. Absolute cwd/startup command and terminal bytes stay out of
+ * the stream (clients refetch the authoritative DTO on the event).
+ */
+function safeTerminalEventPayload(terminal: Terminal): Record<string, unknown> {
+  return {
+    id: terminal.id,
+    projectId: terminal.projectId,
+    name: terminal.name,
+    directoryMode: terminal.directoryMode,
+    branch: terminal.branch,
+    runtime: terminal.runtime,
+    fontPx: terminal.fontPx,
+    transport: terminal.transport,
+    process: terminal.process,
+    activity: terminal.activity,
+    unreadCount: terminal.unreadCount,
+    updatedAt: terminal.updatedAt,
+  };
+}
+
+/**
  * Provisional grid for a restart nobody is attached to yet; the first
  * attach/resize makes the real client geometry win.
  */
@@ -134,6 +156,18 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       throw new AppError(ERROR_CODES.TERMINAL_NOT_FOUND, 'Terminal not found.');
     }
     return row;
+  }
+
+  /** Publish the live terminal's safe DTO fields for two-device sync. */
+  function publishTerminalUpdated(projectId: string, terminalId: string): void {
+    const terminal = loadTerminalDTO(options, terminalId);
+    if (terminal !== undefined) {
+      fastify.activityPublisher.publishEvent(
+        'terminal.updated',
+        projectId,
+        safeTerminalEventPayload(terminal),
+      );
+    }
   }
 
   fastify.get(`${apiPrefix}/projects/:id/git/branches`, { preHandler: requireAuth }, async (request) => {
@@ -422,6 +456,8 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         throw error;
       }
 
+      // Two-device sync: a created terminal is announced with its safe fields.
+      publishTerminalUpdated(project.id, terminalId);
       reply.code(202);
       return operationEnvelope(operationId);
     },
@@ -508,6 +544,11 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       if (updated === undefined) {
         throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Terminal could not be read back.');
       }
+      fastify.activityPublisher.publishEvent(
+        'terminal.updated',
+        id,
+        safeTerminalEventPayload(updated),
+      );
       return updated;
     },
   );
@@ -555,6 +596,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             .where(eq(terminalsTable.id, tid))
             .run();
           noteProcessState(tid, 'stopped');
+          publishTerminalUpdated(id, tid);
         },
       });
     },
@@ -610,6 +652,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             .where(eq(terminalsTable.id, tid))
             .run();
           noteProcessState(tid, 'running');
+          publishTerminalUpdated(id, tid);
         },
       });
     },
@@ -661,6 +704,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             .from(terminalsTable)
             .where(and(eq(terminalsTable.id, tid), eq(terminalsTable.projectId, id)))
             .get();
+          const deletedTerminal = loadTerminalDTO(options, tid);
           const artifactIds = options.db
             .select({ id: artifactsTable.id })
             .from(artifactsTable)
@@ -692,7 +736,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           // Metadata ONLY — files and the cwd are never touched.
           options.db.delete(terminalsTable).where(eq(terminalsTable.id, tid)).run();
           // Selection fix-up: a deleted terminal can no longer be selected.
-          options.db
+          const selectionFix = options.db
             .update(projectsTable)
             .set({ selectedTerminalId: null, updatedAt: now })
             .where(and(eq(projectsTable.id, id), eq(projectsTable.selectedTerminalId, tid)))
@@ -706,6 +750,19 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             .run();
           forgetProcessState(tid);
           fastify.artifactRegistration.revokeTerminal(tid);
+          fastify.activityPublisher.publishEvent(
+            'terminal.updated',
+            id,
+            deletedTerminal === undefined
+              ? { id: tid, projectId: id, deleted: true }
+              : { ...safeTerminalEventPayload(deletedTerminal), deleted: true },
+          );
+          if (selectionFix.changes > 0) {
+            fastify.activityPublisher.publishEvent('project.updated', id, {
+              id,
+              selectedTerminalId: null,
+            });
+          }
           if (artifactIds.length > 0) {
             fastify.activityPublisher.publishEvent('artifact.updated', id, {
               artifactIds,

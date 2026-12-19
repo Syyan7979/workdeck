@@ -255,7 +255,7 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     await expect(dialog).toBeVisible();
     await dialog.getByLabel('Terminal name').fill('main');
     await dialog.locator('.option').filter({ hasText: 'Automatic worktree' }).click();
-    await expect(dialog.locator('#wd-worktree-base')).toHaveValue('feature/g3-base');
+    await expect(dialog.locator('#wd-worktree-base')).toHaveValue('refs/heads/feature/g3-base');
     await dialog.getByRole('button', { name: 'Preview worktree' }).click();
     await expect(dialog.getByText(/Will create workdeck\/main at/)).toBeVisible();
     await dialog.getByRole('button', { name: 'Confirm this plan' }).click();

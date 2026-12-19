@@ -520,23 +520,23 @@ export default function NewSessionWizard() {
                 }}
               />
             )}
-            <div className="hint">Paste an absolute path or browse the local filesystem.</div>
+            <div className="hint">Paste an absolute path or browse the {wizard.kind === 'ssh' ? 'remote' : 'local'} filesystem.</div>
           </div>
-          {probe.isPending && <div className="small">Checking directory…</div>}
-          {!probe.isPending && probe.error !== null && (
+          {activeProbe.isPending && <div className="small">Checking directory…</div>}
+          {!activeProbe.isPending && activeProbe.error !== null && (
             <div className="error" role="alert">
-              {safeMessage(probe.error, 'The directory could not be checked.')}
+              {safeMessage(activeProbe.error, 'The directory could not be checked.')}
             </div>
           )}
-          {!probe.isPending && probe.error === null && probe.data !== undefined && !probe.data.accessible && (
+          {!activeProbe.isPending && activeProbe.error === null && activeProbe.data !== undefined && !activeProbe.data.accessible && (
             <div className="error" role="alert">
               The directory is not accessible.
             </div>
           )}
-          {!probe.isPending &&
-            probe.error === null &&
-            probe.data !== undefined &&
-            probe.data.accessible && <div id="git-detect" className="small">{gitDetectLine(probe.data)}</div>}
+          {!activeProbe.isPending &&
+            activeProbe.error === null &&
+            activeProbe.data !== undefined &&
+            activeProbe.data.accessible && <div id="git-detect" className="small">{gitDetectLine(activeProbe.data)}</div>}
         </>
       )}
       {wizard.step === 3 && (

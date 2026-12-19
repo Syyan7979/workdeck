@@ -30,7 +30,12 @@ const api = vi.hoisted(() => {
     createResult: unknown;
     directories: unknown;
     createFails: boolean;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false };
+    planAction: 'create' | 'reuse';
+    planId: number;
+    planError: string | null;
+    planStaleOnce: boolean;
+    runtimeMissingOnce: boolean;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -62,7 +67,9 @@ const api = vi.hoisted(() => {
   return { calls, sent, clipboardWrites, env, state, mutation, record };
 });
 
-vi.mock('../../api/hooks', () => ({
+vi.mock('../../api/hooks', async () => {
+  const { ApiError } = await import('../../api/client');
+  return {
   useProject: () => ({
     data: api.state.project === null ? undefined : { project: api.state.project, terminals: api.state.terminals },
     isLoading: api.state.project === null,
@@ -78,6 +85,14 @@ vi.mock('../../api/hooks', () => ({
       if (api.state.createFails) {
         throw new Error('boom');
       }
+      if (api.state.planStaleOnce) {
+        api.state.planStaleOnce = false;
+        throw new ApiError(409, 'PLAN_STALE', 'Preview expired.');
+      }
+      if (api.state.runtimeMissingOnce) {
+        api.state.runtimeMissingOnce = false;
+        throw new ApiError(422, 'RUNTIME_NOT_FOUND', 'Claude Code binary was not found on this host.');
+      }
       return api.state.createResult;
     },
     isPending: false,
@@ -87,14 +102,19 @@ vi.mock('../../api/hooks', () => ({
   useRestartTerminal: () => api.mutation('restartTerminal'),
   useDeleteTerminal: () => api.mutation('deleteTerminal'),
   useDirectories: () => ({ data: api.state.directories ?? undefined }),
-}));
+  };
+});
 
 vi.mock('../../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/client')>();
   return {
     ...actual,
-    fetchBranches: async () => ({ currentBranch: 'feature/current', head: 'abc123', branches: [{ ref: 'refs/heads/feature/current', label: 'feature/current', kind: 'local', commit: 'abc123' }], worktreeEnabled: true }),
-    planWorktree: async (_id: string, body: { branch: string }) => ({ planId: 'plan-1', expiresAt: '2099-01-01T00:00:00Z', action: 'create', canonicalPath: `/tmp/worktrees/${body.branch}`, branch: body.branch, baseCommit: 'abc123', existingBranch: false }),
+    fetchBranches: async () => ({ currentBranch: 'feature/current', head: 'abc123', branches: [{ ref: 'refs/heads/feature/current', label: 'feature/current', kind: 'local', commit: 'abc123' },{ref:'refs/remotes/origin/release',label:'origin/release',kind:'remote',commit:'def456'}], worktreeEnabled: true }),
+    planWorktree: async (_id: string, body: { branch: string }) => {
+      api.state.planId += 1;
+      if (api.state.planError) throw new Error(api.state.planError);
+      return { planId: `plan-${api.state.planId}`, expiresAt: '2099-01-01T00:00:00Z', action: api.state.planAction, canonicalPath: `/real/canonical/${body.branch}`, branch: body.branch, baseCommit: 'abc123', existingBranch: api.state.planAction === 'reuse' };
+    },
   };
 });
 
@@ -261,6 +281,11 @@ beforeEach(() => {
   ];
   api.state.createResult = makeTerminal({ id: 't-new', name: 'New' });
   api.state.directories = directoryListing;
+  api.state.planAction = 'create';
+  api.state.planId = 0;
+  api.state.planError = null;
+  api.state.planStaleOnce = false;
+  api.state.runtimeMissingOnce = false;
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -660,6 +685,83 @@ describe('new terminal modal', () => {
     expect(container?.querySelector('[role="dialog"] #wd-custom-command')).toBeNull();
     click(grid[3] ?? null);
     expect(container?.querySelector('[role="dialog"] #wd-custom-command')).not.toBeNull();
+  });
+
+  it('tracks generated worktree branches, preserves overrides until reset, and searches local and remote refs', async () => {
+    api.state.project = makeProject({ git: { available:true, isRepo:true, currentBranch:'feature/current', head:'abc123', worktreeEnabled:true } });
+    renderWorkspace();
+    openModal();
+    await settle();
+    click([...container!.querySelectorAll('.option')].find(option => option.textContent?.includes('Automatic worktree')));
+    await settle();
+    const branch = container?.querySelector<HTMLInputElement>('#wd-worktree-branch');
+    expect(branch?.value).toBe('workdeck/terminal');
+    type(container?.querySelector('#wd-new-terminal-name'), 'My Terminal');
+    expect(branch?.value).toBe('workdeck/my-terminal');
+    type(branch, 'feature/manual');
+    type(container?.querySelector('#wd-new-terminal-name'), 'Renamed');
+    expect(branch?.value).toBe('feature/manual');
+    click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Reset generated branch')) ?? null);
+    expect(branch?.value).toBe('workdeck/renamed');
+    expect(container?.querySelector<HTMLSelectElement>('#wd-worktree-base')?.value).toBe('refs/heads/feature/current');
+    type(container?.querySelector('#wd-worktree-search'), 'release');
+    await settle();
+    expect([...container!.querySelectorAll('#wd-worktree-base option')].map(option => option.textContent)).toContain('origin/release');
+  });
+
+  it('previews canonical create/reuse paths, requires explicit confirmation, and replans stale plans', async () => {
+    api.state.project = makeProject({ git: { available:true, isRepo:true, currentBranch:'feature/current', head:'abc123', worktreeEnabled:true } });
+    renderWorkspace();
+    openModal();
+    click([...container!.querySelectorAll('.option')].find(option => option.textContent?.includes('Automatic worktree')));
+    type(container?.querySelector('#wd-new-terminal-name'), 'Props');
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Preview worktree') ?? null);
+    await settle();
+    expect(container?.textContent).toContain('Will create workdeck/props at /real/canonical/workdeck/props');
+    // First create attempt only produces a preview; no terminal request is made.
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(api.calls.filter(call => call.name === 'createTerminal')).toHaveLength(0);
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Confirm this plan') ?? null);
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(api.calls.find(call => call.name === 'createTerminal')?.vars).toMatchObject({
+      body: { directory: { mode:'auto', branch:'workdeck/props', baseRef:'refs/heads/feature/current', planId:'plan-2' } },
+    });
+
+  });
+
+  it('shows a real reuse plan path and stale plans require a refreshed preview', async () => {
+    api.state.planAction = 'reuse';
+    api.state.project = makeProject({ git: { available:true, isRepo:true, currentBranch:'feature/current', head:'abc123', worktreeEnabled:true } });
+    renderWorkspace(); openModal();
+    click([...container!.querySelectorAll('.option')].find(option => option.textContent?.includes('Automatic worktree')));
+    type(container?.querySelector('#wd-new-terminal-name'), 'Reuse');
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Preview worktree') ?? null);
+    await settle();
+    expect(container?.textContent).toContain('Will reuse workdeck/reuse at /real/canonical/workdeck/reuse');
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Confirm this plan') ?? null);
+    api.state.planStaleOnce = true;
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(container?.textContent).toContain('plan changed or is stale');
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Preview worktree') ?? null);
+    await settle();
+    expect(container?.querySelector('button')?.textContent).not.toContain('Confirm this plan');
+    expect([...container!.querySelectorAll('button')].some(button => button.textContent === 'Confirm this plan')).toBe(true);
+  });
+
+  it('surfaces the server RUNTIME_NOT_FOUND response without substituting another runtime', async () => {
+    api.state.runtimeMissingOnce = true;
+    renderWorkspace(); openModal();
+    type(container?.querySelector('#wd-new-terminal-name'), 'Claude task');
+    click([...container!.querySelectorAll('.runtime-grid button')].find(button => button.textContent === 'Claude Code'));
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(container?.textContent).toContain('Claude Code binary was not found on this host.');
+    expect(api.calls.find(call => call.name === 'createTerminal')?.vars).toMatchObject({
+      body: { launch: { runtime:'claude' } },
+    });
   });
 
   it('validates a required name and an absolute custom path', () => {

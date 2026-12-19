@@ -11,7 +11,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { CreateTerminalBody, Project, Terminal } from '@workdeck/shared';
-import { ApiError } from '../../api/client';
+import { ApiError, OperationError } from '../../api/client';
 import { fetchBranches, planWorktree, type WorktreePlan } from '../../api/client';
 import { useCreateTerminal, useDirectories, useUpdateProject, type DirectoryEntry } from '../../api/hooks';
 import Icon from '../../components/Icon';
@@ -43,7 +43,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   const [command, setCommand] = useState('');
   const [branch, setBranch] = useState('');
   const [branchTouched, setBranchTouched] = useState(false);
-  const [baseRef, setBaseRef] = useState(project.git.currentBranch ?? '');
+  const [baseRef, setBaseRef] = useState(project.git.currentBranch === null ? '' : project.git.currentBranch.startsWith('refs/') ? project.git.currentBranch : `refs/heads/${project.git.currentBranch}`);
   const [branchSearch, setBranchSearch] = useState('');
   const [plan, setPlan] = useState<WorktreePlan | null>(null);
   const [confirmedPlan, setConfirmedPlan] = useState<string | null>(null);
@@ -58,7 +58,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   const generatedBranch = `workdeck/${(name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal')}`;
   const branchValue = branchTouched ? branch : generatedBranch;
   const [branches, setBranches] = useState<{ref:string;label:string}[]>([]);
-  useEffect(() => { let active = true; void fetchBranches(project.id, branchSearch).then((result) => { if (active) { setBranches(result.branches); if (result.currentBranch) setBaseRef((old) => old || result.currentBranch || ''); } }).catch(() => undefined); return () => { active = false; }; }, [project.id, branchSearch]);
+  useEffect(() => { let active = true; void fetchBranches(project.id, branchSearch).then((result) => { if (active) { setBranches(result.branches); if (result.currentBranch && baseRef === '') setBaseRef(result.branches.find(ref => ref.label === result.currentBranch)?.ref ?? result.currentBranch); } }).catch(() => undefined); return () => { active = false; }; }, [project.id, branchSearch]);
 
   function openBrowse(): void {
     setBrowseFolder(customPath.trim().length > 0 ? customPath.trim() : project.rootPath);
@@ -88,11 +88,11 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
       if (mode === 'root') directory = { mode: 'root' };
       else if (mode === 'custom') directory = { mode: 'custom', path: customPath.trim() };
       else {
-        const nextPlan = await planWorktree(project.id, { name: trimmed, branch: branchValue, ...(baseRef ? { baseRef } : {}) });
-        if (plan === null || plan.planId !== nextPlan.planId || confirmedPlan !== nextPlan.planId) {
+        if (plan === null || confirmedPlan !== plan.planId) {
+          const nextPlan = await planWorktree(project.id, { name: trimmed, branch: branchValue, ...(baseRef ? { baseRef } : {}) });
           setPlan(nextPlan); setConfirmedPlan(null); setError('The worktree plan is ready. Review the actual path and confirm before creating.'); return;
         }
-        directory = { mode: 'auto', branch: branchValue, ...(baseRef ? { baseRef } : {}), planId: nextPlan.planId };
+        directory = { mode: 'auto', branch: branchValue, ...(baseRef ? { baseRef } : {}), planId: plan.planId };
       }
       const terminal = await createTerminal.mutateAsync({
         projectId: project.id,
@@ -107,7 +107,8 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
     } catch (failure) {
       // Server-side validation/operation failure: keep the modal open with
       // the safe server message; the inputs survive for correction.
-      if (failure instanceof ApiError && ['PLAN_STALE', 'WORKTREE_PATH_CONFLICT'].includes(failure.code)) {
+      const failureCode = failure instanceof ApiError ? failure.code : failure instanceof OperationError ? failure.operation.error?.code : null;
+      if (failureCode !== null && failureCode !== undefined && ['PLAN_STALE', 'WORKTREE_PATH_CONFLICT'].includes(failureCode)) {
         setPlan(null);
         setConfirmedPlan(null);
         setError('The worktree plan changed or is stale. Refresh the preview and confirm the updated plan.');

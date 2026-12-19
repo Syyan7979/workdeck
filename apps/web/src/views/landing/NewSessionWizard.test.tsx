@@ -27,20 +27,10 @@ const wiz = vi.hoisted(() => ({
   createSucceeds: true,
   draft: null as Record<string, unknown> | null,
   challengeAnswers: [] as Array<Record<string, unknown>>,
+  fetchCalls: [] as Array<{url:string; body:Record<string,unknown>}>,
+  draftDirectoryRequests: [] as string[],
+  draftProbeRequests: [] as string[],
 }));
-
-vi.mock('../../api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../api/client')>();
-  return {
-    ...actual,
-    createHostConnection: async () => wiz.draft,
-    answerHostChallenge: async (_id: string, challengeId: string, body: Record<string, unknown>) => {
-      wiz.challengeAnswers.push({ challengeId, ...body });
-      return { connectionId: 'draft-ssh', kind: 'ssh', state: 'ready', host: { id: 'remote-host' } };
-    },
-    deleteHostConnection: async () => undefined,
-  };
-});
 
 vi.mock('../../api/hooks', () => ({
   useHosts: () => ({ data: wiz.hosts, isPending: false, error: null }),
@@ -54,8 +44,8 @@ vi.mock('../../api/hooks', () => ({
     isPending: false,
     error: wiz.probeErrors[path] ?? null,
   }),
-  useDraftDirectories: () => ({ data: undefined, isPending: false, error: null }),
-  useDraftProbe: () => ({ data: undefined, isPending: false, error: null }),
+  useDraftDirectories: (id: string, path: string) => { if(id) wiz.draftDirectoryRequests.push(`${id}:${path}`); return { data: wiz.directories[path], isPending: false, error: null }; },
+  useDraftProbe: (id: string, path: string) => { if(id) wiz.draftProbeRequests.push(`${id}:${path}`); return { data: wiz.probes[path], isPending: false, error: null }; },
   useCreateProject: () => ({
     isPending: false,
     mutate: (body: Record<string, unknown>, opts: { onSuccess?: (project: { id: string }) => void }) => {
@@ -185,6 +175,30 @@ beforeEach(() => {
   wiz.createSucceeds = true;
   wiz.draft = { connectionId: 'draft-ssh', kind: 'ssh', state: 'challenges', challenges: [{ challengeId: 'challenge-fp', kind: 'host_key_fingerprint', fingerprint: 'SHA256:test-fingerprint' }] };
   wiz.challengeAnswers = [];
+  wiz.fetchCalls = [];
+  wiz.draftDirectoryRequests = [];
+  wiz.draftProbeRequests = [];
+  let answers = 0;
+  vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
+    wiz.fetchCalls.push({ url, body });
+    if (url.endsWith('/host-connections') && init?.method === 'POST') return Response.json(wiz.draft);
+    if (url.includes('/challenges/')) {
+      wiz.challengeAnswers.push({ ...body });
+      answers += 1;
+      const snapshots = [
+        { connectionId:'draft-ssh', kind:'ssh', state:'challenges', challenges:[{challengeId:'passphrase',kind:'key_passphrase',prompt:'Key passphrase'}] },
+        { connectionId:'draft-ssh', kind:'ssh', state:'challenges', challenges:[{challengeId:'password',kind:'password',prompt:'Password'}] },
+        { connectionId:'draft-ssh', kind:'ssh', state:'ready', host:{id:'remote-host',kind:'ssh',label:'Remote',connection:'connected'} },
+      ];
+      return Response.json(snapshots[Math.min(answers - 1, 2)]);
+    }
+    if (url.includes('/directories?')) return Response.json(listingDev);
+    if (url.endsWith('/probe-directory')) return Response.json(repoProbe);
+    if (url.includes('/host-connections/')) return new Response(null, { status: 204 });
+    return Response.json({});
+  });
   useUiStore.getState().resetWizard();
 });
 
@@ -196,7 +210,79 @@ it('shows a host fingerprint, requires acceptance and keeps auth secrets out of 
   expect(container?.textContent).toContain('SHA256:test-fingerprint');
   expect(useUiStore.getState().wizard).not.toHaveProperty('secret');
   await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Accept fingerprint'))!);
-  expect(wiz.challengeAnswers).toEqual([{ challengeId: 'challenge-fp', accepted: true }]);
+  expect(wiz.challengeAnswers).toEqual([{ accepted: true }]);
+  expect(wiz.fetchCalls.at(-1)?.url).toContain('/challenges/challenge-fp');
+});
+
+it('sends sequential passphrase/password challenges ephemerally and creates SSH drafts with selected auth kind', async () => {
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-ssh-host') ?? document.createElement('input'), 'ssh.example.test');
+  const auth = container?.querySelector<HTMLSelectElement>('#wd-ssh-auth');
+  await act(async () => { if(auth) { auth.value='agent'; auth.dispatchEvent(new Event('change',{bubbles:true})); } });
+  await click(primary());
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Accept fingerprint'))!);
+  const secret = container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]');
+  expect(secret?.type).toBe('password');
+  await setInputValue(secret!, 'private-passphrase');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
+  await setInputValue(container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, 'private-password');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
+  expect(container?.querySelector('.wizard-step.current')?.textContent).toContain('Directory');
+  expect(wiz.fetchCalls[0]?.body).toMatchObject({kind:'ssh',authKind:'agent',hostname:'ssh.example.test'});
+  expect(wiz.challengeAnswers).toEqual([{accepted:true},{accepted:true,value:'private-passphrase'},{accepted:true,value:'private-password'}]);
+  expect(JSON.stringify(useUiStore.getState())).not.toContain('private-passphrase');
+  expect(JSON.stringify(useUiStore.getState())).not.toContain('private-password');
+  expect(localStorage.length).toBe(0);
+});
+
+it('requires explicit reacceptance of a changed host key and rejects it safely', async () => {
+  wiz.draft = { connectionId:'draft-ssh', kind:'ssh', state:'challenges', challenges:[{challengeId:'changed-key',kind:'host_key_changed',fingerprint:'SHA256:new-key'}] };
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-ssh-host') ?? document.createElement('input'), 'ssh.example.test');
+  await click(primary());
+  expect(container?.textContent).toContain('WARNING: Host key changed');
+  expect(container?.textContent).toContain('SHA256:new-key');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Reject'))!);
+  expect(container?.textContent).toContain('SSH host verification was rejected');
+  expect(wiz.fetchCalls.some(call => call.url.endsWith('/challenges/changed-key') && call.body.accepted === false)).toBe(true);
+});
+
+it('shows retry on authentication failure and starts a fresh draft when retried', async () => {
+  wiz.draft = { connectionId:'failed-draft', kind:'ssh', state:'failed' };
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-ssh-host') ?? document.createElement('input'), 'ssh.example.test');
+  await click(primary());
+  expect(container?.textContent).toContain('SSH connection failed');
+  await click([...container!.querySelectorAll('button')].find(button => button.textContent?.includes('Retry SSH connection'))!);
+  await click(primary());
+  expect(wiz.fetchCalls.filter(call => call.url.endsWith('/host-connections'))).toHaveLength(2);
+});
+
+it('uses ready SSH draft browse and probe results and retains wizard fields when navigating back', async () => {
+  wiz.draft = { connectionId:'draft-ssh', kind:'ssh', state:'challenges', challenges:[{challengeId:'fp',kind:'host_key_fingerprint',fingerprint:'SHA256:ok'}] };
+  wiz.directories['/home/dev'] = listingDev;
+  wiz.probes['/home/dev/proj'] = repoProbe;
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-ssh-host') ?? document.createElement('input'), 'ssh.example.test');
+  await click(primary());
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Accept fingerprint'))!);
+  for (const value of ['passphrase-value', 'password-value']) {
+    await setInputValue(container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]')!, value);
+    await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Submit securely'))!);
+  }
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-wizard-root') ?? document.createElement('input'), '/home/dev/proj');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent === 'Browse')!);
+  expect(container?.textContent).toContain('Directory explorer');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Select directory'))!);
+  expect(wiz.draftDirectoryRequests).toContain('draft-ssh:/home/dev/proj');
+  expect(wiz.draftProbeRequests).toContain('draft-ssh:/home/dev/proj');
+  await click(primary());
+  await click([...container!.querySelectorAll('button.wizard-step.complete')][0]!);
+  expect((container?.querySelector('#wd-ssh-host') as HTMLInputElement)?.value).toBe('ssh.example.test');
 });
 
 afterEach(async () => {

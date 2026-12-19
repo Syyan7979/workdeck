@@ -178,3 +178,53 @@ Landed on main in two rounds and pushed (main @ `7a4ef81ff3af`).
 
 - **G2 is COMPLETE**: SQLite CRUD, empty sessions, persisted selection, root/custom modes, lifecycle/reconciliation, preferences/font — with restart survival, 409 stop-confirm, rollback-on-conflict and the visual-fidelity comparison as exit evidence. No capabilities beyond G0–G2 are claimed.
 - G3 (SSH and Git/worktrees) is the active next gate; G3–G6/G4A remain not started.
+
+---
+
+## 2026-12-19 — G3: SSH and Git/worktrees
+
+**Integration**
+
+- Fast-forward integrated `4c19291fde6a..cd79d1f4c572`; main is at pushed HEAD `cd79d1f4c5720e8ec0d27807ac80b99d6f3b3cd7`.
+- Integration comprised **17 commits** and **20 files** (+1622/-173); working tree reported clean.
+- SSH foundation: `5e9e1a0` added the target runner, secure connection drafts/challenges, remote browsing/probe and project creation, with real-sshd tests; `e528044` made harness cleanup reliable; `4c19291` preserved lint failure causes. Managed `known_hosts` is strict, fingerprint acceptance is explicit, and secrets are ephemeral.
+- Git/worktree implementation: `35475c1`, `a0c3cc7`, `5873d67`, `c0e2435`, `b98f6a0`. Plans use actual target refs without fetching and are user/project-bound; execution locks and rechecks branch/path/base. Supports worktree reuse/create, non-main base, existing branch without `-b`, dirty-worktree preservation, root/custom/auto modes, runtime validation and DTO fields. Runtime launch interface is fulfilled through remote attach.
+- Remote terminal: `3c19d17`, `c1e91ec`, `9771c7f`, `d415a4a`, `5951ef1` implement remote `ssh -tt`/node-pty, host-bound tickets, binary relay, resize, takeover/reconnect, project isolation, runtime propagation and target-shell fallback. Resize was verified at **103×31**.
+- Web: `3d34108`, `8fdc008`, `82e2d5f`, `85951bf`, `9e23c56` implement the real SSH wizard/challenges/browse/probe, auto-worktree plan/base/preview, runtime failures and three e2e flows. Integration fixes: `4cdb29c` (lint) and `cd79d1f` (draft ID and Git repository eligibility).
+
+**Integration verification (combined, actual outcome)**
+
+- **PASS (90s; aggregate only; no per-step counts reported)**:
+  `rm -rf node_modules apps/server/node_modules apps/web/node_modules packages/shared/node_modules packages/database/node_modules && pnpm install --frozen-lockfile && pnpm -r typecheck && pnpm lint && pnpm -r build && pnpm test && pnpm test:e2e && RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare`
+- The final integration e2e run reported **3 passed** after the integration fix. The visual compare was included in the aggregate PASS; no separate visual count or measured diff was reported for this run.
+- Task-level test results (from their respective tasks, **not counts from the integrated run**): SSH initial suite **114**; remote stream/runtime **116**; Git final server **125**, shared **74**, database **16**; web final **119/120**. These counts are not attributed to the combined integration run.
+
+**Post-review security hardening**
+
+- Security review passed commit `b49f369` on main after identifying two gaps: SSH could trust system-global `known_hosts` in addition to the managed file, and WebSocket requests missing an `Origin` could bypass the origin check.
+- Hardening in `b49f369`: every production SSH path through `sshTargetArgs` now sets `UserKnownHostsFile=<WORKDECK_DATA_DIR>/known_hosts`, `GlobalKnownHostsFile=/dev/null`, and `StrictHostKeyChecking=yes`. The WebSocket stream now rejects a missing or mismatched `Origin` with close code **1008**, before authentication or ticket consumption; valid clients supply the matching `Origin`.
+- Focused post-fix runner/local-stream/remote-stream tests: **17 passed**; focused ESLint on **5 files** passed. The security reviewer did not rerun tests.
+
+**Final post-hardening verification**
+
+- The first check chain stopped at typecheck because generated `node_modules/.pnpm/node_modules/fastify` pointed into a removed task worktree. The generated peer symlink was repaired; this was not a source type defect. Commit `6dbf8f2` contains Fastify plugin type-only imports. No `preserveSymlinks` or tsconfig change was made.
+- `pnpm install --frozen-lockfile` — PASS; lockfile unchanged. After repairing the generated link and applying the type-only import fix, the remaining checks ran under `opencode-bounded` and passed:
+  - `pnpm -r typecheck` — PASS, all four packages.
+  - `pnpm lint` — PASS.
+  - `pnpm -r build` — PASS (Vite emitted a chunk-size warning).
+  - `pnpm test` — PASS, **339 total**: shared **74**, database **16**, web **120**, server **129**.
+  - `pnpm test:e2e` — PASS, **3 tests**.
+  - `RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare` — PASS, desktop and mobile (**2**); no per-state diff measurements were printed.
+- This final run verifies the post-hardening state, including the previously implementer-reported **129**-test server suite. The earlier full G3 integration verify remains an aggregate PASS (90s); the checks above supply the final, post-hardening evidence rather than replacing its reported result.
+- Earlier project reference evidence: `design/reference/v1.1` SHA256SUMS **16/16** passed and `apps/web/src/styles/original.css` was verified byte-identical to the reference.
+
+**Limitations and handling**
+
+- Password prompting could not be fully tested against a non-root sshd because `UsePAM` was unavailable. Passphrase PTY flow and password error/re-authentication paths were tested.
+- No external/public deployment or physical-device testing was performed.
+- No destructive Git actions or silent fetch were performed. Ambiguous pre-existing sshd PID and temporary directories were preserved.
+
+**Gate status**
+
+- **G3 is COMPLETE**: feature implementation at `cd79d1f`, security hardening at `b49f369`, and Fastify type-only imports at `6dbf8f2`. The original combined integration verify reported aggregate PASS only; final post-hardening package, test, e2e and visual checks are detailed above.
+- G4 — runtime activity, unread/read state, and in-app notifications/push as appropriate — is the active next gate; it is not started.

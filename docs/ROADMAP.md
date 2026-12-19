@@ -62,13 +62,17 @@ implementation has progressed and does not modify any exit evidence.
 - **G2 — Project and terminal lifecycle: COMPLETE** (round 1 `dfed19f`, `4068f4f`, `9750435`; round 2 `2224b83`, `84efa62`, `7a4ef81`; main @ `7a4ef81ff3af`).
   - SQLite CRUD with rollback-on-conflict, empty sessions, persisted selection, root/custom directory modes, real tmux-truth lifecycle (409 stop-confirm, kill verified via list-sessions, boot reconcile with 3-cycle restart test), preferences/font autosave with 409 VERSION_CONFLICT re-sync, and the production UI on the reference 258px sidebar mechanics.
   - Verified: integrate verify PASS 83s — typecheck, lint, build, vitest 74/74 + 16/16 + 97/97 + 109/109; e2e 2/2 driving the real UI (unauthenticated 401; login → wizard → workspace → terminal → echo → resize → font persisted → reload-reattach → confirmed Stop/Restart/Delete); RUN_VISUAL compare 2/2 at 1440×810 and 390×844 with measured diffs 0.01–0.07 against tightened ceilings 0.03–0.10, remaining deltas exactly the catalogued intentional differences (tests/visual/KNOWN-DIFFERENCES.md).
-  - Known gaps, tracked as G3+ follow-ups (not claimed as done): SSH connections, automatic worktrees, claude/opencode/custom runtimes → G3; activity bell and artifacts drawer → G4/G4A; Web Push delivery → G5 (preference stored only); full mobile keyboard handling → G5; cookie `Secure` flag → G6 per D1. Noted risks: 30/min rate-limit default vs dev StrictMode patterns (`WORKDECK_RATE_LIMIT_MAX` override documented); triple session-check per page load (minor, deferred).
+  - Known gaps, tracked as G3+ follow-ups (not claimed as done): SSH connections and automatic worktrees → G3 (now complete); runtime activity/CLI adapters and activity bell → G4; artifacts drawer → G4A; Web Push delivery → G5 (preference stored only); full mobile keyboard handling → G5; cookie `Secure` flag → G6 per D1. Noted risks: 30/min rate-limit default vs dev StrictMode patterns (`WORKDECK_RATE_LIMIT_MAX` override documented); triple session-check per page load (minor, deferred).
   - Details, commands and outcomes in docs/WORKLOG.md.
-- **G3 — SSH and Git/worktrees: NOT STARTED — active next gate.** (Scope per the gate table: remote SSH connection/challenges, directory browser/probes, branch search, grouped sibling worktrees, reuse/validation.)
-- **G4 — Activity/runtime integration: not started.**
+- **G3 — SSH and Git/worktrees: COMPLETE** (feature commit `cd79d1f`; security hardening `b49f369`; Fastify plugin type-only imports `6dbf8f2`).
+  - Implemented SSH connection drafts/challenges, strict managed host-key verification with explicit fingerprint acceptance, remote browse/probe, remote terminal attach/relay/reconnect, and Git/worktree planning and execution with actual target refs, validation/rechecks and dirty-worktree preservation.
+  - Original combined integration verification PASS (90s), aggregate only. Final post-hardening verification passed: typecheck (4 packages), lint, build, tests (**339**: shared 74, database 16, web 120, server 129), e2e (3), and visual compare (desktop+mobile 2). Vite emitted a chunk-size warning; no per-state visual diffs were printed. Details are in docs/WORKLOG.md.
+  - Post-review hardening disables system-global known_hosts on production SSH paths and requires matching WebSocket Origin before authentication/ticket use (close 1008 on missing/mismatch). Focused tests (17) and final full server suite (129) passed. The initial post-fix typecheck attempt was blocked by a generated pnpm peer symlink pointing into a removed task worktree; after repairing that generated link, all final checks passed. This was not a source type defect.
+  - Known limitation: password prompting against non-root sshd was not fully tested (`UsePAM` unavailable); no public deployment or physical-device testing.
+- **G4 — Activity/runtime integration: NOT STARTED — active next gate.** Next scope: runtime activity, unread/read state, in-app notifications and push as appropriate.
 - **G4A — Artifacts: not started.**
 - **G5 — Mobile/PWA/notifications: not started.**
 - **G6 — Deploy/reliability: not started.**
 
-Nothing beyond G0–G2 has been implemented or verified; no capability listed in
-G3–G6/G4A exists in production code yet, and no untested capability is claimed.
+G4, G4A, G5 and G6 remain not started. The gate table remains the authoritative
+acceptance contract; no untested capability is claimed.

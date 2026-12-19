@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SSE_EVENT_TYPES, SseEventSchema } from './sse.js';
+import { ArtifactSsePayloadSchema, SSE_EVENT_TYPES, SseEventSchema } from './sse.js';
 
 describe('SSE event envelope', () => {
   it('accepts a terminal.updated event with projectId and payload', () => {
@@ -55,5 +55,20 @@ describe('SSE event envelope', () => {
     expect(
       SseEventSchema.safeParse({ id: 'evt-1', type: 'host.updated', occurredAt: '07:10', payload: {} }).success,
     ).toBe(false);
+  });
+});
+
+describe('artifact SSE payload', () => {
+  it('accepts only safe artifact ids/count/terminal scope fields', () => {
+    expect(ArtifactSsePayloadSchema.parse({ artifactIds: ['a-1'], count: 1, terminalId: null })).toEqual({
+      artifactIds: ['a-1'],
+      count: 1,
+      terminalId: null,
+    });
+    expect(ArtifactSsePayloadSchema.parse({ count: 2, terminalId: 't-1' })).toEqual({
+      count: 2,
+      terminalId: 't-1',
+    });
+    expect(ArtifactSsePayloadSchema.safeParse({ count: -1 }).success).toBe(false);
   });
 });

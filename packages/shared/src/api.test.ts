@@ -4,6 +4,11 @@ import {
   ActivitySchema,
   ArtifactRootCreateBodySchema,
   ArtifactRootPatchBodySchema,
+  ArtifactListSchema,
+  ArtifactPreviewSchema,
+  ArtifactRefreshBodySchema,
+  ArtifactRegisterBodySchema,
+  ArtifactRegisterResponseSchema,
   ArtifactRootSchema,
   ArtifactSchema,
   AttachTicketBodySchema,
@@ -568,5 +573,66 @@ describe('RuntimeActivityEventSchema', () => {
     expect(RuntimeActivityEventSchema.parse(event)).toEqual(event);
     expect(RuntimeActivityEventSchema.safeParse({ ...event, eventType: 'terminal_bell' }).success).toBe(false);
     expect(RuntimeActivityEventSchema.safeParse({ ...event, schemaVersion: 2 }).success).toBe(false);
+  });
+});
+
+describe('v1.1 artifact list, preview, refresh and registration schemas', () => {
+  it('validates the artifact list response shape and counts', () => {
+    const response = {
+      items: [
+        {
+          id: 'artifact-1',
+          projectId: 'project-1',
+          terminalId: null,
+          terminalName: null,
+          name: 'report.md',
+          path: '/srv/app/report.md',
+          sizeBytes: 12,
+          mime: 'text/markdown',
+          source: 'discovered',
+          registeredAt: '2026-12-19T07:05:00Z',
+          availability: 'available',
+        },
+      ],
+      nextCursor: null,
+      totalCount: 1,
+      countsByTerminal: { 'terminal-1': 0 },
+      projectOnlyCount: 1,
+    };
+    expect(ArtifactListSchema.parse(response)).toEqual(response);
+    expect(ArtifactListSchema.safeParse({ ...response, totalCount: -1 }).success).toBe(false);
+  });
+
+  it('discriminates bounded preview payloads', () => {
+    expect(ArtifactPreviewSchema.parse({ kind: 'text', text: '# hi', truncated: false }).kind).toBe('text');
+    expect(
+      ArtifactPreviewSchema.parse({
+        kind: 'zip_entries',
+        entries: [{ name: 'a.txt', sizeBytes: 3, compressedBytes: 2 }],
+        truncated: false,
+      }).kind,
+    ).toBe('zip_entries');
+    expect(
+      ArtifactPreviewSchema.parse({ kind: 'unsupported', mime: 'text/html', sizeBytes: 5 }).kind,
+    ).toBe('unsupported');
+    expect(ArtifactPreviewSchema.safeParse({ kind: 'image', bytes: [] }).success).toBe(false);
+  });
+
+  it('validates refresh and registration bodies/responses', () => {
+    expect(ArtifactRefreshBodySchema.parse({ rootIds: ['root-1'] })).toEqual({ rootIds: ['root-1'] });
+    expect(ArtifactRefreshBodySchema.parse({})).toEqual({});
+    expect(ArtifactRefreshBodySchema.safeParse({ rootIds: [] }).success).toBe(false);
+    const body = { paths: ['./HANDOFF.md'], cwd: '/srv/app', registrationId: 'reg-1' };
+    expect(ArtifactRegisterBodySchema.parse(body)).toEqual(body);
+    expect(ArtifactRegisterBodySchema.safeParse({ ...body, paths: [] }).success).toBe(false);
+    const response = {
+      items: [],
+      failures: [{ path: './missing.md', code: 'INVALID_PATH', message: 'Path does not exist.' }],
+    };
+    expect(ArtifactRegisterResponseSchema.parse(response)).toEqual(response);
+    expect(
+      ArtifactRegisterResponseSchema.safeParse({ items: [], failures: [{ path: './x', code: '', message: 'x' }] })
+        .success,
+    ).toBe(false);
   });
 });

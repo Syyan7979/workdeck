@@ -439,6 +439,7 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
         options.db.delete(projectsTable).where(eq(projectsTable.id, id)).run();
         for (const terminal of terminalRows) {
           forgetProcessState(terminal.id);
+          fastify.artifactRegistration.revokeTerminal(terminal.id);
         }
       },
     });

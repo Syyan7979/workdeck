@@ -37,3 +37,15 @@ export const SseEventSchema = z.object({
   payload: z.unknown(),
 });
 export type SseEvent = z.infer<typeof SseEventSchema>;
+
+/**
+ * Safe artifact SSE payload for artifact.created / artifact.updated /
+ * artifact.availability / artifact.counts (project scope travels in the
+ * SSE envelope). No host paths, secrets or file bytes are included.
+ */
+export const ArtifactSsePayloadSchema = z.object({
+  artifactIds: z.array(z.string().min(1)).optional(),
+  count: z.number().int().nonnegative().optional(),
+  terminalId: z.string().min(1).nullable().optional(),
+});
+export type ArtifactSsePayload = z.infer<typeof ArtifactSsePayloadSchema>;

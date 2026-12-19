@@ -31,6 +31,8 @@ import { hostConnectionsPlugin } from './plugins/host-connections.js';
 import { HostConnectionStore } from './target/connection-drafts.js';
 import { HostStatusCache } from './target/status.js';
 import { activityPlugin } from './plugins/activity.js';
+import { artifactsPlugin } from './plugins/artifacts.js';
+import type { ArtifactLimits } from './artifacts/registry.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
@@ -48,6 +50,10 @@ export interface CreateAppOptions {
   draftTtlMs?: number;
   /** Live status cache TTL for ssh hosts; defaults to 10 seconds. */
   statusTtlMs?: number;
+  /** Periodic artifact discovery poll interval; defaults to 30s (0 disables). */
+  artifactPollMs?: number;
+  /** Optional bounded artifact limits (tests/small deployments). */
+  artifactLimits?: Partial<ArtifactLimits>;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -103,6 +109,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   await app.register(authPlugin, authOptions);
   await app.register(activityPlugin, database);
   manager.setRuntimeActivity(app.runtimeActivity);
+  await app.register(artifactsPlugin, {
+    ...database,
+    dataDir,
+    hostStatus,
+    ...(options.artifactPollMs !== undefined ? { pollMs: options.artifactPollMs } : {}),
+    ...(options.artifactLimits !== undefined ? { limits: options.artifactLimits } : {}),
+  });
   await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });

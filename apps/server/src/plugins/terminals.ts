@@ -34,6 +34,8 @@ import { and, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import {
   activity as activityTable,
+  artifactRoots as artifactRootsTable,
+  artifacts as artifactsTable,
   worktrees as worktreesTable,
   operations as operationsTable,
   hosts as hostsTable,
@@ -473,6 +475,35 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
         .where(eq(terminalsTable.id, tid))
         .run();
 
+      if (parsed.data.name !== undefined) {
+        // Renaming updates the displayed artifact source association without
+        // touching any host file path.
+        const artifacts = options.db
+          .select({ id: artifactsTable.id })
+          .from(artifactsTable)
+          .where(and(eq(artifactsTable.terminalId, tid), eq(artifactsTable.projectId, id)))
+          .all();
+        if (artifacts.length > 0) {
+          options.db
+            .update(artifactsTable)
+            .set({ terminalNameSnapshot: parsed.data.name })
+            .where(and(eq(artifactsTable.terminalId, tid), eq(artifactsTable.projectId, id)))
+            .run();
+          fastify.activityPublisher.publishEvent('artifact.updated', id, {
+            artifactIds: artifacts.map((artifact) => artifact.id),
+            count: artifacts.length,
+            terminalId: tid,
+          });
+          const total = options.sqlite
+            .prepare('SELECT COUNT(*) AS c FROM artifacts WHERE project_id = ?')
+            .get(id) as { c: number };
+          fastify.activityPublisher.publishEvent('artifact.counts', id, {
+            count: total.c,
+            terminalId: tid,
+          });
+        }
+      }
+
       const updated = loadTerminalDTO(options, tid);
       if (updated === undefined) {
         throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Terminal could not be read back.');
@@ -622,6 +653,42 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           else await options.manager.killSession(project.id, terminal.id);
         },
         commit: (now) => {
+          // Artifacts become project-level with their name snapshot retained;
+          // a dedicated terminal root keeps its path as a project root.
+          // NO host files are deleted and no artifact metadata is dropped.
+          const terminalRow = options.db
+            .select()
+            .from(terminalsTable)
+            .where(and(eq(terminalsTable.id, tid), eq(terminalsTable.projectId, id)))
+            .get();
+          const artifactIds = options.db
+            .select({ id: artifactsTable.id })
+            .from(artifactsTable)
+            .where(and(eq(artifactsTable.terminalId, tid), eq(artifactsTable.projectId, id)))
+            .all()
+            .map((artifact) => artifact.id);
+          const snapshotName = terminalRow?.name ?? null;
+          if (snapshotName !== null) {
+            options.sqlite
+              .prepare(
+                `UPDATE artifacts
+                 SET terminal_id = NULL,
+                     terminal_name_snapshot = COALESCE(terminal_name_snapshot, ?)
+                 WHERE terminal_id = ? AND project_id = ?`,
+              )
+              .run(snapshotName, tid, id);
+          } else {
+            options.sqlite
+              .prepare(
+                `UPDATE artifacts SET terminal_id = NULL WHERE terminal_id = ? AND project_id = ?`,
+              )
+              .run(tid, id);
+          }
+          options.db
+            .update(artifactRootsTable)
+            .set({ terminalId: null })
+            .where(and(eq(artifactRootsTable.terminalId, tid), eq(artifactRootsTable.projectId, id)))
+            .run();
           // Metadata ONLY — files and the cwd are never touched.
           options.db.delete(terminalsTable).where(eq(terminalsTable.id, tid)).run();
           // Selection fix-up: a deleted terminal can no longer be selected.
@@ -638,6 +705,21 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
             .where(eq(activityTable.terminalId, tid))
             .run();
           forgetProcessState(tid);
+          fastify.artifactRegistration.revokeTerminal(tid);
+          if (artifactIds.length > 0) {
+            fastify.activityPublisher.publishEvent('artifact.updated', id, {
+              artifactIds,
+              count: artifactIds.length,
+              terminalId: null,
+            });
+            const total = options.sqlite
+              .prepare('SELECT COUNT(*) AS c FROM artifacts WHERE project_id = ?')
+              .get(id) as { c: number };
+            fastify.activityPublisher.publishEvent('artifact.counts', id, {
+              count: total.c,
+              terminalId: null,
+            });
+          }
         },
       });
     },

@@ -312,3 +312,79 @@ export const DownloadZipBodySchema = z.object({
   artifactIds: z.array(Id).min(1).max(100),
 });
 export type DownloadZipBody = z.infer<typeof DownloadZipBodySchema>;
+
+/** GET /projects/:id/artifacts response. */
+export const ArtifactListSchema = z.object({
+  items: z.array(ArtifactSchema),
+  nextCursor: z.string().nullable(),
+  totalCount: Count,
+  countsByTerminal: z.record(z.string(), Count),
+  projectOnlyCount: Count,
+});
+export type ArtifactList = z.infer<typeof ArtifactListSchema>;
+
+/** Bounded inert text preview (Markdown/text/JSON rendered by the client as text). */
+export const ArtifactTextPreviewSchema = z.object({
+  kind: z.literal('text'),
+  text: z.string(),
+  truncated: z.boolean(),
+});
+export type ArtifactTextPreview = z.infer<typeof ArtifactTextPreviewSchema>;
+
+export const ArtifactZipEntrySchema = z.object({
+  name: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  compressedBytes: z.number().int().nonnegative().optional(),
+});
+export type ArtifactZipEntry = z.infer<typeof ArtifactZipEntrySchema>;
+
+/** Archive metadata preview read from the central directory without extraction. */
+export const ArtifactZipEntriesPreviewSchema = z.object({
+  kind: z.literal('zip_entries'),
+  entries: z.array(ArtifactZipEntrySchema),
+  truncated: z.boolean(),
+});
+export type ArtifactZipEntriesPreview = z.infer<typeof ArtifactZipEntriesPreviewSchema>;
+
+/** Metadata-only fallback for unsupported/active/oversized previews. */
+export const ArtifactUnsupportedPreviewSchema = z.object({
+  kind: z.literal('unsupported'),
+  mime: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type ArtifactUnsupportedPreview = z.infer<typeof ArtifactUnsupportedPreviewSchema>;
+
+/** JSON preview responses from GET .../artifacts/:artifactId/preview. */
+export const ArtifactPreviewSchema = z.discriminatedUnion('kind', [
+  ArtifactTextPreviewSchema,
+  ArtifactZipEntriesPreviewSchema,
+  ArtifactUnsupportedPreviewSchema,
+]);
+export type ArtifactPreview = z.infer<typeof ArtifactPreviewSchema>;
+
+/** POST /projects/:id/artifacts/refresh. */
+export const ArtifactRefreshBodySchema = z.object({
+  rootIds: z.array(Id).min(1).max(100).optional(),
+});
+export type ArtifactRefreshBody = z.infer<typeof ArtifactRefreshBodySchema>;
+
+/** POST /terminal-artifacts/register request body. */
+export const ArtifactRegisterBodySchema = z.object({
+  paths: z.array(z.string().min(1)).min(1).max(100),
+  cwd: z.string().min(1),
+  registrationId: z.string().min(1).max(256),
+});
+export type ArtifactRegisterBody = z.infer<typeof ArtifactRegisterBodySchema>;
+
+export const ArtifactRegisterFailureSchema = z.object({
+  path: z.string(),
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+export type ArtifactRegisterFailure = z.infer<typeof ArtifactRegisterFailureSchema>;
+
+export const ArtifactRegisterResponseSchema = z.object({
+  items: z.array(ArtifactSchema),
+  failures: z.array(ArtifactRegisterFailureSchema),
+});
+export type ArtifactRegisterResponse = z.infer<typeof ArtifactRegisterResponseSchema>;

@@ -17,6 +17,7 @@
     "@fastify/websocket": "catalog:",
     "@workdeck/database": "workspace:*",
     "@workdeck/shared": "workspace:*",
+    "archiver": "catalog:",
     "argon2": "catalog:",
     "dotenv": "catalog:",
     "drizzle-orm": "catalog:",

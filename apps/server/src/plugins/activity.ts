@@ -30,9 +30,28 @@ export interface RuntimeActivityService {
   revokeInstance(input: { terminalId: string; generation: string }): void;
 }
 
+export interface PublishActivityInput {
+  projectId: string;
+  terminalId: string | null;
+  kind: string;
+  title: string;
+  detail?: string;
+  observedAt?: string;
+  source: string;
+  dedupeKey: string;
+  stateSnapshot?: string | null;
+}
+
+/** Generic event/activity publisher exposed to other domain plugins (artifacts). */
+export interface ActivityPublisherService {
+  publishEvent(type: SseEvent['type'], projectId: string, payload: unknown): void;
+  publishActivity(input: PublishActivityInput): Activity | null;
+}
+
 declare module 'fastify' {
   interface FastifyInstance {
     runtimeActivity: RuntimeActivityService;
+    activityPublisher: ActivityPublisherService;
   }
 }
 
@@ -106,6 +125,37 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
     },
   };
   app.decorate('runtimeActivity', runtimeActivity);
+
+  const activityPublisher: ActivityPublisherService = {
+    publishEvent(type, projectId, payload) {
+      publish(type, projectId, payload);
+    },
+    publishActivity(input) {
+      const id = randomUUID();
+      const observedAt = input.observedAt ?? new Date().toISOString();
+      const row = {
+        id,
+        projectId: input.projectId,
+        terminalId: input.terminalId,
+        kind: input.kind,
+        title: input.title,
+        detail: input.detail ?? null,
+        observedAt,
+        readAt: null,
+        source: input.source,
+        dedupeKey: input.dedupeKey,
+        stateSnapshot: input.stateSnapshot ?? null,
+      };
+      const result = database.db.insert(activityTable).values(row).onConflictDoNothing().run();
+      if (result.changes === 0) return null;
+      const saved = database.db.select().from(activityTable).where(eq(activityTable.id, id)).get();
+      if (saved === undefined) return null;
+      const dto = activityDto(database, saved);
+      publish('activity.created', input.projectId, dto);
+      return dto;
+    },
+  };
+  app.decorate('activityPublisher', activityPublisher);
 
   app.get(`${PREFIX}/projects/:projectId/activity`, { preHandler: requireAuth }, async (request) => {
     const { projectId } = request.params as { projectId: string };

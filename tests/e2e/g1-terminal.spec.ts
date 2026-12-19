@@ -22,6 +22,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, expect, type Page } from '@playwright/test';
+import { startSshd, type SshdHarness } from '../../apps/server/src/ssh-harness/sshd.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const serverPort = 8787;
@@ -35,6 +36,9 @@ let viteProcess: ChildProcess | null = null;
 let dataDir = '';
 let projectRootDir = '';
 let workspaceUrl = '';
+let sshHarness: SshdHarness | null = null;
+let restoreSshConfig: (() => void) | null = null;
+let sshProjectRoot = '';
 
 /** Capture child output into the test log so spawn failures show their cause. */
 function captureOutput(child: ChildProcess, label: string): string[] {
@@ -99,6 +103,8 @@ async function waitForUrl(url: string, timeoutMs: number, watches: ChildWatch[] 
 
 test.describe.serial('G1+G2 terminal full stack', () => {
   test.beforeAll(async () => {
+    sshHarness = await startSshd({ authorize: ['plain'] });
+    restoreSshConfig = sshHarness.activateClientConfig();
     // Build the REAL server (and its workspace deps) from source.
     const tsc = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
     for (const project of ['packages/shared', 'packages/database', 'apps/server']) {
@@ -159,7 +165,7 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     ]);
   });
 
-  test.afterAll(() => {
+  test.afterAll(async () => {
     // The created project's tmux server must not outlive the run. The
     // workspace URL carries the project id (wd-<id> socket namespace).
     const projectId = workspaceUrl.split('/projects/')[1] ?? '';
@@ -174,12 +180,47 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     if (projectRootDir !== '') {
       rmSync(projectRootDir, { recursive: true, force: true });
     }
+    if (sshProjectRoot !== '') rmSync(sshProjectRoot, { recursive: true, force: true });
+    restoreSshConfig?.();
+    await sshHarness?.stop();
   });
 
   test('unauthenticated REST access is rejected', async ({ request }) => {
     // A cookie-less API context (no browser session) must get 401.
     const response = await request.get(`${webOrigin}/api/v1/projects`);
     expect(response.status()).toBe(401);
+  });
+
+  test('real sshd: accept host fingerprint, browse/probe remote directory, create remote project', async ({ page }) => {
+    test.setTimeout(180_000);
+    if (!sshHarness) throw new Error('Real sshd harness was not started.');
+    sshProjectRoot = mkdtempSync(path.join('/tmp/opencode', 'wd-ssh-root-'));
+    const expectedFingerprint = await sshHarness.hostKeyFingerprint();
+    await page.goto(`${webOrigin}/login`);
+    await page.getByLabel('Password').fill(password);
+    await page.getByTestId('wd-login-submit').click();
+    await page.waitForURL('**/');
+    await page.getByRole('button', { name: 'New session' }).click();
+    const dialog = page.getByRole('dialog', { name: 'New session' });
+    await dialog.getByRole('button', { name: 'Remote SSH' }).click();
+    await page.getByLabel('Host', { exact: true }).fill(sshHarness.hostname);
+    await page.getByLabel('Username', { exact: true }).fill(sshHarness.username);
+    await page.getByLabel('Port', { exact: true }).fill(String(sshHarness.port));
+    await page.getByLabel('Authentication').selectOption('config');
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await expect(dialog.getByText(expectedFingerprint)).toBeVisible({ timeout: 30_000 });
+    await dialog.getByRole('button', { name: 'Accept fingerprint' }).click();
+    await expect(dialog.getByLabel('Main directory')).toBeVisible({ timeout: 30_000 });
+    await dialog.getByLabel('Main directory').fill(sshProjectRoot);
+    await expect(dialog.getByText(/Git repository not detected|Git is not available/i)).toBeVisible({ timeout: 30_000 });
+    await dialog.getByRole('button', { name: 'Browse' }).click();
+    await expect(dialog.getByRole('button', { name: 'Select directory' })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Select directory' }).click();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.getByRole('button', { name: 'Create session' }).click();
+    await page.waitForURL('**/projects/**', { timeout: 30_000 });
+    await expect(page.locator('.host')).toContainText(sshHarness.hostname);
+    await expect(page.locator('.host')).toContainText(String(sshHarness.port));
   });
 
   test('login → wizard → workspace → terminal → echo → resize → font → reattach → lifecycle', async ({
@@ -259,6 +300,20 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     await dialog.getByRole('button', { name: 'Preview worktree' }).click();
     await expect(dialog.getByText(/Will create workdeck\/main at/)).toBeVisible();
     await dialog.getByRole('button', { name: 'Confirm this plan' }).click();
+    if (spawnSync('which', ['claude']).status !== 0) {
+      await dialog.getByRole('button', { name: 'Claude Code' }).click();
+      const runtimeResponse = page.waitForResponse(async response => {
+        if (!response.url().includes('/terminals') && !response.url().includes('/operations/')) return false;
+        const body = await response.json().catch(() => null) as { error?: { code?: string } } | null;
+        return body?.error?.code === 'RUNTIME_NOT_FOUND';
+      });
+      await dialog.getByRole('button', { name: 'Create terminal' }).click();
+      const runtimeFailure = await runtimeResponse;
+      expect((await runtimeFailure.json()).error.code).toBe('RUNTIME_NOT_FOUND');
+      await expect(dialog.getByRole('alert')).toContainText(/not found/i, { timeout: 30_000 });
+      await expect(page.locator('.terminal-card')).toHaveCount(0);
+      await dialog.getByRole('button', { name: 'Default shell' }).click();
+    }
     await dialog.getByRole('button', { name: 'Create terminal' }).click();
     await expect.poll(() => spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: projectRootDir, encoding: 'utf8' }).stdout).toContain('branch refs/heads/workdeck/main');
     expect(await (await import('node:fs/promises')).readFile(dirtyFile, 'utf8')).toBe('preserve me');

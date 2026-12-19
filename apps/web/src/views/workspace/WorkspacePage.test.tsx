@@ -35,7 +35,8 @@ const api = vi.hoisted(() => {
     planError: string | null;
     planStaleOnce: boolean;
     runtimeMissingOnce: boolean;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false };
+    operationFailure: {code:string;message:string}|null;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -68,7 +69,7 @@ const api = vi.hoisted(() => {
 });
 
 vi.mock('../../api/hooks', async () => {
-  const { ApiError } = await import('../../api/client');
+  const { ApiError, OperationError } = await import('../../api/client');
   return {
   useProject: () => ({
     data: api.state.project === null ? undefined : { project: api.state.project, terminals: api.state.terminals },
@@ -92,6 +93,11 @@ vi.mock('../../api/hooks', async () => {
       if (api.state.runtimeMissingOnce) {
         api.state.runtimeMissingOnce = false;
         throw new ApiError(422, 'RUNTIME_NOT_FOUND', 'Claude Code binary was not found on this host.');
+      }
+      if (api.state.operationFailure) {
+        const failure = api.state.operationFailure;
+        api.state.operationFailure = null;
+        throw new OperationError({ id:'op-failed', state:'failed', error:{ code:failure.code, message:failure.message, retryable:false, requestId:'req-failed' } });
       }
       return api.state.createResult;
     },
@@ -286,6 +292,7 @@ beforeEach(() => {
   api.state.planError = null;
   api.state.planStaleOnce = false;
   api.state.runtimeMissingOnce = false;
+  api.state.operationFailure = null;
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -762,6 +769,20 @@ describe('new terminal modal', () => {
     expect(api.calls.find(call => call.name === 'createTerminal')?.vars).toMatchObject({
       body: { launch: { runtime:'claude' } },
     });
+  });
+
+  it('shows the safe RUNTIME_NOT_FOUND message from a failed Operation response', async () => {
+    api.state.operationFailure = {
+      code: 'RUNTIME_NOT_FOUND',
+      message: 'The requested runtime binary was not found on the target host.',
+    };
+    renderWorkspace(); openModal();
+    type(container?.querySelector('#wd-new-terminal-name'), 'OpenCode task');
+    click([...container!.querySelectorAll('.runtime-grid button')].find(button => button.textContent === 'OpenCode'));
+    click([...container!.querySelectorAll('button')].find(button => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(container?.textContent).toContain('The requested runtime binary was not found on the target host.');
+    expect(container?.textContent).not.toContain('Terminal could not be created. Try again.');
   });
 
   it('validates a required name and an absolute custom path', () => {

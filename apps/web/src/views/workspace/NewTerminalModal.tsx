@@ -119,7 +119,9 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
         return;
       }
       setError(
-        failure instanceof ApiError ? failure.message : 'Terminal could not be created. Try again.',
+        failure instanceof ApiError || failure instanceof OperationError
+          ? failure.message
+          : 'Terminal could not be created. Try again.',
       );
     }
   }

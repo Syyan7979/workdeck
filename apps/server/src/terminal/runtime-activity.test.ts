@@ -8,8 +8,8 @@ import { RuntimeActivityBridge } from './runtime-activity.js';
 describe('runtime activity bridge', () => {
   const bridges: RuntimeActivityBridge[] = [];
   const temporaryDirs: string[] = [];
-  afterEach(() => {
-    for (const bridge of bridges.splice(0)) bridge.dispose();
+  afterEach(async () => {
+    for (const bridge of bridges.splice(0)) await bridge.dispose();
     for (const directory of temporaryDirs.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
   });
 
@@ -27,7 +27,7 @@ describe('runtime activity bridge', () => {
     bridge.setService(service);
     const terminal = { id: 'terminal-1', cwd: dataDir, runtime: 'claude' as const };
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
-    const launch = await bridge.prepare(host, 'project-1', terminal);
+    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash');
     expect(launch?.command).toContain('claude --settings');
     expect(launch?.command).toContain(launch?.generation);
     expect(fs.statSync(launch!.spool).mode & 0o777).toBe(0o700);
@@ -50,6 +50,12 @@ describe('runtime activity bridge', () => {
     await bridge.pollOnce(); // polling continues without a browser/PTY connection
     expect(ingested).toEqual([event]);
     expect(fs.existsSync(eventFile)).toBe(false);
+    const generationRoot = path.dirname(launch!.spool);
+    await bridge.dispose();
+    expect(fs.existsSync(generationRoot)).toBe(false);
+    expect(service.revokeInstance).toHaveBeenCalledWith({
+      terminalId: terminal.id, generation: launch?.generation,
+    });
   });
 
   it('writes private OpenCode plugin configuration and retains malformed/child-scoped spool files', async () => {
@@ -65,7 +71,7 @@ describe('runtime activity bridge', () => {
     bridge.setService(service);
     const terminal = { id: 'terminal-2', cwd: dataDir, runtime: 'opencode' as const };
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
-    const launch = await bridge.prepare(host, 'project-1', terminal);
+    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash');
     expect(launch?.command).toContain('OPENCODE_CONFIG_DIR=');
     const config = JSON.parse(fs.readFileSync(path.join(path.dirname(launch!.spool), 'config', 'opencode.json'), 'utf8')) as {
       plugins: string[];

@@ -548,22 +548,28 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           if (!hostRow) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
           const host = targetHostOf(hostRow);
           // ensureSession in the EXISTING cwd — never a new worktree,
-          // never git operations; a live session is left untouched.
+          // never git operations. Runtime restarts replace the old runtime
+          // process even when its fallback shell kept the tmux session alive.
           if (host.kind === 'ssh') {
-            await options.manager.ensureRemoteSession(host, project.id, {
+            const runtimeTerminal = {
               id: terminal.id, cwd: terminal.cwd, runtime: terminal.runtime as Runtime,
               startupCommand: terminal.startupCommand,
-            }, RESTART_COLS, RESTART_ROWS);
+            };
+            if (runtimeTerminal.runtime === 'claude' || runtimeTerminal.runtime === 'opencode') {
+              await options.manager.restartRemoteSession(host, project.id, runtimeTerminal, RESTART_COLS, RESTART_ROWS);
+            } else {
+              await options.manager.ensureRemoteSession(host, project.id, runtimeTerminal, RESTART_COLS, RESTART_ROWS);
+            }
           } else {
-            await options.manager.ensureSession(
-              { id: project.id },
-              {
-                id: terminal.id, cwd: terminal.cwd, runtime: terminal.runtime as Runtime,
-                startupCommand: terminal.startupCommand,
-              },
-              RESTART_COLS,
-              RESTART_ROWS,
-            );
+            const runtimeTerminal = {
+              id: terminal.id, cwd: terminal.cwd, runtime: terminal.runtime as Runtime,
+              startupCommand: terminal.startupCommand,
+            };
+            if (runtimeTerminal.runtime === 'claude' || runtimeTerminal.runtime === 'opencode') {
+              await options.manager.restartSession({ id: project.id }, runtimeTerminal, RESTART_COLS, RESTART_ROWS);
+            } else {
+              await options.manager.ensureSession({ id: project.id }, runtimeTerminal, RESTART_COLS, RESTART_ROWS);
+            }
           }
         },
         commit: (now) => {

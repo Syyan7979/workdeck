@@ -69,7 +69,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const dataDir = options.dataDir ?? resolveDataDir();
   const manager = new TmuxManager(dataDir);
   app.addHook('onClose', async () => {
-    manager.dispose();
+    await manager.dispose();
   });
 
   // G3 SSH: the draft host-connection store (in-memory, per-user, expiring)

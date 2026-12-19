@@ -180,9 +180,9 @@ describe('real SSH terminal stream', () => {
     const service = test.app.runtimeActivity;
     bridge.setService(service);
     const terminal = { id: activityTerminalId, cwd, runtime: 'claude' as const };
-    let launch: Awaited<ReturnType<typeof bridge.prepare>>;
+    let launch: Awaited<ReturnType<typeof bridge.prepare>> = null;
     try {
-      launch = await bridge.prepare(host, projectId, terminal);
+      launch = await bridge.prepare(host, projectId, terminal, '/bin/bash');
       expect(launch).not.toBeNull();
       bridge.started(host, projectId, terminal, launch!);
       const event = {
@@ -211,8 +211,12 @@ describe('real SSH terminal stream', () => {
       });
       expect(remains.code).not.toBe(0);
     } finally {
-      await bridge.revoke(terminal.id);
-      bridge.dispose();
+      await bridge.dispose();
+      if (launch) {
+        const generationDir = path.dirname(launch.spool);
+        const remains = await runTarget(host, ['test', '-e', generationDir], { dataDir: harness.dataDir });
+        expect(remains.code).not.toBe(0);
+      }
     }
   }, 90_000);
 });

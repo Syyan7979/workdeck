@@ -27,6 +27,8 @@ export interface RuntimeLaunch {
   spool: string;
 }
 
+const EXIT_CONTROL_FILE = 'runtime-exit';
+
 function integrationFile(runtime: 'claude' | 'opencode', file: string): string {
   return path.resolve(import.meta.dirname, '../../../../integrations', runtime === 'claude' ? 'claude-code' : 'opencode', file);
 }
@@ -53,19 +55,22 @@ export class RuntimeActivityBridge {
     await Promise.all([...this.active.values()].map((entry) => this.poll(entry)));
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    for (const active of this.active.values()) {
-      this.service?.revokeInstance({ terminalId: active.terminalId, generation: active.generation });
-    }
+    const activeRuntimes = [...this.active.values()];
     this.active.clear();
+    await Promise.all(activeRuntimes.map(async (active) => {
+      this.service?.revokeInstance({ terminalId: active.terminalId, generation: active.generation });
+      await this.removeGeneration(active.host, active.spool);
+    }));
   }
 
   async prepare(
     host: TargetHost,
     projectId: string,
     terminal: TmuxTerminalRef,
+    fallbackShell: string,
   ): Promise<RuntimeLaunch | null> {
     if (terminal.runtime !== 'claude' && terminal.runtime !== 'opencode') return null;
     if (!this.service) throw new Error('Runtime activity service is not initialized.');
@@ -80,8 +85,28 @@ export class RuntimeActivityBridge {
       ? path.resolve(this.dataDir, 'runtime-activity', projectId, terminal.id, generation)
       : await this.remoteRoot(host, projectId, terminal.id, generation);
     const spool = path.join(terminalRoot, 'spool');
-    const launch = await this.writeAdapter(host, terminal.runtime, terminalRoot, spool);
-    return { generation, spool, command: launch };
+    const runtimeCommand = await this.writeAdapter(host, terminal.runtime, terminalRoot, spool);
+    const wrapperPath = path.join(terminalRoot, 'runtime-wrapper.sh');
+    const wrapper = [
+      '#!/bin/sh',
+      'fallback_shell=$1',
+      'shift',
+      '"$@"',
+      'runtime_status=$?',
+      `exit_file=${shSingleQuote(path.join(spool, EXIT_CONTROL_FILE))}`,
+      'temporary="$exit_file.$$"',
+      `if printf '%s\\n' ${shSingleQuote(terminal.id)} ${shSingleQuote(generation)} "$runtime_status" > "$temporary"; then`,
+      '  mv "$temporary" "$exit_file"',
+      'fi',
+      'exec "$fallback_shell"',
+      '',
+    ].join('\n');
+    await this.writeFiles(host, terminalRoot, spool, new Map([[wrapperPath, wrapper]]));
+    const environment = terminal.runtime === 'claude'
+      ? `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)}`
+      : `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)} OPENCODE_CONFIG_DIR=${shSingleQuote(path.join(terminalRoot, 'config'))}`;
+    const command = `${environment} /bin/sh ${shSingleQuote(wrapperPath)} ${shSingleQuote(fallbackShell)} ${runtimeCommand}`;
+    return { generation, spool, command };
   }
 
   started(
@@ -101,9 +126,9 @@ export class RuntimeActivityBridge {
     });
   }
 
-  async revoke(terminalId: string): Promise<void> {
+  async revoke(terminalId: string, generation?: string): Promise<void> {
     const active = this.active.get(terminalId);
-    if (!active) return;
+    if (!active || (generation !== undefined && active.generation !== generation)) return;
     this.active.delete(terminalId);
     this.service?.revokeInstance({ terminalId, generation: active.generation });
     await this.removeGeneration(active.host, active.spool);
@@ -117,9 +142,10 @@ export class RuntimeActivityBridge {
     if (host.kind === 'local') {
       fs.rmSync(path.dirname(spool), { recursive: true, force: true });
     } else {
-      await runTarget(host, ['rm', '-rf', '--', path.dirname(spool)], {
+      const result = await runTarget(host, ['rm', '-rf', '--', path.dirname(spool)], {
         dataDir: this.dataDir, timeoutMs: 10_000,
-      }).catch(() => undefined);
+      });
+      if (result.code !== 0) throw new Error('Could not remove the remote runtime activity generation directory.');
     }
   }
 
@@ -154,7 +180,7 @@ export class RuntimeActivityBridge {
         [hookPath, fs.readFileSync(hook, 'utf8')],
         [settingsPath, JSON.stringify(settings)],
       ]));
-      return `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)} claude --settings ${shSingleQuote(settingsPath)}`;
+      return `claude --settings ${shSingleQuote(settingsPath)}`;
     }
     const plugin = integrationFile(runtime, 'plugin.js');
     const pluginPath = path.join(root, 'plugin.js');
@@ -164,7 +190,7 @@ export class RuntimeActivityBridge {
       [pluginPath, fs.readFileSync(plugin, 'utf8')],
       [configPath, JSON.stringify({ $schema: 'https://opencode.ai/config.json', plugins: [pluginPath] })],
     ]));
-    return `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)} OPENCODE_CONFIG_DIR=${shSingleQuote(configDir)} opencode`;
+    return 'opencode';
   }
 
   private async writeFiles(host: TargetHost, root: string, spool: string, files: Map<string, string>): Promise<void> {
@@ -248,6 +274,39 @@ export class RuntimeActivityBridge {
         // Invalid, stale, oversized, or temporarily inaccessible events are
         // retained for diagnosis/retry and never enter the activity service.
       }
+    }
+    if (files.length < MAX_EVENTS_PER_POLL && this.active.get(entry.terminalId)?.generation === entry.generation) {
+      const exited = await this.runtimeExited(entry);
+      if (exited) await this.revoke(entry.terminalId, entry.generation);
+    }
+  }
+
+  private async runtimeExited(entry: ActiveRuntime): Promise<boolean> {
+    const controlFile = path.join(entry.spool, EXIT_CONTROL_FILE);
+    try {
+      let raw: string;
+      if (entry.host.kind === 'local') {
+        const descriptor = fs.openSync(controlFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try {
+          const stat = fs.fstatSync(descriptor);
+          if (!stat.isFile() || stat.size > 512) return false;
+          raw = fs.readFileSync(descriptor, 'utf8');
+        } finally {
+          fs.closeSync(descriptor);
+        }
+      } else {
+        const result = await runTarget(entry.host, ['cat', '--', controlFile], {
+          dataDir: this.dataDir, timeoutMs: 10_000, maxBufferBytes: 512,
+        });
+        if (result.code !== 0 || Buffer.byteLength(result.stdout) > 512) return false;
+        raw = result.stdout;
+      }
+      const [terminalId, generation, status, trailing, ...rest] = raw.split('\n');
+      return terminalId === entry.terminalId && generation === entry.generation &&
+        status !== undefined && /^(0|[1-9]\d{0,2})$/.test(status) &&
+        Number(status) <= 255 && trailing === '' && rest.length === 0;
+    } catch {
+      return false;
     }
   }
 }

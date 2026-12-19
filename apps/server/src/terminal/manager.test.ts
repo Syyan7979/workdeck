@@ -34,8 +34,8 @@ describe('TmuxManager', () => {
     manager = new TmuxManager(dataDir);
   });
 
-  afterEach(() => {
-    manager.dispose();
+  afterEach(async () => {
+    await manager.dispose();
     // Kill only the tmux server Workdeck created for this project's socket.
     execFile(
       'tmux',
@@ -133,13 +133,13 @@ describe('TmuxManager', () => {
     expect(pane.stdout.trim()).toBe('0');
   });
 
-  it('launches Claude with isolated hooks and retains one generation across repeated attach ensures', async () => {
+  it('revokes an exited Claude generation while tmux shell survives, then restarts with a fresh generation', async () => {
     const terminalId = `term-${randomUUID()}`;
     const fakeBin = path.join(dataDir, 'fake-bin');
     const argFile = path.join(dataDir, 'claude-args');
     fs.mkdirSync(fakeBin);
     const claude = path.join(fakeBin, 'claude');
-    fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s\\n" "$@" > "$WORKDECK_TEST_ARGS"\n', { mode: 0o700 });
+    fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s\\n" "$@" > "$WORKDECK_TEST_ARGS"\nexit 7\n', { mode: 0o700 });
     const previousPath = process.env['PATH'];
     const previousArgs = process.env['WORKDECK_TEST_ARGS'];
     process.env['PATH'] = `${fakeBin}:${previousPath ?? ''}`;
@@ -165,18 +165,36 @@ describe('TmuxManager', () => {
       expect(settings.hooks.Stop?.[0]?.hooks[0]?.command).toContain('WORKDECK_EVENT_SPOOL=');
       expect(registered).toHaveLength(1);
       const generation = registered[0]!.generation;
+      const spool = path.join(dataDir, 'runtime-activity', projectId, terminalId, generation, 'spool');
+      const exitRecord = path.join(spool, 'runtime-exit');
+      const exitDeadline = Date.now() + 5_000;
+      while (!fs.existsSync(exitRecord) && Date.now() < exitDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(fs.readFileSync(exitRecord, 'utf8').trim().split('\n')).toEqual([terminalId, generation, '7']);
+      expect(await manager.hasSession(projectId, terminalId)).toBe(true);
 
-      await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir, runtime: 'claude' }, 80, 24);
-      expect(registered).toHaveLength(1);
-      await manager.killSession(projectId, terminalId);
+      const revokeDeadline = Date.now() + 5_000;
+      while (revoked.length === 0 && Date.now() < revokeDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
       expect(revoked).toEqual([{ terminalId, generation }]);
+      expect(await manager.hasSession(projectId, terminalId)).toBe(true);
+
+      await manager.restartSession(
+        { id: projectId }, { id: terminalId, cwd: dataDir, runtime: 'claude' }, 80, 24,
+      );
+      expect(registered).toHaveLength(2);
+      expect(registered[1]!.generation).not.toBe(generation);
+      const secondDeadline = Date.now() + 5_000;
+      while (revoked.length < 2 && Date.now() < secondDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(revoked).toEqual([
+        { terminalId, generation },
+        { terminalId, generation: registered[1]!.generation },
+      ]);
     } finally {
       if (previousPath === undefined) delete process.env['PATH'];
       else process.env['PATH'] = previousPath;
       if (previousArgs === undefined) delete process.env['WORKDECK_TEST_ARGS'];
       else process.env['WORKDECK_TEST_ARGS'] = previousArgs;
     }
-  });
+  }, 20_000);
 
   it('reports no session when none was created', async () => {
     const terminalId = `term-${randomUUID()}`;

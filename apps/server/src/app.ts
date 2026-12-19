@@ -4,9 +4,9 @@
  * Boot order: error handler → SQLite bootstrap (migrations + local host row)
  * → boot reconcile (probe tmux reality for every desired-running terminal)
  * → cookie → auth (session/CSRF/rate-limit hooks at root scope) → domain
- * plugins (hosts, projects, terminal REST + lifecycle, operations,
- * preferences). The terminal byte-stream WSS plugin attaches separately
- * (G1 tmux manager).
+ * plugins (push, activity, artifacts, hosts, projects, terminal REST +
+ * lifecycle, operations, preferences). The terminal byte-stream WSS plugin
+ * attaches separately (G1 tmux manager).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,6 +32,7 @@ import { HostConnectionStore } from './target/connection-drafts.js';
 import { HostStatusCache } from './target/status.js';
 import { activityPlugin } from './plugins/activity.js';
 import { artifactsPlugin } from './plugins/artifacts.js';
+import { pushPlugin, type PushSender, type VapidInput } from './plugins/push.js';
 import type { ArtifactLimits } from './artifacts/registry.js';
 
 export interface CreateAppOptions {
@@ -54,6 +55,10 @@ export interface CreateAppOptions {
   artifactPollMs?: number;
   /** Optional bounded artifact limits (tests/small deployments). */
   artifactLimits?: Partial<ArtifactLimits>;
+  /** G5 Web Push VAPID config; defaults to WORKDECK_VAPID_* env. Missing/invalid disables push (503). */
+  vapid?: VapidInput;
+  /** Injectable Web Push transport for deterministic tests; defaults to real web-push. */
+  pushSender?: PushSender;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -107,6 +112,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     rateLimitMax: options.rateLimitMax,
   };
   await app.register(authPlugin, authOptions);
+  await app.register(pushPlugin, {
+    ...database,
+    ...(options.vapid !== undefined ? { vapid: options.vapid } : {}),
+    ...(options.pushSender !== undefined ? { sender: options.pushSender } : {}),
+  });
   await app.register(activityPlugin, database);
   manager.setRuntimeActivity(app.runtimeActivity);
   await app.register(artifactsPlugin, {

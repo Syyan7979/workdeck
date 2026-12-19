@@ -17,6 +17,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   ARTIFACT_NOT_FOUND: 404,
   OPERATION_NOT_FOUND: 404,
   ACTIVITY_NOT_FOUND: 404,
+  PUSH_SUBSCRIPTION_NOT_FOUND: 404,
   WORKTREE_PATH_CONFLICT: 409,
   PLAN_STALE: 409,
   IDEMPOTENCY_CONFLICT: 409,
@@ -24,6 +25,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   WRITER_CONFLICT: 409,
   VERSION_CONFLICT: 409,
   ARTIFACT_CHANGED: 409,
+  PUSH_SUBSCRIPTION_REQUIRED: 409,
   ARTIFACT_TOO_LARGE: 413,
   ARTIFACT_BATCH_LIMIT: 413,
   GIT_UNAVAILABLE: 422,
@@ -39,6 +41,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   HOST_UNREACHABLE: 503,
   TRANSPORT_UNAVAILABLE: 503,
   ARTIFACT_UNAVAILABLE: 503,
+  PUSH_NOT_CONFIGURED: 503,
 };
 
 describe('error codes and HTTP status mapping', () => {
@@ -61,11 +64,14 @@ describe('error codes and HTTP status mapping', () => {
     expect(httpStatusFor('ARTIFACT_PATH_DENIED')).toBe(403);
     expect(httpStatusFor('ARTIFACT_NOT_FOUND')).toBe(404);
     expect(httpStatusFor('ARTIFACT_CHANGED')).toBe(409);
+    expect(httpStatusFor('PUSH_SUBSCRIPTION_REQUIRED')).toBe(409);
+    expect(httpStatusFor('PUSH_SUBSCRIPTION_NOT_FOUND')).toBe(404);
     expect(httpStatusFor('ARTIFACT_BATCH_LIMIT')).toBe(413);
     expect(httpStatusFor('UNBORN_HEAD')).toBe(422);
     expect(httpStatusFor('RATE_LIMITED')).toBe(429);
     expect(httpStatusFor('INTERNAL_ERROR')).toBe(500);
     expect(httpStatusFor('SSH_HOST_KEY_CHANGED')).toBe(502);
     expect(httpStatusFor('TRANSPORT_UNAVAILABLE')).toBe(503);
+    expect(httpStatusFor('PUSH_NOT_CONFIGURED')).toBe(503);
   });
 });

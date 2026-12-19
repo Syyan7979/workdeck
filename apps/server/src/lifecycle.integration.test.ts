@@ -1129,15 +1129,32 @@ describe('preferences: roundtrip with optimistic version', () => {
     expect((again.json() as { version: number }).version).toBe(1);
   });
 
-  it('patches with the current version and bumps it', async () => {
-    const response = await test.app.inject({
+  it('rejects enabling push without an active subscription without bumping the version', async () => {
+    const rejected = await test.app.inject({
       method: 'PATCH',
       url: '/api/v1/preferences',
       headers: authHeaders(session),
       payload: { sounds: false, pushEnabled: true, version: 1 },
     });
+    expectErrorBody(rejected, 409, 'PUSH_SUBSCRIPTION_REQUIRED');
+
+    const after = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/preferences',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(after.json()).toEqual({ sounds: true, pushEnabled: false, version: 1 });
+  });
+
+  it('patches with the current version and bumps it (disabling push is always allowed)', async () => {
+    const response = await test.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/preferences',
+      headers: authHeaders(session),
+      payload: { sounds: false, pushEnabled: false, version: 1 },
+    });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ sounds: false, pushEnabled: true, version: 2 });
+    expect(response.json()).toEqual({ sounds: false, pushEnabled: false, version: 2 });
   });
 
   it('rejects a stale version with 409 VERSION_CONFLICT', async () => {
@@ -1157,7 +1174,7 @@ describe('preferences: roundtrip with optimistic version', () => {
       payload: { sounds: true, version: 2 },
     });
     expect(fresh.statusCode).toBe(200);
-    expect(fresh.json()).toEqual({ sounds: true, pushEnabled: true, version: 3 });
+    expect(fresh.json()).toEqual({ sounds: true, pushEnabled: false, version: 3 });
   });
 
   it('validates the body and requires authentication', async () => {

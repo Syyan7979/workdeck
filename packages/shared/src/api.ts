@@ -289,6 +289,29 @@ export const PushSubscriptionBodySchema = z.object({
 });
 export type PushSubscriptionBody = z.infer<typeof PushSubscriptionBodySchema>;
 
+/** A stored active push subscription (never includes endpoint keys). */
+export const PushSubscriptionRecordSchema = z.object({
+  id: Id,
+  endpoint: z.url(),
+  createdAt: IsoDateTime,
+});
+export type PushSubscriptionRecord = z.infer<typeof PushSubscriptionRecordSchema>;
+
+/** GET /push/subscriptions and POST /push/subscriptions responses. */
+export const PushSubscriptionListSchema = z.object({
+  items: z.array(PushSubscriptionRecordSchema),
+});
+export type PushSubscriptionList = z.infer<typeof PushSubscriptionListSchema>;
+
+export const PushSubscriptionResponseSchema = PushSubscriptionRecordSchema;
+export type PushSubscriptionResponse = z.infer<typeof PushSubscriptionResponseSchema>;
+
+/** GET /push/public-key response — configured VAPID public key. */
+export const PushPublicKeySchema = z.object({
+  publicKey: z.string().min(1),
+});
+export type PushPublicKey = z.infer<typeof PushPublicKeySchema>;
+
 /** POST /projects/:id/artifact-roots */
 export const ArtifactRootCreateBodySchema = z.object({
   terminalId: Id.nullable().optional(),

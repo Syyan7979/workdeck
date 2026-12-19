@@ -8,12 +8,17 @@
  * optimistic `version`; a mismatch is 409 VERSION_CONFLICT and a success
  * bumps the version, so concurrent clients refresh before retrying.
  *
- * Push is ONLY a stored preference in G2 — no subscription machinery; the
- * VAPID/subscription endpoints arrive with G5 Web Push.
+ * G5: enabling push requires at least one active push subscription for the
+ * user (409 PUSH_SUBSCRIPTION_REQUIRED otherwise) and never bumps the version
+ * on that rejection; disabling push is always allowed.
  */
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import { preferences as preferencesTable, type Preference as PreferenceRow } from '@workdeck/database';
+import {
+  preferences as preferencesTable,
+  pushSubscriptions as pushSubscriptionsTable,
+  type Preference as PreferenceRow,
+} from '@workdeck/database';
 import { ERROR_CODES, PreferencesPatchSchema, WORKDECK_API_VERSION } from '@workdeck/shared';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
@@ -92,6 +97,25 @@ export const preferencesPlugin: FastifyPluginAsync<ServerDatabase> = async (fast
           'Preferences were changed by another client; refresh and retry.',
           { details: { currentVersion: current.version } },
         );
+      }
+
+      if (body.pushEnabled === true) {
+        const activeSubscription = options.db
+          .select({ id: pushSubscriptionsTable.id })
+          .from(pushSubscriptionsTable)
+          .where(
+            and(
+              eq(pushSubscriptionsTable.userId, userId),
+              isNull(pushSubscriptionsTable.revokedAt),
+            ),
+          )
+          .get();
+        if (activeSubscription === undefined) {
+          throw new AppError(
+            ERROR_CODES.PUSH_SUBSCRIPTION_REQUIRED,
+            'Enable push notifications only after registering a push subscription.',
+          );
+        }
       }
 
       const now = new Date().toISOString();

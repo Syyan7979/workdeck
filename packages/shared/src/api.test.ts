@@ -24,7 +24,11 @@ import {
   PatchTerminalBodySchema,
   PreferencesPatchSchema,
   ProjectSchema,
+  PushPublicKeySchema,
   PushSubscriptionBodySchema,
+  PushSubscriptionListSchema,
+  PushSubscriptionRecordSchema,
+  PushSubscriptionResponseSchema,
   RuntimeActivityEventSchema,
   TerminalSchema,
   WorktreePlanBodySchema,
@@ -517,6 +521,25 @@ describe('PushSubscriptionBodySchema', () => {
   it('rejects a non-URL endpoint and a missing keys record', () => {
     expect(PushSubscriptionBodySchema.safeParse({ endpoint: 'not-a-url', keys: {} }).success).toBe(false);
     expect(PushSubscriptionBodySchema.safeParse({ endpoint: 'https://push.example/sub/abc' }).success).toBe(false);
+  });
+});
+
+describe('PushSubscriptionRecordSchema, list, response and public key schemas', () => {
+  const record = { id: 'sub-1', endpoint: 'https://push.example/sub/abc', createdAt: '2026-12-19T08:00:00.000Z' };
+
+  it('round-trips a subscription record without keys', () => {
+    expect(PushSubscriptionRecordSchema.parse(record)).toEqual(record);
+    expect(PushSubscriptionResponseSchema.parse(record)).toEqual(record);
+    expect(PushSubscriptionListSchema.parse({ items: [record] })).toEqual({ items: [record] });
+    const withExtra = PushSubscriptionRecordSchema.parse({ ...record, keys: { p256dh: 'x', auth: 'y' } });
+    expect(withExtra).toEqual(record);
+    expect('keys' in withExtra).toBe(false);
+    expect(PushSubscriptionRecordSchema.safeParse({ id: 'sub-1', endpoint: 'not-a-url', createdAt: record.createdAt }).success).toBe(false);
+  });
+
+  it('validates the public key response', () => {
+    expect(PushPublicKeySchema.parse({ publicKey: 'abc' })).toEqual({ publicKey: 'abc' });
+    expect(PushPublicKeySchema.safeParse({ publicKey: '' }).success).toBe(false);
   });
 });
 

@@ -17,6 +17,7 @@ import type { ServerDatabase } from '../db.js';
 import { AppError } from '../errors.js';
 import { requireAuth } from './auth.js';
 import { startReplayHandoff } from './activity-sse-handoff.js';
+import type { PushService } from './push.js';
 
 export interface RuntimeActivityInstance {
   projectId: string;
@@ -61,6 +62,15 @@ const HISTORY_LIMIT = 500;
 
 function badRequest(message: string): never {
   throw new AppError('VALIDATION_ERROR', message);
+}
+
+/** Push delivery observes persisted activity only; failures never affect persistence/SSE. */
+function triggerPush(app: { pushService?: PushService }, activity: Activity): void {
+  try {
+    app.pushService?.notifyActivity(activity);
+  } catch {
+    // Push is best-effort side effect; ingestion and SSE must still succeed.
+  }
 }
 
 function activityDto(database: ServerDatabase, row: typeof activityTable.$inferSelect): Activity {
@@ -117,7 +127,11 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
       const result = database.db.insert(activityTable).values(row).onConflictDoNothing().run();
       if (result.changes === 0) return false;
       const saved = database.db.select().from(activityTable).where(eq(activityTable.id, id)).get();
-      if (saved) publish('activity.created', instance.projectId, activityDto(database, saved));
+      if (saved) {
+        const dto = activityDto(database, saved);
+        publish('activity.created', instance.projectId, dto);
+        triggerPush(app, dto);
+      }
       return true;
     },
     revokeInstance({ terminalId, generation }) {
@@ -152,6 +166,7 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
       if (saved === undefined) return null;
       const dto = activityDto(database, saved);
       publish('activity.created', input.projectId, dto);
+      triggerPush(app, dto);
       return dto;
     },
   };

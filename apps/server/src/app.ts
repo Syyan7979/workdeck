@@ -11,6 +11,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyLoggerOptions } from 'fastify';
+
+/**
+ * Reverse-proxy trust setting, mirroring Fastify's own option shape: `true`
+ * trusts every peer (only safe when the port is reachable solely through the
+ * proxy), a string is a comma-separated IP/CIDR list of trusted proxy
+ * addresses, and a function is a custom trust predicate.
+ */
+export type TrustProxyOption = boolean | string | string[] | ((address: string, hop: number) => boolean);
 import cookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import { WORKDECK_API_VERSION } from '@workdeck/shared';
@@ -59,12 +67,60 @@ export interface CreateAppOptions {
   vapid?: VapidInput;
   /** Injectable Web Push transport for deterministic tests; defaults to real web-push. */
   pushSender?: PushSender;
+  /**
+   * G6 reverse-proxy deployment: honor X-Forwarded-For/Proto/Host for
+   * request.ip/protocol/host. Defaults to WORKDECK_TRUST_PROXY; unset means
+   * the local-safe default — spoofable forwarded headers are ignored.
+   */
+  trustProxy?: TrustProxyOption;
+  /**
+   * Set `Secure` on the session cookie, the CSRF cookie and the logout
+   * clear-cookie. Defaults to WORKDECK_COOKIE_SECURE; unset keeps plain-HTTP
+   * loopback logins working (browsers drop Secure cookies over http).
+   */
+  cookieSecure?: boolean;
+}
+
+const FALSY_TRUST_PROXY = new Set(['', 'false', '0']);
+
+/**
+ * Resolve the proxy trust setting from WORKDECK_TRUST_PROXY. `true`/`1`
+ * trusts every peer; any other non-empty value is passed straight to Fastify
+ * as a comma-separated IP/CIDR list, so X-Forwarded-* headers are honored
+ * only when the direct connection comes from one of those addresses.
+ * Unset/`false`/`0` keeps the default: forwarded headers stay ignored.
+ */
+export function resolveTrustProxyFromEnv(raw: string | undefined): TrustProxyOption | false {
+  const value = (raw ?? '').trim();
+  if (FALSY_TRUST_PROXY.has(value.toLowerCase())) return false;
+  const normalized = value.toLowerCase();
+  if (normalized === 'true' || value === '1') return true;
+  return value;
+}
+
+/**
+ * Resolve the cookie `Secure` flag from WORKDECK_COOKIE_SECURE: `true`/`1`
+ * (or an `https://` public origin) enables it; anything else stays off so
+ * local plain-HTTP logins keep working.
+ */
+export function resolveCookieSecureFromEnv(raw: string | undefined): boolean {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (value === 'true' || value === '1' || value === 'yes' || value === 'on') return true;
+  return value.startsWith('https://');
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
+  // G6 reverse-proxy deployment knobs. Local default: no forwarded header is
+  // trusted and cookies stay non-Secure. When a proxy is trusted, Fastify
+  // derives request.ip/protocol/host from X-Forwarded-For/Proto/Host (only
+  // from the trusted addresses), so per-IP rate limits and same-origin SSE
+  // checks keep working through the tailnet HTTPS front.
+  const trustProxy = options.trustProxy ?? resolveTrustProxyFromEnv(process.env['WORKDECK_TRUST_PROXY']);
+  const cookieSecure = options.cookieSecure ?? resolveCookieSecureFromEnv(process.env['WORKDECK_COOKIE_SECURE']);
   const app = Fastify({
     logger:
       options.logger !== undefined ? options.logger : { level: process.env['WORKDECK_LOG_LEVEL'] ?? 'info' },
+    ...(trustProxy === false ? {} : { trustProxy }),
   });
 
   app.setErrorHandler(globalErrorHandler);
@@ -110,6 +166,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     sessionSecret: options.sessionSecret ?? process.env['WORKDECK_SESSION_SECRET'] ?? '',
     initialPassword: options.initialPassword ?? process.env['WORKDECK_INITIAL_PASSWORD'],
     rateLimitMax: options.rateLimitMax,
+    cookieSecure,
   };
   await app.register(authPlugin, authOptions);
   await app.register(pushPlugin, {
@@ -117,7 +174,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     ...(options.vapid !== undefined ? { vapid: options.vapid } : {}),
     ...(options.pushSender !== undefined ? { sender: options.pushSender } : {}),
   });
-  await app.register(activityPlugin, database);
+  await app.register(activityPlugin, { ...database, trustProxy: trustProxy !== false });
   manager.setRuntimeActivity(app.runtimeActivity);
   await app.register(artifactsPlugin, {
     ...database,

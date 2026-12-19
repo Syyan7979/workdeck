@@ -56,7 +56,17 @@ declare module 'fastify' {
   }
 }
 
-type Options = ServerDatabase;
+interface Options extends ServerDatabase {
+  /**
+   * Whether the deployment trusts its reverse proxy (WORKDECK_TRUST_PROXY).
+   * When true, Fastify derives request.protocol from X-Forwarded-Proto and
+   * request.host from X-Forwarded-Host (only from trusted proxy addresses),
+   * so the same-origin check below also accepts the public https origin
+   * through the tailnet front. When false (default), forwarded headers stay
+   * ignored and the check is exactly the direct-Host comparison.
+   */
+  trustProxy?: boolean | undefined;
+}
 const PREFIX = `/api/${WORKDECK_API_VERSION}`;
 const HISTORY_LIMIT = 500;
 
@@ -245,7 +255,18 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
     if (origin !== undefined) {
       let originValue: string;
       try { originValue = new URL(origin).origin; } catch { throw new AppError('FORBIDDEN', 'Same-origin event stream required.'); }
-      if (originValue !== `${request.protocol}://${request.headers.host}`) throw new AppError('FORBIDDEN', 'Same-origin event stream required.');
+      // Same-origin: the browser origin must match the host the request was
+      // addressed to. Behind a trusted reverse proxy, Fastify resolves
+      // request.protocol from X-Forwarded-Proto and request.host from
+      // X-Forwarded-Host, so the public https origin through the tailnet
+      // front is accepted too; without trust those forwarded headers are
+      // ignored and only the direct Host header can match, exactly as with
+      // direct serving.
+      const allowedOrigins = new Set<string>();
+      const hostHeader = request.headers.host;
+      if (typeof hostHeader === 'string') allowedOrigins.add(`${request.protocol}://${hostHeader}`);
+      if (database.trustProxy === true) allowedOrigins.add(`${request.protocol}://${request.host}`);
+      if (!allowedOrigins.has(originValue)) throw new AppError('FORBIDDEN', 'Same-origin event stream required.');
     }
     reply.hijack();
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });

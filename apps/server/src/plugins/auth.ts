@@ -3,9 +3,10 @@
  *
  * - Stateless session cookie `wd_session` = `<userId>.<expEpoch>.<hmac>` where
  *   hmac = HMAC-SHA256(WORKDECK_SESSION_SECRET, `${userId}.${expEpoch}`);
- *   verified with a timing-safe comparison. HttpOnly, SameSite=Lax, 30 days
- *   (the `Secure` flag arrives with the G6 tailnet HTTPS front; loopback dev
- *   must keep working without it).
+ *   verified with a timing-safe comparison. HttpOnly, SameSite=Lax, 30 days.
+ *   The `Secure` flag is set only when the deployment serves HTTPS through
+ *   the G6 tailnet reverse proxy (`cookieSecure`); loopback dev keeps working
+ *   without it.
  * - Password bootstrap: while no `user.password_hash` app_config row exists,
  *   the first login that matches WORKDECK_INITIAL_PASSWORD stores its argon2
  *   hash; afterwards login only verifies against the stored hash. Wrong
@@ -60,6 +61,12 @@ export interface AuthPluginOptions extends ServerDatabase {
   initialPassword?: string | undefined;
   /** Global per-IP requests/minute; defaults to 30. Tests raise it. */
   rateLimitMax?: number | undefined;
+  /**
+   * Set `Secure` on the session cookie, the CSRF cookie and the logout
+   * clear-cookie (G6 HTTPS reverse-proxy deployments). Default off: local
+   * plain-HTTP logins must keep working.
+   */
+  cookieSecure?: boolean | undefined;
 }
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -220,10 +227,11 @@ const authPluginBody: FastifyPluginAsync<AuthPluginOptions> = async (fastify, op
   // Double-submit CSRF tokens bound to the session user. The hmac key is
   // derived from the session secret so a leaked CSRF secret alone cannot
   // forge tokens for a differently-signed deployment.
+  const cookieSecure = options.cookieSecure === true;
   await fastify.register(csrfProtection, {
     sessionPlugin: '@fastify/cookie',
     cookieKey: CSRF_COOKIE_KEY,
-    cookieOpts: { path: '/', sameSite: 'lax', httpOnly: true },
+    cookieOpts: { path: '/', sameSite: 'lax', httpOnly: true, ...(cookieSecure ? { secure: true } : {}) },
     csrfOpts: { hmacKey: options.sessionSecret || randomUUID() },
     getToken: (request: FastifyRequest): string | undefined => {
       const value = request.headers[CSRF_TOKEN_HEADER];
@@ -291,13 +299,14 @@ const authPluginBody: FastifyPluginAsync<AuthPluginOptions> = async (fastify, op
         httpOnly: true,
         sameSite: 'lax',
         maxAge: SESSION_TTL_SECONDS,
+        ...(cookieSecure ? { secure: true } : {}),
       });
       return { userId };
     },
   );
 
   fastify.post(`${apiPrefix}/auth/logout`, async (_request, reply) => {
-    reply.clearCookie(SESSION_COOKIE, { path: '/' });
+    reply.clearCookie(SESSION_COOKIE, { path: '/', ...(cookieSecure ? { secure: true } : {}) });
     reply.code(204).send();
   });
 };

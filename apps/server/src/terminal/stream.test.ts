@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import type { LightMyRequestResponse } from 'fastify';
 import WebSocket from 'ws';
@@ -18,9 +19,28 @@ import { tmuxSessionName } from './manager.js';
  * real tmux sessions. No mocks of tmux/pty/network/auth: since the auth
  * plugin landed, the suite logs in through POST /auth/login and GET
  * /auth/session and carries the real session cookie + CSRF token.
+ *
+ * The app logs into an in-memory capture so the G6 secrets-in-logs audit
+ * can assert terminal bytes never reach the log stream.
  */
 const SECRET = 'wd-test-session-secret';
 const INITIAL_PASSWORD = 'wd-stream-test-password';
+
+/** Synchronous in-memory pino destination. */
+class LogCapture extends Writable {
+  private readonly chunks: string[] = [];
+
+  override _write(chunk: Buffer, _encoding: string, callback: (error?: Error | null) => void): void {
+    this.chunks.push(chunk.toString('utf8'));
+    callback();
+  }
+
+  text(): string {
+    return this.chunks.join('');
+  }
+}
+
+const logCapture = new LogCapture();
 
 interface TrackedSocket {
   socket: WebSocket;
@@ -253,7 +273,7 @@ beforeAll(async () => {
   // limit is raised well above production's 30/min to keep the many
   // ticket + WS requests in one window honest but unhindered.
   app = await createApp({
-    logger: false,
+    logger: { level: 'debug', stream: logCapture },
     dbPath,
     sessionSecret: SECRET,
     initialPassword: INITIAL_PASSWORD,
@@ -315,6 +335,24 @@ describe('/terminal-stream', () => {
     await waitUntil(() => tracked.frames.some((frame) => frame.type === 'pong'));
     tracked.socket.close(1000);
     await tracked.closeCode();
+  }, 30_000);
+
+  it('never logs terminal input/output bytes (G6 secrets-in-logs audit)', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+    const tracked = await attachWith(ticket);
+    await readyWriter(tracked);
+
+    // The marker travels through the WS as input, through the pty into tmux
+    // and back as rendered output; the log capture proves none of the relay
+    // paths ever write it to the log stream.
+    const marker = 'wd-logsecret-marker-9f2b';
+    sendBinary(tracked, `echo ${marker}\n`);
+    await waitUntil(() => tracked.output().includes(marker));
+    tracked.socket.close(1000);
+    await tracked.closeCode();
+    await sleep(200);
+    expect(logCapture.text()).not.toContain(marker);
   }, 30_000);
 
   it('allows a same-origin connection when the Origin header is present', async () => {

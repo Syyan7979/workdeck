@@ -30,13 +30,40 @@ let dataDir = '';
 let projectRootDir = '';
 let createdProjectId = '';
 
-/** Buffer child output so stray pipes never block the process. */
-function drain(child: ChildProcess): void {
-  child.stdout?.on('data', () => {});
-  child.stderr?.on('data', () => {});
+/** Capture child output into the test log so spawn failures show their cause. */
+function captureOutput(child: ChildProcess, label: string): string[] {
+  const lines: string[] = [];
+  const record = (chunk: Buffer | string | null): void => {
+    if (chunk === null) return;
+    for (const line of chunk.toString('utf8').split('\n')) {
+      if (line.trim() === '') continue;
+      lines.push(line);
+      console.log(`[${label}] ${line}`);
+    }
+  };
+  child.stdout?.on('data', record);
+  child.stderr?.on('data', record);
+  child.on('exit', (code, signal) => {
+    const exitLine = `process exited code=${String(code)} signal=${String(signal)}`;
+    lines.push(exitLine);
+    console.log(`[${label}] ${exitLine}`);
+  });
+  return lines;
 }
 
-async function waitForUrl(url: string, timeoutMs: number): Promise<void> {
+interface ChildWatch {
+  label: string;
+  child: ChildProcess;
+  lines: string[];
+}
+
+function childFailureDetail(watches: ChildWatch[]): string {
+  return watches
+    .map((watch) => `[${watch.label}] ${watch.lines.slice(-30).join(' | ')}`)
+    .join('\n');
+}
+
+async function waitForUrl(url: string, timeoutMs: number, watches: ChildWatch[] = []): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
@@ -47,8 +74,18 @@ async function waitForUrl(url: string, timeoutMs: number): Promise<void> {
     } catch {
       // not up yet
     }
+    // A dead child can never become ready: fail loudly with its output.
+    for (const watch of watches) {
+      if (watch.child.exitCode !== null) {
+        throw new Error(
+          `${url} never became ready: ${watch.label} exited with code ${watch.child.exitCode}\n${childFailureDetail(watches)}`,
+        );
+      }
+    }
     if (Date.now() > deadline) {
-      throw new Error(`${url} did not become ready within ${timeoutMs}ms`);
+      throw new Error(
+        `${url} did not become ready within ${timeoutMs}ms\n${childFailureDetail(watches)}`,
+      );
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -83,17 +120,30 @@ test.describe.serial('G1 terminal full stack', () => {
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    drain(serverProcess);
-    await waitForUrl(`${serverOrigin}/api/v1/health`, 60_000);
+    const serverLines = captureOutput(serverProcess, 'server');
+    await waitForUrl(`${serverOrigin}/api/v1/health`, 60_000, [
+      { label: 'server', child: serverProcess, lines: serverLines },
+    ]);
 
     // Web dev server: the sanctioned G1 path (5173 proxies /api + /terminal-stream).
-    const vite = path.join(repoRoot, 'apps/web/node_modules/.bin/vite');
-    viteProcess = spawn(vite, ['--port', String(webPort), '--strictPort'], {
-      cwd: path.join(repoRoot, 'apps/web'),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    drain(viteProcess);
-    await waitForUrl(`${webOrigin}/`, 60_000);
+    // Spawn vite by its real JS entry with the current node binary — no shell
+    // shim, no pnpm task-run state. --host 127.0.0.1 is REQUIRED: vite's
+    // default `localhost` bind is ::1-only here, which the 127.0.0.1 origin
+    // below could never reach. --strictPort makes a stale listener on 5173
+    // fail loudly instead of silently drifting to 5174.
+    const viteEntry = path.join(repoRoot, 'apps/web/node_modules/vite/bin/vite.js');
+    viteProcess = spawn(
+      process.execPath,
+      [viteEntry, '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'],
+      {
+        cwd: path.join(repoRoot, 'apps/web'),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    const viteLines = captureOutput(viteProcess, 'vite');
+    await waitForUrl(`${webOrigin}/`, 60_000, [
+      { label: 'vite', child: viteProcess, lines: viteLines },
+    ]);
   });
 
   test.afterAll(async () => {
@@ -136,6 +186,9 @@ test.describe.serial('G1 terminal full stack', () => {
     const projectRow = page.getByTestId('wd-project-row').first();
     await expect(projectRow).toBeVisible({ timeout: 30_000 });
     createdProjectId = (await projectRow.getAttribute('data-wd-project-id')) ?? '';
+    // The harness renders the terminal form only for the SELECTED project —
+    // select it exactly like a real user (click, not just visibility).
+    await projectRow.click();
 
     // Create the terminal (fixed root + default shell — the only G1 mode)
     // and open the pane; creation is a 202 Operation the harness polls.
@@ -178,7 +231,14 @@ test.describe.serial('G1 terminal full stack', () => {
   });
 });
 
-/** Wait until the xterm buffer shows a shell prompt ($ # %) via __wdTerm. */
+/**
+ * Wait until the tmux redraw has RENDERED in the xterm buffer (dev-only
+ * __wdTerm hook): any non-empty line proves the full stack is live — 202
+ * Operation, attach ticket, WSS byte relay, pty/tmux attach. The prompt
+ * glyph itself is theme-dependent (this machine's zsh prompt contains no
+ * $/#/% at all), so readiness is "relayed bytes rendered"; the typed echo
+ * round-trips below remain the actual product assertions.
+ */
 function waitForPrompt(page: import('@playwright/test').Page): Promise<void> {
   return page.waitForFunction(
     () => {
@@ -188,8 +248,7 @@ function waitForPrompt(page: import('@playwright/test').Page): Promise<void> {
       }
       const buffer = term.buffer.active;
       for (let i = 0; i < buffer.length; i += 1) {
-        const line = buffer.getLine(i)?.translateToString(true) ?? '';
-        if (line.includes('$') || line.includes('#') || line.includes('%')) {
+        if ((buffer.getLine(i)?.translateToString(true) ?? '').trim() !== '') {
           return true;
         }
       }

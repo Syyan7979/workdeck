@@ -18,6 +18,7 @@ export const SSE_EVENT_TYPES = [
   'artifact.updated',
   'artifact.availability',
   'artifact.counts',
+  'resync_required',
 ] as const;
 export type SseEventType = (typeof SSE_EVENT_TYPES)[number];
 

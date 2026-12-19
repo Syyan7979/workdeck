@@ -30,6 +30,7 @@ import { registerTerminalStream } from './terminal/stream.js';
 import { hostConnectionsPlugin } from './plugins/host-connections.js';
 import { HostConnectionStore } from './target/connection-drafts.js';
 import { HostStatusCache } from './target/status.js';
+import { activityPlugin } from './plugins/activity.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
@@ -103,6 +104,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   await app.register(terminalsPlugin, { ...database, manager });
   await app.register(operationsPlugin, database);
   await app.register(preferencesPlugin, database);
+  await app.register(activityPlugin, database);
 
   app.get(`/api/${WORKDECK_API_VERSION}/health`, async () => ({
     status: 'ok',

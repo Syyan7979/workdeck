@@ -116,6 +116,34 @@ export const ActivitySchema = z.object({
 });
 export type Activity = z.infer<typeof ActivitySchema>;
 
+export const RUNTIME_ACTIVITY_EVENT_TYPES = [
+  'turn_started',
+  'turn_completed',
+  'needs_input',
+  'permission_requested',
+  'runtime_error',
+  'attention',
+] as const;
+export const RuntimeActivityEventSchema = z.object({
+  schemaVersion: z.literal(1),
+  eventId: z.string().min(1).max(256),
+  eventType: z.enum(RUNTIME_ACTIVITY_EVENT_TYPES),
+  occurredAt: IsoDateTime,
+  runtimeSessionId: z.string().min(1).max(256),
+  parentSessionId: z.string().min(1).max(256).nullable().optional(),
+  sourceEvent: z.string().min(1).max(256),
+  title: z.string().min(1).max(256),
+  detail: z.string().max(4000).optional(),
+});
+export type RuntimeActivityEvent = z.infer<typeof RuntimeActivityEventSchema>;
+
+export const ActivityListSchema = z.object({
+  items: z.array(ActivitySchema),
+  nextCursor: z.string().nullable(),
+  unreadCount: Count,
+});
+export const MarkActivityReadAllSchema = z.object({ through: IsoDateTime });
+
 export const ArtifactSchema = z.object({
   id: Id,
   projectId: Id,

@@ -20,6 +20,7 @@ import {
   PreferencesPatchSchema,
   ProjectSchema,
   PushSubscriptionBodySchema,
+  RuntimeActivityEventSchema,
   TerminalSchema,
   WorktreePlanBodySchema,
 } from './api.js';
@@ -549,5 +550,23 @@ describe('DownloadZipBodySchema', () => {
       .toBe(false);
     expect(DownloadZipBodySchema.safeParse({ artifactIds: [1] }).success).toBe(false);
     expect(DownloadZipBodySchema.safeParse({}).success).toBe(false);
+  });
+});
+
+describe('RuntimeActivityEventSchema', () => {
+  it('accepts supported version-one events and rejects unsupported types', () => {
+    const event = {
+      schemaVersion: 1,
+      eventId: 'evt-1',
+      eventType: 'needs_input',
+      occurredAt: '2026-01-01T00:00:00.000Z',
+      runtimeSessionId: 'session-1',
+      parentSessionId: null,
+      sourceEvent: 'prompt',
+      title: 'Input needed',
+    };
+    expect(RuntimeActivityEventSchema.parse(event)).toEqual(event);
+    expect(RuntimeActivityEventSchema.safeParse({ ...event, eventType: 'terminal_bell' }).success).toBe(false);
+    expect(RuntimeActivityEventSchema.safeParse({ ...event, schemaVersion: 2 }).success).toBe(false);
   });
 });

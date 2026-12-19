@@ -545,6 +545,27 @@ it('creates the session, opens it, toasts and navigates to the workspace', async
   expect(container?.querySelector('[data-testid="wd-workspace-marker"]')).not.toBeNull();
 });
 
+it('creates an SSH session with its ready draft id rather than the host id', async () => {
+  wiz.draft = {
+    connectionId: 'draft-ssh',
+    kind: 'ssh',
+    state: 'ready',
+    host: { id: 'remote-host', kind: 'ssh', label: 'Remote', connection: 'connected' },
+  };
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await click(primary());
+  const rootInput = container?.querySelector<HTMLInputElement>('#wd-wizard-root');
+  if (rootInput === null || rootInput === undefined) throw new Error('Main directory input missing');
+  await setInputValue(rootInput, '/home/dev/proj');
+  await click(primary());
+  await click(primary());
+
+  expect(wiz.createCalls).toEqual([
+    { name: 'proj', connectionId: 'draft-ssh', rootPath: '/home/dev/proj' },
+  ]);
+});
+
 it('requires a session name before creating', async () => {
   renderWizard();
   await advanceToStep3('/home/dev/proj');

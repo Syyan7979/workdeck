@@ -50,6 +50,7 @@ import { checkTargetDirectory, expandHomeWith } from '../target/fsops.js';
 import { probeGitOnTarget } from '../target/git.js';
 import { HostStatusCache, toSshHostDTO } from '../target/status.js';
 import { targetHostOf } from '../target/runner.js';
+import { inspectGit } from './git.js';
 import { requireAuth } from './auth.js';
 
 /** Zod issue path → safe `field` for the error body. */
@@ -160,7 +161,22 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
       hostRow.kind === 'local'
         ? toHostDTO(hostRow, 'connected')
         : toSshHostDTO(hostRow, await options.hostStatus.statusOf(hostRow, options.dataDir));
-    const git = await probeGitOnTarget(targetHostOf(hostRow), options.dataDir, row.rootPath);
+    const state = await inspectGit(targetHostOf(hostRow), options.dataDir, row.rootPath);
+    const worktreeEnabled = state.available && state.isRepo && state.head !== null;
+    const git: GitInfo = {
+      available: state.available,
+      isRepo: state.isRepo,
+      currentBranch: state.currentBranch,
+      head: state.head,
+      worktreeEnabled,
+      ...(!state.available
+        ? { reason: 'Git is not installed on the target.' }
+        : !state.isRepo
+          ? { reason: 'The session directory is not a Git repository.' }
+          : state.head === null
+            ? { reason: 'The repository has no commit yet (unborn HEAD).' }
+            : {}),
+    };
     return toProjectDTO(row, host, git, projectCountsOf(options, row.id));
   }
 

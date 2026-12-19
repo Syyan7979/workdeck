@@ -330,13 +330,18 @@ export default function NewSessionWizard() {
       setError('Enter a session name.');
       return;
     }
-    if (readyHostId === null) {
-      setError('The local host is not available yet.');
+    const connectionId = wizard.kind === 'ssh' ? draft?.connectionId ?? null : hostId;
+    if (readyHostId === null || connectionId === null) {
+      setError('The selected host connection is not ready yet.');
       return;
     }
     setCreating(true);
     create.mutate(
-      { name: wizard.name.trim(), connectionId: readyHostId, rootPath: wizard.rootPath },
+      {
+        name: wizard.name.trim(),
+        connectionId,
+        rootPath: wizard.rootPath,
+      },
       {
         onSuccess: (project) => {
           openProject.mutate(project.id);

@@ -412,8 +412,8 @@ describe('projects: create, validate, search and fetch', () => {
     expect(project.git.isRepo).toBe(true);
     expect(project.git.currentBranch).toBeTypeOf('string');
     expect(project.git.head).toMatch(/^[0-9a-f]{40}$/);
-    expect(project.git.worktreeEnabled).toBe(false);
-    expect(project.git.reason).toBeTypeOf('string');
+    expect(project.git.worktreeEnabled).toBe(true);
+    expect(project.git.reason).toBeUndefined();
   });
 
   it('reports git.available=true, isRepo=false for a plain directory', async () => {

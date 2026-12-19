@@ -217,10 +217,19 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     await expect(dialog.getByRole('button', { name: 'Select directory' })).toBeVisible();
     await dialog.getByRole('button', { name: 'Select directory' }).click();
     await dialog.getByRole('button', { name: 'Continue' }).click();
+    const createResponsePromise = page.waitForResponse(
+      (response) => response.request().method() === 'POST' && response.url().endsWith('/api/v1/projects'),
+    );
     await dialog.getByRole('button', { name: 'Create session' }).click();
+    const createResponse = await createResponsePromise;
+    expect(createResponse.status()).toBe(201);
+    const createdProject = (await createResponse.json()) as {
+      host: { hostname: string | null; port: number | null };
+    };
+    expect(createdProject.host.hostname).toBe(sshHarness.hostname);
+    expect(createdProject.host.port).toBe(sshHarness.port);
     await page.waitForURL('**/projects/**', { timeout: 30_000 });
     await expect(page.locator('.host')).toContainText(sshHarness.hostname);
-    await expect(page.locator('.host')).toContainText(String(sshHarness.port));
   });
 
   test('login → wizard → workspace → terminal → echo → resize → font → reattach → lifecycle', async ({

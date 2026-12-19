@@ -34,6 +34,7 @@ import { and, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import {
   activity as activityTable,
+  worktrees as worktreesTable,
   operations as operationsTable,
   hosts as hostsTable,
   projects as projectsTable,
@@ -46,6 +47,7 @@ import {
   CreateTerminalBodySchema,
   ERROR_CODES,
   PatchTerminalBodySchema,
+  WorktreePlanBodySchema,
   TMUX_SESSION_PREFIX,
   WORKDECK_API_VERSION,
   type Operation,
@@ -62,7 +64,28 @@ import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
 import { targetHostOf, runTarget } from '../target/runner.js';
 import { checkTargetDirectory } from '../target/fsops.js';
-import { inspectGit } from './git.js';
+import { git, inspectGit, validateBranch } from './git.js';
+import { randomBytes } from 'node:crypto';
+
+interface WorktreePlan {
+  id: string; projectId: string; hostId: string; expires: number; fingerprint: string;
+  action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string;
+  existingBranch: boolean; commonDir: string; baseRef?: string;
+}
+const plans = new Map<string, WorktreePlan>();
+const locks = new Map<string, Promise<void>>();
+async function withRepoLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => next);
+  locks.set(key, queued);
+  await previous;
+  try { return await action(); } finally { release(); if (locks.get(key) === queued) locks.delete(key); }
+}
+function slug(value: string): string {
+  return value.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal';
+}
 
 export interface TerminalsPluginOptions extends ServerDatabase {
   /** Shared tmux session manager used by the lifecycle operations. */
@@ -119,6 +142,71 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
     return row;
   }
 
+  fastify.get(`${apiPrefix}/projects/:id/git/branches`, { preHandler: requireAuth }, async (request) => {
+    const { id } = request.params as { id: string };
+    const project = requireProject(id);
+    const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+    if (hostRow === undefined) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+    const state = await inspectGit(targetHostOf(hostRow), options.dataDir ?? resolveDataDir(), project.rootPath);
+    const query = String((request.query as { q?: string }).q ?? '').toLocaleLowerCase();
+    const branches = state.branches.filter((branch) => branch.label.toLocaleLowerCase().includes(query));
+    return {
+      currentBranch: state.currentBranch,
+      head: state.head,
+      branches,
+      worktreeEnabled: state.available && state.isRepo && state.head !== null,
+      ...(!state.available ? { reason: 'Git is not installed on the target.' } :
+        !state.isRepo ? { reason: 'The session directory is not a Git repository.' } :
+          state.head === null ? { reason: 'The repository has no commit yet (unborn HEAD).' } : {}),
+    };
+  });
+
+  fastify.post(`${apiPrefix}/projects/:id/worktree-plan`, { preHandler: requireAuth }, async (request) => {
+    const { id } = request.params as { id: string };
+    const project = requireProject(id);
+    const parsed = WorktreePlanBodySchema.safeParse(request.body);
+    if (!parsed.success) throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid worktree plan request.');
+    const body = parsed.data;
+    const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+    if (hostRow === undefined) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
+    const host = targetHostOf(hostRow);
+    const dataDir = options.dataDir ?? resolveDataDir();
+    const state = await inspectGit(host, dataDir, project.rootPath);
+    if (!state.available) throw new AppError(ERROR_CODES.GIT_UNAVAILABLE, 'Git is not installed on the target.', { status: 422 });
+    if (!state.isRepo) throw new AppError(ERROR_CODES.NOT_GIT_REPO, 'The session directory is not a Git repository.', { status: 422 });
+    if (state.head === null) throw new AppError(ERROR_CODES.UNBORN_HEAD, 'The repository has no commit yet.', { status: 422 });
+    await validateBranch(host, dataDir, state.root!, body.branch);
+    const fingerprint = fingerprintOf({ projectId: project.id, body });
+    const localRef = `refs/heads/${body.branch}`;
+    const remoteMatch = state.branches.find((ref) => ref.kind === 'remote' && ref.label.endsWith(`/${body.branch}`));
+    const branchRef = state.branches.find((ref) => ref.ref === localRef) ?? remoteMatch;
+    const checkedOut = state.worktrees.find((worktree) => worktree.branch === localRef || (branchRef?.kind === 'remote' && worktree.branch === branchRef.ref));
+    let action: 'create' | 'reuse' = checkedOut ? 'reuse' : 'create';
+    let canonicalPath = checkedOut?.path ?? `${state.root}-worktrees/${slug(body.name)}`;
+    let baseCommit = state.head;
+    if (branchRef) baseCommit = branchRef.commit;
+    else if (body.baseRef) {
+      const result = await git(host, dataDir, state.root!, ['rev-parse', '--verify', `${body.baseRef}^{commit}`]);
+      if (result.code !== 0) throw new AppError(ERROR_CODES.INVALID_BRANCH, 'Base ref does not resolve to a commit.', { field: 'baseRef' });
+      baseCommit = result.stdout.trim();
+    }
+    if (action === 'create') {
+      const occupied = await git(host, dataDir, state.root!, ['-C', canonicalPath, 'rev-parse', '--show-toplevel']);
+      if (occupied.code === 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Worktree destination already contains a repository.');
+      const check = await runTarget(host, ['sh', '-c', '[ ! -L "$1" ] && [ ! -e "$1" ]', 'wd', canonicalPath], { dataDir, control: true });
+      if (check.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Worktree destination exists or is a symlink.');
+    }
+    const planId = randomBytes(32).toString('base64url');
+    const plan: WorktreePlan = {
+      id: planId, projectId: project.id, hostId: project.hostId,
+      expires: Date.now() + 10 * 60_000, fingerprint, action, canonicalPath,
+      branch: body.branch, baseCommit, existingBranch: branchRef !== undefined,
+      commonDir: state.commonDir!, ...(body.baseRef ? { baseRef: body.baseRef } : {}),
+    };
+    plans.set(planId, plan);
+    return { planId, expiresAt: new Date(plan.expires).toISOString(), action, canonicalPath, branch: body.branch, baseCommit, existingBranch: plan.existingBranch };
+  });
+
   function findOperationByIdempotencyKey(key: string) {
     return options.db
       .select()
@@ -160,15 +248,8 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       }
       const body = parsed.data;
 
-      // Worktree planning is handled by the Git plan endpoint; never accept
-      // an unverified path/branch as a substitute for a plan.
-      if (body.directory.mode === 'auto') {
-        throw new AppError(
-          ERROR_CODES.PLAN_STALE,
-          'Worktree plans are not available for this project; refresh the plan before creating a terminal.',
-          { field: 'directory.planId', status: 409 },
-        );
-      }
+      let worktreeId: string | null = null;
+      let plan: WorktreePlan | undefined;
       const hostRow = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
       if (hostRow === undefined) throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Project host not found.');
       const host = targetHostOf(hostRow);
@@ -195,6 +276,46 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
 
       // Resolve directories on the selected target, including SSH hosts.
       let cwd = project.rootPath;
+      if (body.directory.mode === 'auto') {
+        plan = plans.get(body.directory.planId);
+        if (plan === undefined || plan.expires < Date.now() || plan.projectId !== project.id || plan.hostId !== project.hostId ||
+            plan.branch !== body.directory.branch || fingerprintOf({ projectId: project.id, body: { name: body.name, branch: body.directory.branch, ...(body.directory.baseRef ? { baseRef: body.directory.baseRef } : {}) } }) !== plan.fingerprint) {
+          throw new AppError(ERROR_CODES.PLAN_STALE, 'Worktree plan expired or no longer matches this request; refresh the plan.', { status: 409 });
+        }
+        const state = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
+        if (state.commonDir !== plan.commonDir || state.head === null) throw new AppError(ERROR_CODES.PLAN_STALE, 'Repository changed since preview; refresh the plan.', { status: 409 });
+        cwd = plan.canonicalPath;
+        if (plan.action === 'create') {
+          await withRepoLock(`${project.hostId}\0${plan.commonDir}`, async () => {
+            const latest = await inspectGit(host, options.dataDir ?? resolveDataDir(), project.rootPath);
+            const stillExists = latest.branches.some((ref) => ref.label === plan!.branch || ref.label.endsWith(`/${plan!.branch}`));
+            let freshBase = latest.head;
+            if (plan!.baseRef) {
+              const base = await git(host, options.dataDir ?? resolveDataDir(), project.rootPath, ['rev-parse', '--verify', `${plan!.baseRef}^{commit}`]);
+              freshBase = base.code === 0 ? base.stdout.trim() : null;
+            }
+            if (latest.commonDir !== plan!.commonDir || stillExists !== plan!.existingBranch ||
+                (!plan!.existingBranch && freshBase !== plan!.baseCommit)) {
+              throw new AppError(ERROR_CODES.PLAN_STALE, 'Branch or repository changed since preview; refresh the plan.', { status: 409 });
+            }
+            const exists = await runTarget(host, ['sh', '-c', '[ ! -e "$1" ] && [ ! -L "$1" ]', 'wd', cwd], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
+            if (exists.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Worktree destination exists or is a symlink.', { status: 409 });
+            const args = plan!.existingBranch
+              ? ['worktree', 'add', cwd, plan!.branch]
+              : ['worktree', 'add', '-b', plan!.branch, cwd, plan!.baseCommit];
+            const result = await git(host, options.dataDir ?? resolveDataDir(), project.rootPath, args);
+            if (result.code !== 0) throw new AppError(ERROR_CODES.WORKTREE_PATH_CONFLICT, 'Git could not create the worktree; existing data was left untouched.', { status: 409 });
+          });
+          worktreeId = randomUUID();
+        } else {
+          cwd = plan.canonicalPath;
+        }
+        if (worktreeId === null) {
+          const recorded = options.db.select().from(worktreesTable)
+            .where(and(eq(worktreesTable.hostId, project.hostId), eq(worktreesTable.path, cwd))).get();
+          worktreeId = recorded?.id ?? randomUUID();
+        }
+      }
       if (body.directory.mode === 'custom') {
         const customPath = body.directory.path;
         if (!path.isAbsolute(customPath)) {
@@ -212,8 +333,8 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       // Real, cheap git probe on the resolved cwd (both modes): store the
       // observed branch when inside a repository — the footer shows it.
       // Best-effort; a missing git binary stores null, never an error.
-      const git = await inspectGit(host, options.dataDir ?? resolveDataDir(), cwd);
-      const branch = git.isRepo && git.currentBranch !== null ? git.currentBranch : null;
+      const gitState = await inspectGit(host, options.dataDir ?? resolveDataDir(), cwd);
+      const branch = body.directory.mode === 'auto' ? body.directory.branch : (gitState.isRepo ? gitState.currentBranch : null);
 
       const runtimeBinary = body.launch.runtime === 'claude' ? 'claude' : body.launch.runtime === 'opencode' ? 'opencode' : null;
       if (runtimeBinary !== null) {
@@ -233,17 +354,30 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       const operationId = randomUUID();
       try {
         options.sqlite.transaction(() => {
+          if (worktreeId !== null && plan !== undefined &&
+              options.db.select().from(worktreesTable).where(eq(worktreesTable.id, worktreeId)).get() === undefined) {
+            options.db.insert(worktreesTable).values({
+              id: worktreeId,
+              hostId: project.hostId,
+              repoCommonDir: plan.commonDir,
+              path: cwd,
+              branchRef: `refs/heads/${plan.branch}`,
+              createdByWorkdeck: plan.action === 'create' ? 1 : 0,
+              createdAt: now,
+            }).run();
+          }
           options.db
             .insert(terminalsTable)
             .values({
               id: terminalId,
               projectId: project.id,
               name: body.name,
-              directoryMode: body.directory.mode,
-              cwd,
+          directoryMode: body.directory.mode,
+          cwd,
+          ...(worktreeId !== null ? { worktreeId } : {}),
               branch,
               baseRef: null,
-              runtime: 'shell',
+              runtime: body.launch.runtime,
               tmuxSessionName: `${TMUX_SESSION_PREFIX}${terminalId}`,
               fontPx: 14,
               desiredState: 'running',

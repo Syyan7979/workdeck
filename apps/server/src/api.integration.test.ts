@@ -624,14 +624,13 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     expect(body.terminals.map((t) => t.name)).toContain('Main shell');
   });
 
-  it('rejects directory mode auto with an honest 422', async () => {
+  it('rejects directory mode auto without a valid plan', async () => {
     const response = await createTerminal(projectA.id, {
       name: 'Auto terminal',
       directory: { mode: 'auto', branch: 'workdeck/props', planId: 'opaque-plan' },
       launch: { runtime: 'shell' },
     });
-    const body = expectErrorBody(response, 422, 'VALIDATION_ERROR');
-    expect(body.error.message).toContain('not supported in this gate');
+    expectErrorBody(response, 409, 'PLAN_STALE');
   });
 
   it('creates a custom-directory shell terminal with the realpath cwd', async () => {
@@ -686,14 +685,14 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
       directory: { mode: 'root' },
       launch: { runtime: 'claude' },
     });
-    expectErrorBody(claude, 422, 'VALIDATION_ERROR');
+    expectErrorBody(claude, 422, 'RUNTIME_NOT_FOUND');
 
     const opencode = await createTerminal(projectA.id, {
       name: 'OpenCode terminal',
       directory: { mode: 'root' },
       launch: { runtime: 'opencode' },
     });
-    expectErrorBody(opencode, 422, 'VALIDATION_ERROR');
+    expectErrorBody(opencode, 422, 'RUNTIME_NOT_FOUND');
   });
 
   it('rejects a custom command runtime with an honest 422', async () => {
@@ -702,7 +701,7 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
       directory: { mode: 'root' },
       launch: { runtime: 'custom', command: 'npm run dev' },
     });
-    expectErrorBody(response, 422, 'VALIDATION_ERROR');
+    expectErrorBody(response, 422, 'RUNTIME_NOT_FOUND');
   });
 
   it('rejects an empty name with 400 VALIDATION_ERROR', async () => {

@@ -24,6 +24,7 @@ import type {
   Project as ProjectRow,
   Terminal as TerminalRow,
 } from '@workdeck/database';
+import { processStateForRow } from './terminal/observe.js';
 
 export interface ProjectCounts {
   terminalCount: number;
@@ -47,7 +48,12 @@ export function toHostDTO(row: HostRow, connection: ConnectionState = 'connected
   };
 }
 
-/** Terminal DTO: G1 live states are unknown/starting by honest observation. */
+/**
+ * Terminal DTO: live observations are computed from real queries and the
+ * process-observation cache (create → `starting`, attach/restart →
+ * `running`, stop → `stopped`, boot reconcile → probed reality); transport
+ * stays `unknown` until a byte-stream attachment exists.
+ */
 export function toTerminalDTO(
   row: TerminalRow,
   options: { unreadCount?: number } = {},
@@ -64,7 +70,7 @@ export function toTerminalDTO(
     // G1 writes only baseline font sizes; the column carries the stored value.
     fontPx: row.fontPx as FontPxValue,
     transport: 'unknown',
-    process: 'starting',
+    process: processStateForRow(row),
     activity: 'unknown',
     unreadCount: options.unreadCount ?? 0,
     createdAt: row.createdAt,

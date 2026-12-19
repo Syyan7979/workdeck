@@ -5,9 +5,10 @@
  * Covered: password bootstrap + login flow, wrong-password 401, session
  * roundtrip, tampered cookie, logout, central CSRF enforcement on POST,
  * hosts list, project create validation (valid/missing/relative/realpath),
- * terminal create scope (root/shell happy path, auto/custom/claude/opencode
- * rejected 422) and per-ID authorization (404 on random ids, cross-project
- * terminal → TERMINAL_NOT_FOUND, anonymous access → 401).
+ * terminal create scope (root and custom directory shell happy paths,
+ * auto/claude/opencode/custom-command rejected 422) and per-ID
+ * authorization (404 on random ids, cross-project terminal →
+ * TERMINAL_NOT_FOUND, anonymous access → 401).
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -46,6 +47,7 @@ async function buildApp(options: { dbPath?: string } = {}): Promise<TestApp> {
     dbPath,
     sessionSecret: SESSION_SECRET,
     initialPassword: INITIAL_PASSWORD,
+    rateLimitMax: 1000,
   });
   return { app, dir, dbPath };
 }
@@ -632,13 +634,50 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     expect(body.error.message).toContain('not supported in this gate');
   });
 
-  it('rejects directory mode custom with an honest 422', async () => {
+  it('creates a custom-directory shell terminal with the realpath cwd', async () => {
+    // Symlink indirection must be resolved for the stored cwd, exactly as
+    // for project roots.
+    const realSub = path.join(rootDir, 'custom-real');
+    fs.mkdirSync(realSub);
+    const linkPath = path.join(rootDir, 'link-to-custom');
+    fs.symlinkSync(realSub, linkPath);
+
     const response = await createTerminal(projectA.id, {
-      name: 'Custom dir',
-      directory: { mode: 'custom', path: '/tmp' },
+      name: 'Custom dir shell',
+      directory: { mode: 'custom', path: linkPath },
       launch: { runtime: 'shell' },
     });
-    expectErrorBody(response, 422, 'VALIDATION_ERROR');
+    expect(response.statusCode).toBe(202);
+    const operation = response.json() as Operation;
+    expect(operation.state).toBe('succeeded');
+    const terminal = operation.result as Terminal;
+    expect(terminal.directoryMode).toBe('custom');
+    expect(terminal.cwd).toBe(realSub);
+    expect(terminal.runtime).toBe('shell');
+  });
+
+  it('rejects a custom directory path that is relative or nonexistent', async () => {
+    const relative = await createTerminal(projectA.id, {
+      name: 'Relative custom',
+      directory: { mode: 'custom', path: 'some/relative/dir' },
+      launch: { runtime: 'shell' },
+    });
+    const relativeBody = expectErrorBody(relative, 400, 'INVALID_PATH');
+    expect(relativeBody.error.field).toBe('directory.path');
+
+    const missing = await createTerminal(projectA.id, {
+      name: 'Missing custom',
+      directory: { mode: 'custom', path: path.join(rootDir, 'no-such-dir') },
+      launch: { runtime: 'shell' },
+    });
+    expectErrorBody(missing, 400, 'INVALID_PATH');
+  });
+
+  it('stores no fabricated branch outside a repository', async () => {
+    const operation = await createTerminalEnvelope(projectA.id, rootShellBody('Gitless shell'));
+    const terminal = operation.result as Terminal;
+    // The shared test root is not a repository: no fabricated branch.
+    expect(terminal.branch).toBeNull();
   });
 
   it('rejects runtime claude and opencode with an honest 422', async () => {

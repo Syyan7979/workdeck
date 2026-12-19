@@ -17,6 +17,7 @@ import { ERROR_CODES, WsClientFrameSchema, type WsClientFrame } from '@workdeck/
 import { consumeAttachTicket } from './attachments.js';
 import { isAppError } from './errors.js';
 import { TmuxManager, resolveDataDir } from './manager.js';
+import { noteProcessState } from './observe.js';
 import { verifySession } from './session-check.js';
 
 /** Bounded wait for the first control frame after connect. */
@@ -196,6 +197,9 @@ async function handleConnection(
       record.cols,
       record.rows,
     );
+    // The session really exists now — record the observation so the REST
+    // DTOs report `running` instead of the pre-attach `starting`.
+    noteProcessState(record.terminalId, 'running');
   } catch (error) {
     if (isAppError(error)) {
       sendErrorFrame(socket, error.code, error.message);

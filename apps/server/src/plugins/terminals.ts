@@ -1,43 +1,71 @@
 /**
- * G1 terminal REST (metadata only — no process spawning here).
+ * G2 terminal REST: create (root AND custom directory, shell runtime),
+ * per-terminal patch, and the stop/restart/delete lifecycle — all under
+ * the 202 Operation contract with Idempotency-Key replay semantics.
  *
- * `POST /api/v1/projects/:id/terminals` follows the reference contract:
- * it validates the body (G1 accepts ONLY
- * `{name, directory:{mode:'root'}, launch:{runtime:'shell'}}` — anything
- * else is an honest 422 VALIDATION_ERROR, never a fake success), then
- * creates the terminal row and its operation record in ONE SQLite
- * transaction and answers **202** with the shared Operation envelope
- * `{id, state, result}` where `result` is the created Terminal DTO.
- * Creation is synchronous in G1, so the operation is recorded 'succeeded'
- * immediately; the tmux session itself is created lazily on first attach
- * by the terminal manager (separate module, the agreed G1 seam).
+ * `POST /api/v1/projects/:id/terminals` validates the body
+ * (@workdeck/shared `CreateTerminalBodySchema`), then applies the G2 scope
+ * gates: directory mode `root` (cwd = project root) or `custom` (an
+ * absolute, existing directory on the local host, stored as its realpath);
+ * mode `auto` (worktrees) is an honest 422 until G3. Launch runtime stays
+ * `shell` only; claude/opencode/custom are honest 422s until G3. On create
+ * the real cheap git probe runs on the resolved cwd and the observed
+ * branch is stored when inside a repository (the footer shows it). The
+ * response is the 202 Operation envelope with the created Terminal DTO;
+ * the tmux session itself is created lazily on first attach (G1 seam).
  *
- * Idempotency-Key header (reference contract): the operations.idempotency_key
- * UNIQUE constraint backs replay — same key + same request fingerprint
- * returns the same operation with no new terminal; same key + different
- * fingerprint is 409 IDEMPOTENCY_CONFLICT. Without a key one is generated.
+ * `POST .../stop {confirmed:true}` kills ONLY that terminal's session on
+ * the project's `wd-<projectId>` socket and records desired stopped with
+ * `exited_at`. `POST .../restart {confirmed:true}` calls ensureSession in
+ * the EXISTING cwd — never a new worktree, never git ops. Both, and
+ * `DELETE .../terminals/:tid?confirmedStop=true` (stop if running, then
+ * metadata-only delete — files and cwd are never touched, and a live
+ * session without confirmedStop is 409 TERMINAL_ACTIVE), run through the
+ * shared idempotent operation runner: replay returns the same operation,
+ * a reused key with a different request is 409 IDEMPOTENCY_CONFLICT.
  *
- * `GET /api/v1/projects/:id/terminals/:tid` returns the terminal scoped to
- * the project: a terminal of another project is TERMINAL_NOT_FOUND here.
+ * `GET/PATCH .../terminals/:tid` are per-ID authorized: a terminal of
+ * another project is TERMINAL_NOT_FOUND here, indistinguishable from a
+ * missing one.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
-import type { FastifyPluginAsync } from 'fastify';
-import { operations as operationsTable, projects as projectsTable, terminals as terminalsTable } from '@workdeck/database';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { and, eq } from 'drizzle-orm';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import {
+  activity as activityTable,
+  operations as operationsTable,
+  projects as projectsTable,
+  terminals as terminalsTable,
+  type Project as ProjectRow,
+  type Terminal as TerminalRow,
+} from '@workdeck/database';
+import {
+  ConfirmedBodySchema,
   CreateTerminalBodySchema,
   ERROR_CODES,
+  PatchTerminalBodySchema,
   TMUX_SESSION_PREFIX,
   WORKDECK_API_VERSION,
-  type CreateTerminalBody,
   type Operation,
   type Terminal,
 } from '@workdeck/shared';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
+import { fingerprintOf, IDEMPOTENCY_KEY_HEADER, readIdempotencyKey } from '../idempotency.js';
+import { performIdempotentOperation } from '../operation-runner.js';
 import { toOperationDTO } from '../serialize.js';
+import { forgetProcessState, noteProcessState } from '../terminal/observe.js';
+import { TmuxManager } from '../terminal/manager.js';
 import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
+import { probeGit } from './projects.js';
+
+export interface TerminalsPluginOptions extends ServerDatabase {
+  /** Shared tmux session manager used by the lifecycle operations. */
+  manager: TmuxManager;
+}
 
 /** Zod issue path → safe `field` for the error body. */
 function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey> }>): string | undefined {
@@ -46,37 +74,23 @@ function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey
   return first.path.map(String).join('.') || undefined;
 }
 
-const G1_UNSUPPORTED_STATUS = 422; // VALIDATION_ERROR at 422: honest absence
+const G2_UNSUPPORTED_STATUS = 422; // VALIDATION_ERROR at 422: honest absence
 const CREATE_TERMINAL_OPERATION_TYPE = 'create_terminal';
-const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 
-/** Deterministic JSON serialization: recursively sorted object keys. */
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, entryValue]) => entryValue !== undefined)
-    .sort(([keyA], [keyB]) => (keyA < keyB ? -1 : keyA > keyB ? 1 : 0))
-    .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalJson(entryValue)}`);
-  return `{${entries.join(',')}}`;
-}
+/**
+ * Provisional grid for a restart nobody is attached to yet; the first
+ * attach/resize makes the real client geometry win.
+ */
+const RESTART_COLS = 120;
+const RESTART_ROWS = 32;
 
-/** sha256 of the canonicalized validated request, scoped to the project. */
-function requestFingerprint(projectId: string, body: CreateTerminalBody): string {
-  return createHash('sha256')
-    .update(canonicalJson({ projectId, body }))
-    .digest('hex');
-}
-
-function readIdempotencyKey(headerValue: string | string[] | undefined): string {
-  const key = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  return typeof key === 'string' && key.length > 0 ? key : randomUUID();
-}
-
-export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastify, options) => {
+export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async (
+  fastify,
+  options,
+) => {
   const apiPrefix = `/api/${WORKDECK_API_VERSION}`;
 
-  function requireProject(projectId: string) {
+  function requireProject(projectId: string): ProjectRow {
     const project = options.db
       .select()
       .from(projectsTable)
@@ -86,6 +100,21 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
       throw new AppError(ERROR_CODES.PROJECT_NOT_FOUND, 'Project not found.');
     }
     return project;
+  }
+
+  /** Terminal scoped to the project; another project's terminal is 404. */
+  function requireTerminal(projectId: string, terminalId: string): TerminalRow {
+    const row = options.db
+      .select()
+      .from(terminalsTable)
+      .where(eq(terminalsTable.id, terminalId))
+      .get();
+    if (row === undefined || row.projectId !== projectId) {
+      // A terminal of another project is indistinguishable from a missing
+      // one — TERMINAL_NOT_FOUND, no cross-project probing.
+      throw new AppError(ERROR_CODES.TERMINAL_NOT_FOUND, 'Terminal not found.');
+    }
+    return row;
   }
 
   function findOperationByIdempotencyKey(key: string) {
@@ -109,6 +138,10 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
     return toOperationDTO(row, loadTerminalDTO(options, row.resultRef));
   }
 
+  // -------------------------------------------------------------------------
+  // POST /projects/:id/terminals — create (root or custom, shell only)
+  // -------------------------------------------------------------------------
+
   fastify.post(
     `${apiPrefix}/projects/:id/terminals`,
     { preHandler: requireAuth },
@@ -125,25 +158,26 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
       }
       const body = parsed.data;
 
-      // G1 scope: root-directory shell terminals only. Anything else is an
-      // explicit, honest rejection — no partial simulation.
-      if (body.directory.mode !== 'root') {
+      // G2 scope: root or custom directories with the shell runtime only.
+      // Anything else (auto/worktrees, claude/opencode/custom launches) is
+      // an explicit, honest rejection — no partial simulation.
+      if (body.directory.mode === 'auto') {
         throw new AppError(
           ERROR_CODES.VALIDATION_ERROR,
-          `Directory mode '${body.directory.mode}' is not supported in this gate; only {"mode":"root"} is available.`,
-          { field: 'directory.mode', status: G1_UNSUPPORTED_STATUS },
+          `Directory mode 'auto' is not supported in this gate; worktree plans arrive in G3.`,
+          { field: 'directory.mode', status: G2_UNSUPPORTED_STATUS },
         );
       }
       if (body.launch.runtime !== 'shell') {
         throw new AppError(
           ERROR_CODES.VALIDATION_ERROR,
-          `Runtime '${body.launch.runtime}' is not supported in this gate; only the shell runtime is available.`,
-          { field: 'launch.runtime', status: G1_UNSUPPORTED_STATUS },
+          `Runtime '${body.launch.runtime}' is not supported in this gate; only the shell runtime is available (claude/opencode/custom arrive in G3).`,
+          { field: 'launch.runtime', status: G2_UNSUPPORTED_STATUS },
         );
       }
 
       const idempotencyKey = readIdempotencyKey(request.headers[IDEMPOTENCY_KEY_HEADER]);
-      const fingerprint = requestFingerprint(project.id, body);
+      const fingerprint = fingerprintOf({ projectId: project.id, body });
 
       // Idempotent replay: same key + same request → the SAME operation,
       // never a second terminal.
@@ -162,6 +196,48 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
         return operationEnvelope(existing.id);
       }
 
+      // Directory resolution per mode. Custom requires an absolute,
+      // existing directory on the local host; the realpath is stored.
+      let cwd = project.rootPath;
+      if (body.directory.mode === 'custom') {
+        const customPath = body.directory.path;
+        if (!path.isAbsolute(customPath)) {
+          throw new AppError(ERROR_CODES.INVALID_PATH, 'directory.path must be an absolute path.', {
+            field: 'directory.path',
+          });
+        }
+        let stat: Awaited<ReturnType<typeof fs.stat>>;
+        try {
+          stat = await fs.stat(customPath);
+        } catch {
+          throw new AppError(
+            ERROR_CODES.INVALID_PATH,
+            'directory.path does not exist on the host.',
+            { field: 'directory.path' },
+          );
+        }
+        if (!stat.isDirectory()) {
+          throw new AppError(ERROR_CODES.INVALID_PATH, 'directory.path is not a directory.', {
+            field: 'directory.path',
+          });
+        }
+        try {
+          cwd = await fs.realpath(customPath);
+        } catch {
+          throw new AppError(
+            ERROR_CODES.INVALID_PATH,
+            'directory.path cannot be resolved on the host.',
+            { field: 'directory.path' },
+          );
+        }
+      }
+
+      // Real, cheap git probe on the resolved cwd (both modes): store the
+      // observed branch when inside a repository — the footer shows it.
+      // Best-effort; a missing git binary stores null, never an error.
+      const git = await probeGit(cwd);
+      const branch = git.isRepo && git.currentBranch !== null ? git.currentBranch : null;
+
       // One transaction: terminal inventory + completed operation record.
       const now = new Date().toISOString();
       const terminalId = randomUUID();
@@ -174,9 +250,9 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
               id: terminalId,
               projectId: project.id,
               name: body.name,
-              directoryMode: 'root',
-              cwd: project.rootPath,
-              branch: null,
+              directoryMode: body.directory.mode,
+              cwd,
+              branch,
               baseRef: null,
               runtime: 'shell',
               tmuxSessionName: `${TMUX_SESSION_PREFIX}${terminalId}`,
@@ -223,27 +299,191 @@ export const terminalsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastif
     },
   );
 
+  // -------------------------------------------------------------------------
+  // GET/PATCH /projects/:id/terminals/:tid
+  // -------------------------------------------------------------------------
+
   fastify.get(
     `${apiPrefix}/projects/:id/terminals/:tid`,
     { preHandler: requireAuth },
     async (request): Promise<Terminal> => {
       const { id, tid } = request.params as { id: string; tid: string };
       requireProject(id);
-      const row = options.db
-        .select()
-        .from(terminalsTable)
-        .where(eq(terminalsTable.id, tid))
-        .get();
-      if (row === undefined || row.projectId !== id) {
-        // A terminal of another project is indistinguishable from a missing
-        // one — TERMINAL_NOT_FOUND, no cross-project probing.
-        throw new AppError(ERROR_CODES.TERMINAL_NOT_FOUND, 'Terminal not found.');
-      }
-      const terminal = loadTerminalDTO(options, row.id);
+      requireTerminal(id, tid);
+      const terminal = loadTerminalDTO(options, tid);
       if (terminal === undefined) {
         throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Terminal could not be read back.');
       }
       return terminal;
+    },
+  );
+
+  fastify.patch(
+    `${apiPrefix}/projects/:id/terminals/:tid`,
+    { preHandler: requireAuth },
+    async (request): Promise<Terminal> => {
+      const { id, tid } = request.params as { id: string; tid: string };
+      requireProject(id);
+      requireTerminal(id, tid);
+
+      const parsed = PatchTerminalBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        // fontPx is validated against FONT_SIZES via the shared FontPx
+        // schema (10/12/14/16/18/20/22 per the baseline).
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid terminal patch body.', {
+          field: validationField(parsed.error.issues),
+          details: parsed.error.flatten().fieldErrors,
+        });
+      }
+
+      const now = new Date().toISOString();
+      options.db
+        .update(terminalsTable)
+        .set({
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+          ...(parsed.data.fontPx !== undefined ? { fontPx: parsed.data.fontPx } : {}),
+          updatedAt: now,
+        })
+        .where(eq(terminalsTable.id, tid))
+        .run();
+
+      const updated = loadTerminalDTO(options, tid);
+      if (updated === undefined) {
+        throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Terminal could not be read back.');
+      }
+      return updated;
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // POST .../stop and .../restart — explicit confirmed lifecycle
+  // -------------------------------------------------------------------------
+
+  async function readConfirmedBody(request: FastifyRequest, action: string): Promise<void> {
+    const parsed = ConfirmedBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `${action} requires {"confirmed":true}.`, {
+        field: 'confirmed',
+      });
+    }
+  }
+
+  fastify.post(
+    `${apiPrefix}/projects/:id/terminals/:tid/stop`,
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { id, tid } = request.params as { id: string; tid: string };
+      await readConfirmedBody(request, 'Stopping a terminal');
+
+      return performIdempotentOperation(options, request, reply, {
+        operationType: 'stop_terminal',
+        fingerprintInput: { action: 'stop_terminal', projectId: id, terminalId: tid, confirmed: true },
+        projectId: id,
+        resultRef: tid,
+        hostEffect: async () => {
+          const project = requireProject(id);
+          const terminal = requireTerminal(id, tid);
+          // Kill ONLY this terminal's managed session (wd-<projectId> socket,
+          // wd-t-<terminalId> session); an already-dead session is a no-op.
+          await options.manager.killSession(project.id, terminal.id);
+        },
+        commit: (now) => {
+          options.db
+            .update(terminalsTable)
+            .set({ desiredState: 'stopped', exitedAt: now, updatedAt: now })
+            .where(eq(terminalsTable.id, tid))
+            .run();
+          noteProcessState(tid, 'stopped');
+        },
+      });
+    },
+  );
+
+  fastify.post(
+    `${apiPrefix}/projects/:id/terminals/:tid/restart`,
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { id, tid } = request.params as { id: string; tid: string };
+      await readConfirmedBody(request, 'Restarting a terminal');
+
+      return performIdempotentOperation(options, request, reply, {
+        operationType: 'restart_terminal',
+        fingerprintInput: { action: 'restart_terminal', projectId: id, terminalId: tid, confirmed: true },
+        projectId: id,
+        resultRef: tid,
+        hostEffect: async () => {
+          const project = requireProject(id);
+          const terminal = requireTerminal(id, tid);
+          // ensureSession in the EXISTING cwd — never a new worktree,
+          // never git operations; a live session is left untouched.
+          await options.manager.ensureSession(
+            { id: project.id },
+            { id: terminal.id, cwd: terminal.cwd },
+            RESTART_COLS,
+            RESTART_ROWS,
+          );
+        },
+        commit: (now) => {
+          options.db
+            .update(terminalsTable)
+            .set({ desiredState: 'running', exitedAt: null, updatedAt: now })
+            .where(eq(terminalsTable.id, tid))
+            .run();
+          noteProcessState(tid, 'running');
+        },
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // DELETE /projects/:id/terminals/:tid?confirmedStop=true
+  // -------------------------------------------------------------------------
+
+  fastify.delete(
+    `${apiPrefix}/projects/:id/terminals/:tid`,
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { id, tid } = request.params as { id: string; tid: string };
+      const query = request.query as { confirmedStop?: string | string[] };
+      const rawFlag = Array.isArray(query.confirmedStop) ? query.confirmedStop[0] : query.confirmedStop;
+      const confirmedStop = rawFlag === 'true';
+
+      return performIdempotentOperation(options, request, reply, {
+        operationType: 'delete_terminal',
+        fingerprintInput: { action: 'delete_terminal', projectId: id, terminalId: tid, confirmedStop },
+        projectId: id,
+        resultRef: tid,
+        hostEffect: async () => {
+          const project = requireProject(id);
+          const terminal = requireTerminal(id, tid);
+          if (!confirmedStop && (await options.manager.hasSession(project.id, terminal.id))) {
+            throw new AppError(
+              ERROR_CODES.TERMINAL_ACTIVE,
+              'Terminal has a live session; pass confirmedStop=true to stop and delete it.',
+            );
+          }
+          // Stop if running (a no-op when dead), then forget the record.
+          await options.manager.killSession(project.id, terminal.id);
+        },
+        commit: (now) => {
+          // Metadata ONLY — files and the cwd are never touched.
+          options.db.delete(terminalsTable).where(eq(terminalsTable.id, tid)).run();
+          // Selection fix-up: a deleted terminal can no longer be selected.
+          options.db
+            .update(projectsTable)
+            .set({ selectedTerminalId: null, updatedAt: now })
+            .where(and(eq(projectsTable.id, id), eq(projectsTable.selectedTerminalId, tid)))
+            .run();
+          // Activity keeps its rows with the terminal reference cleared
+          // (the drawer shows the retained snapshot, never a dangling id).
+          options.db
+            .update(activityTable)
+            .set({ terminalId: null })
+            .where(eq(activityTable.terminalId, tid))
+            .run();
+          forgetProcessState(tid);
+        },
+      });
     },
   );
 };

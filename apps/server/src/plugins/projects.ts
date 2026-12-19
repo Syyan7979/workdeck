@@ -1,34 +1,54 @@
 /**
- * G1 projects REST: create on the local host, list with optional search and
- * fetch a project with its terminals.
+ * G2 projects REST: create on the local host, list with optional search,
+ * fetch a project with its terminals, patch (name/selection), open
+ * (stamps last_opened_at) and confirmed delete.
  *
  * Creation validates with the @workdeck/shared `CreateProjectBody` schema,
  * requires an absolute `rootPath` that exists as a directory on the backend
  * host and stores its fs.realpath (no symlink games). The git probe is real
  * and cheap: two `git -C <root> rev-parse` calls, best-effort; a missing git
  * binary is reported as `git.available=false`, never as an error.
+ *
+ * `DELETE /projects/:id?confirmedStop=true` follows the reference contract:
+ * when any of the project's terminals has a LIVE tmux session and the flag
+ * is absent the answer is 409 TERMINAL_ACTIVE; with confirmation each
+ * managed session is killed (only Workdeck's own `wd-<projectId>` socket,
+ * one `wd-t-<terminalId>` session per terminal) and the project's metadata
+ * rows are deleted — NEVER any files, never another project's records.
+ * The whole delete is an idempotent 202 Operation (replay returns the same
+ * operation even after the rows are gone).
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
-import { projects as projectsTable, terminals as terminalsTable } from '@workdeck/database';
+import {
+  activity as activityTable,
+  artifactRoots as artifactRootsTable,
+  artifacts as artifactsTable,
+  projects as projectsTable,
+  terminals as terminalsTable,
+} from '@workdeck/database';
 import {
   CreateProjectBodySchema,
   ERROR_CODES,
+  PatchProjectBodySchema,
   TMUX_SOCKET_PREFIX,
   WORKDECK_API_VERSION,
   type GitInfo,
   type Project,
   type Terminal,
 } from '@workdeck/shared';
-import type { Project as ProjectRow } from '@workdeck/database';
+import type { Project as ProjectRow, Terminal as TerminalRow } from '@workdeck/database';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
+import { performIdempotentOperation } from '../operation-runner.js';
 import { toHostDTO, toProjectDTO, toTerminalDTO, type ProjectCounts } from '../serialize.js';
+import { forgetProcessState } from '../terminal/observe.js';
+import { TmuxManager } from '../terminal/manager.js';
 import { requireAuth } from './auth.js';
 
 const execFileAsync = promisify(execFile);
@@ -142,7 +162,12 @@ function terminalUnread(database: ServerDatabase, terminalId: string): number {
 // Routes
 // ---------------------------------------------------------------------------
 
-export const projectsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastify, options) => {
+export interface ProjectsPluginOptions extends ServerDatabase {
+  /** Shared tmux session manager used by the confirmed project delete. */
+  manager: TmuxManager;
+}
+
+export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (fastify, options) => {
   const apiPrefix = `/api/${WORKDECK_API_VERSION}`;
   const hostDTO = toHostDTO(options.localHost, 'connected');
 
@@ -252,4 +277,140 @@ export const projectsPlugin: FastifyPluginAsync<ServerDatabase> = async (fastify
       return { project: await toProjectDTOFull(row), terminals: terminalsOf(options, id) };
     },
   );
+
+  // -------------------------------------------------------------------------
+  // PATCH /projects/:id — name and persisted terminal selection
+  // -------------------------------------------------------------------------
+
+  fastify.patch(
+    `${apiPrefix}/projects/:id`,
+    { preHandler: requireAuth },
+    async (request): Promise<Project> => {
+      const { id } = request.params as { id: string };
+      findProject(id);
+
+      const parsed = PatchProjectBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid project patch body.', {
+          field: validationField(parsed.error.issues),
+          details: parsed.error.flatten().fieldErrors,
+        });
+      }
+      const body = parsed.data;
+
+      // selectedTerminalId must be a terminal of THIS project (or null).
+      if (body.selectedTerminalId !== undefined && body.selectedTerminalId !== null) {
+        const scoped = options.db
+          .select({ id: terminalsTable.id })
+          .from(terminalsTable)
+          .where(
+            and(eq(terminalsTable.id, body.selectedTerminalId), eq(terminalsTable.projectId, id)),
+          )
+          .get();
+        if (scoped === undefined) {
+          throw new AppError(
+            ERROR_CODES.TERMINAL_NOT_FOUND,
+            'selectedTerminalId is not a terminal of this project.',
+            { field: 'selectedTerminalId' },
+          );
+        }
+      }
+
+      const now = new Date().toISOString();
+      options.db
+        .update(projectsTable)
+        .set({
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.selectedTerminalId !== undefined
+            ? { selectedTerminalId: body.selectedTerminalId }
+            : {}),
+          updatedAt: now,
+        })
+        .where(eq(projectsTable.id, id))
+        .run();
+      return toProjectDTOFull(findProject(id));
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // POST /projects/:id/open — stamps last_opened_at, returns the open shape
+  // -------------------------------------------------------------------------
+
+  fastify.post(
+    `${apiPrefix}/projects/:id/open`,
+    { preHandler: requireAuth },
+    async (request): Promise<{ project: Project; terminals: Terminal[] }> => {
+      const { id } = request.params as { id: string };
+      findProject(id);
+      const now = new Date().toISOString();
+      options.db
+        .update(projectsTable)
+        .set({ lastOpenedAt: now })
+        .where(eq(projectsTable.id, id))
+        .run();
+      // Same {project, terminals} shape as GET /projects/:id.
+      return {
+        project: await toProjectDTOFull(findProject(id)),
+        terminals: terminalsOf(options, id),
+      };
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // DELETE /projects/:id?confirmedStop=true — confirmed, idempotent 202
+  // -------------------------------------------------------------------------
+
+  fastify.delete(`${apiPrefix}/projects/:id`, { preHandler: requireAuth }, async (
+    request,
+    reply,
+  ) => {
+    const { id } = request.params as { id: string };
+    const query = request.query as { confirmedStop?: string | string[] };
+    const rawFlag = Array.isArray(query.confirmedStop) ? query.confirmedStop[0] : query.confirmedStop;
+    const confirmedStop = rawFlag === 'true';
+
+    const terminalRows: TerminalRow[] = [];
+    return performIdempotentOperation(options, request, reply, {
+      operationType: 'delete_project',
+      fingerprintInput: { action: 'delete_project', projectId: id, confirmedStop },
+      projectId: id,
+      hostEffect: async () => {
+        findProject(id);
+        terminalRows.push(
+          ...options.db.select().from(terminalsTable).where(eq(terminalsTable.projectId, id)).all(),
+        );
+        // Live check first: ANY live session without explicit confirmation
+        // is 409 TERMINAL_ACTIVE — the client must confirm the stop.
+        for (const terminal of terminalRows) {
+          if (await options.manager.hasSession(id, terminal.id)) {
+            if (!confirmedStop) {
+              throw new AppError(
+                ERROR_CODES.TERMINAL_ACTIVE,
+                'Project has a terminal with a live session; pass confirmedStop=true to stop and delete it.',
+              );
+            }
+          }
+        }
+        // Confirmation (or nothing live): kill each managed session —
+        // only Workdeck's own `wd-<projectId>` socket, the session named
+        // per terminal; other tmux servers are never touched.
+        for (const terminal of terminalRows) {
+          await options.manager.killSession(id, terminal.id);
+        }
+      },
+      commit: () => {
+        // Metadata rows ONLY — never any files, never another project.
+        options.db.delete(terminalsTable).where(eq(terminalsTable.projectId, id)).run();
+        options.db.delete(activityTable).where(eq(activityTable.projectId, id)).run();
+        // G4A registry tables reference projects by FK; they are empty in
+        // G2 but must not block the delete when they gain rows later.
+        options.db.delete(artifactRootsTable).where(eq(artifactRootsTable.projectId, id)).run();
+        options.db.delete(artifactsTable).where(eq(artifactsTable.projectId, id)).run();
+        options.db.delete(projectsTable).where(eq(projectsTable.id, id)).run();
+        for (const terminal of terminalRows) {
+          forgetProcessState(terminal.id);
+        }
+      },
+    });
+  });
 };

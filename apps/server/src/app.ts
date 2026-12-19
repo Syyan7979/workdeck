@@ -2,9 +2,11 @@
  * Fastify application factory.
  *
  * Boot order: error handler → SQLite bootstrap (migrations + local host row)
+ * → boot reconcile (probe tmux reality for every desired-running terminal)
  * → cookie → auth (session/CSRF/rate-limit hooks at root scope) → domain
- * plugins (hosts, projects, terminal REST). The terminal byte-stream WSS
- * plugin attaches separately (G1 tmux manager).
+ * plugins (hosts, projects, terminal REST + lifecycle, operations,
+ * preferences). The terminal byte-stream WSS plugin attaches separately
+ * (G1 tmux manager).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,9 +20,12 @@ import { bootstrapDatabase } from './db.js';
 import { authPlugin, type AuthPluginOptions } from './plugins/auth.js';
 import { hostsPlugin } from './plugins/hosts.js';
 import { operationsPlugin } from './plugins/operations.js';
+import { preferencesPlugin } from './plugins/preferences.js';
 import { projectsPlugin } from './plugins/projects.js';
 import { terminalsPlugin } from './plugins/terminals.js';
 import { registerAttachTicketRoute } from './terminal/attachments.js';
+import { TmuxManager, resolveDataDir } from './terminal/manager.js';
+import { reconcileTerminalProcesses } from './terminal/observe.js';
 import { registerTerminalStream } from './terminal/stream.js';
 
 export interface CreateAppOptions {
@@ -33,6 +38,8 @@ export interface CreateAppOptions {
   initialPassword?: string;
   /** Global per-IP rate limit per minute; defaults to 30 (production). */
   rateLimitMax?: number;
+  /** Workdeck data dir (tmux.conf); defaults to WORKDECK_DATA_DIR (./data). */
+  dataDir?: string;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -49,6 +56,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     database.sqlite.close();
   });
 
+  // One shared tmux manager (Workdeck's own -L sockets) for the lifecycle
+  // endpoints and the byte-stream relay.
+  const manager = new TmuxManager(options.dataDir ?? resolveDataDir());
+
+  // Boot reconcile (G2): the DB stores intent; tmux holds reality. For
+  // every desired-running terminal probe the real session and record
+  // running|stopped from the host — cheap (one has-session per terminal,
+  // none when there are none) and awaited before the app serves requests.
+  await reconcileTerminalProcesses(database, manager);
+
   await app.register(cookie);
 
   const authOptions: AuthPluginOptions = {
@@ -59,9 +76,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   };
   await app.register(authPlugin, authOptions);
   await app.register(hostsPlugin, database);
-  await app.register(projectsPlugin, database);
-  await app.register(terminalsPlugin, database);
+  await app.register(projectsPlugin, { ...database, manager });
+  await app.register(terminalsPlugin, { ...database, manager });
   await app.register(operationsPlugin, database);
+  await app.register(preferencesPlugin, database);
 
   app.get(`/api/${WORKDECK_API_VERSION}/health`, async () => ({
     status: 'ok',
@@ -72,7 +90,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // WSS byte relay; the terminal rows they bind to come from the terminal
   // REST plugin above (202 Operation create, lazy tmux attach).
   await registerAttachTicketRoute(app);
-  await registerTerminalStream(app);
+  await registerTerminalStream(app, { dataDir: manager.dataDir });
 
   // Same-origin static serving of the built web app. Only registered when the
   // build output exists; in G0 the Vite dev server (port 5173 proxy) is the

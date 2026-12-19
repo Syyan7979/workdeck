@@ -133,6 +133,23 @@ export class TmuxManager {
   }
 
   /**
+   * Kill exactly this terminal's session in the project's own tmux server
+   * (`-L wd-<projectId>`, session `wd-t-<terminalId>`). Never touches any
+   * other session or the user's default server; killing an already-dead
+   * session (no server / no session for the socket) is a quiet no-op.
+   */
+  async killSession(projectId: string, terminalId: string): Promise<void> {
+    // A non-zero exit here means the session was already gone; the result
+    // is intentionally ignored. A spawn failure (tmux missing) still rejects
+    // with TMUX_UNAVAILABLE — honest, not a silent success.
+    await execTmux(tmuxSocketName(projectId), this.confPath, [
+      'kill-session',
+      '-t',
+      tmuxSessionName(terminalId),
+    ]);
+  }
+
+  /**
    * Session names currently live in the project's tmux server (for
    * reconcile). Empty when no server is running for the socket.
    */

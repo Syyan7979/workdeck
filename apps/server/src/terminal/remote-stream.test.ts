@@ -64,9 +64,9 @@ describe('real SSH terminal stream', () => {
       (id, host_id, name, root_path, tmux_namespace, created_at, updated_at)
       VALUES (?, ?, 'remote', ?, ?, ?, ?)`).run(projectId, hostId, cwd, tmuxSocketName(projectId), now, now);
     database.sqlite.prepare(`INSERT INTO terminals
-      (id, project_id, name, directory_mode, cwd, runtime, tmux_session_name, desired_state, lifecycle, created_at, updated_at)
-      VALUES (?, ?, 'remote terminal', 'root', ?, 'shell', ?, 'running', 'active', ?, ?)`)
-      .run(terminalId, projectId, cwd, tmuxSessionName(terminalId), now, now);
+      (id, project_id, name, directory_mode, cwd, runtime, startup_command, tmux_session_name, desired_state, lifecycle, created_at, updated_at)
+      VALUES (?, ?, 'remote terminal', 'root', ?, 'custom', ?, ?, 'running', 'active', ?, ?)`)
+      .run(terminalId, projectId, cwd, `printf '%s\\n' 'wd-remote-custom-marker'`, tmuxSessionName(terminalId), now, now);
     await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(isolatedProject)}' -f /dev/null new-session -d -s '${isolatedSession}' -c '${cwd}' /bin/sh`]);
     void address;
   }, 60_000);
@@ -123,6 +123,7 @@ describe('real SSH terminal stream', () => {
     expect(trusted).toContain(`[${harness.hostname}]:${harness.port}`);
     const first = await connect(await ticket());
     await first.until(() => first.frames.some((f) => f.type === 'ready'));
+    await first.until(() => Buffer.concat(first.output).includes(Buffer.from('wd-remote-custom-marker')));
     first.socket.send(Buffer.from('printf "remote-attach-echo\\n"\n'));
     await first.until(() => Buffer.concat(first.output).includes(Buffer.from('remote-attach-echo')));
     first.socket.send(JSON.stringify({ type: 'resize', cols: 103, rows: 31 }));

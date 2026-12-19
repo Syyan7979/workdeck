@@ -227,11 +227,27 @@ async function handleConnection(
   // attaching is what guarantees the tmux session exists (idempotently).
   try {
     if (host.kind === 'ssh') {
-      await manager.ensureRemoteSession(host, record.projectId, { id: record.terminalId, cwd: record.cwd }, record.cols, record.rows);
+      await manager.ensureRemoteSession(
+        host,
+        record.projectId,
+        {
+          id: record.terminalId,
+          cwd: record.cwd,
+          runtime: record.runtime ?? 'shell',
+          startupCommand: record.startupCommand ?? null,
+        },
+        record.cols,
+        record.rows,
+      );
     } else {
       await manager.ensureSession(
         { id: record.projectId },
-        { id: record.terminalId, cwd: record.cwd },
+        {
+          id: record.terminalId,
+          cwd: record.cwd,
+          runtime: record.runtime ?? 'shell',
+          startupCommand: record.startupCommand ?? null,
+        },
         record.cols,
         record.rows,
       );

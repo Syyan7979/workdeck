@@ -10,9 +10,9 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX } from '@workdeck/shared';
+import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX, type Runtime } from '@workdeck/shared';
 import { AppError } from './errors.js';
-import { runTarget, type TargetHost } from '../target/runner.js';
+import { runTarget, shSingleQuote, type TargetHost } from '../target/runner.js';
 
 /** Minimal project reference needed to address a project's tmux server. */
 export interface TmuxProjectRef {
@@ -23,6 +23,8 @@ export interface TmuxProjectRef {
 export interface TmuxTerminalRef {
   readonly id: string;
   readonly cwd: string;
+  readonly runtime?: Runtime;
+  readonly startupCommand?: string | null;
 }
 
 export type TmuxHost = TargetHost;
@@ -92,6 +94,33 @@ function defaultShell(): string {
   return '/bin/bash';
 }
 
+/**
+ * tmux evaluates its shell-command once through the target's shell. Runtime
+ * CLIs return to Workdeck's default shell when they exit; custom commands are
+ * intentionally user-authored shell code and are run once as such.
+ */
+function runtimeCommand(terminal: TmuxTerminalRef): string | undefined {
+  const shell = shSingleQuote(defaultShell());
+  switch (terminal.runtime ?? 'shell') {
+    case 'shell':
+      return undefined;
+    case 'claude':
+      return `claude; exec ${shell}`;
+    case 'opencode':
+      return `opencode; exec ${shell}`;
+    case 'custom':
+      if (terminal.startupCommand === undefined || terminal.startupCommand === null || terminal.startupCommand === '') {
+        throw new AppError('VALIDATION_ERROR', 'custom runtime requires a startup command');
+      }
+      return `${terminal.startupCommand}; exec ${shell}`;
+  }
+}
+
+function launchArgs(terminal: TmuxTerminalRef): string[] {
+  const command = runtimeCommand(terminal);
+  return command === undefined ? [] : [command];
+}
+
 /** UTF-8 capable environment for the session's shell. */
 function sessionEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color' };
@@ -134,7 +163,7 @@ export class TmuxManager {
 
   async ensureRemoteSession(host: TmuxHost, projectId: string, terminal: TmuxTerminalRef, cols: number, rows: number): Promise<void> {
     if (await this.remoteHasSession(host, projectId, terminal.id)) return;
-    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows)]);
+    await this.remoteCommand(host, projectId, ['new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd, '-x', String(cols), '-y', String(rows), ...launchArgs(terminal)]);
     // This isolated server has no user config; turn off Workdeck's status line.
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'status', 'off']);
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'default-terminal', 'xterm-256color']);
@@ -262,7 +291,7 @@ export class TmuxManager {
         String(cols),
         '-y',
         String(rows),
-        defaultShell(),
+        ...(launchArgs(terminal).length > 0 ? launchArgs(terminal) : [defaultShell()]),
       ],
       sessionEnv(),
     );

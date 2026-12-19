@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { tmuxSessionName, tmuxSocketName, TmuxManager } from './manager.js';
+const execFileAsync = promisify(execFile);
 
 function confPathFor(dataDir: string): string {
   return path.join(dataDir, 'tmux.conf');
@@ -98,6 +100,36 @@ describe('TmuxManager', () => {
     // Second call must not duplicate the shell.
     await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir }, 100, 30);
     expect(await listSessions()).toEqual([tmuxSessionName(terminalId)]);
+  });
+
+  it('runs custom startup code once and leaves an interactive shell after it exits', async () => {
+    const terminalId = `term-${randomUUID()}`;
+    await manager.ensureSession(
+      { id: projectId },
+      {
+        id: terminalId,
+        cwd: dataDir,
+        runtime: 'custom',
+        startupCommand: `printf '%s\\n' 'wd-custom-runtime-marker'`,
+      },
+      80,
+      24,
+    );
+    const args = ['-L', tmuxSocketName(projectId), '-f', confPathFor(manager.dataDir), 'capture-pane', '-p', '-t', tmuxSessionName(terminalId)];
+    let capture = '';
+    const deadline = Date.now() + 5_000;
+    while (!capture.includes('wd-custom-runtime-marker')) {
+      const result = await execFileAsync('tmux', args, { encoding: 'utf8' });
+      capture = result.stdout;
+      if (Date.now() >= deadline) throw new Error(`custom command did not run: ${capture}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const pane = await execFileAsync(
+      'tmux',
+      ['-L', tmuxSocketName(projectId), '-f', confPathFor(manager.dataDir), 'display-message', '-p', '-t', tmuxSessionName(terminalId), '#{pane_dead}'],
+      { encoding: 'utf8' },
+    );
+    expect(pane.stdout.trim()).toBe('0');
   });
 
   it('reports no session when none was created', async () => {

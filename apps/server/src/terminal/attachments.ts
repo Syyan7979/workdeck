@@ -15,6 +15,7 @@ import {
   ERROR_CODES,
   WORKDECK_API_VERSION,
   type AttachTicketBody,
+  type Runtime,
 } from '@workdeck/shared';
 import { createDatabase, resolveDbPath, type WorkdeckDatabase } from '@workdeck/database';
 import { AppError, appErrorResponseBody, isAppError } from './errors.js';
@@ -50,6 +51,8 @@ export interface AttachTicketRecord {
   readonly projectId: string;
   readonly terminalId: string;
   readonly cwd: string;
+  readonly runtime?: Runtime;
+  readonly startupCommand?: string | null;
   readonly host?: TargetHost;
   readonly mode: AttachTicketBody['mode'];
   readonly takeover: boolean;
@@ -111,6 +114,8 @@ interface TerminalRow {
   id: string;
   project_id: string;
   cwd: string;
+  runtime: Runtime;
+  startup_command: string | null;
   kind: string;
   hostname: string | null;
   port: number | null;
@@ -131,7 +136,8 @@ function loadTerminal(projectId: string, terminalId: string): TerminalRow {
     throw new AppError(ERROR_CODES.PROJECT_NOT_FOUND, 'project not found');
   }
   const terminal = sqlite.prepare(
-    `SELECT t.id, t.project_id, t.cwd, h.kind, h.hostname, h.port, h.username
+    `SELECT t.id, t.project_id, t.cwd, t.runtime, t.startup_command,
+            h.kind, h.hostname, h.port, h.username
        FROM terminals t JOIN hosts h ON h.id = ? WHERE t.id = ?`,
   ).get(project.host_id, terminalId) as TerminalRow | undefined;
   if (terminal === undefined || terminal.project_id !== projectId) {
@@ -186,6 +192,8 @@ export async function registerAttachTicketRoute(app: FastifyInstance): Promise<v
           projectId: params.id,
           terminalId: params.tid,
           cwd: terminal.cwd,
+          runtime: terminal.runtime,
+          startupCommand: terminal.startup_command,
           host: terminal.host!,
           mode: body.mode,
           takeover: body.takeover === true,

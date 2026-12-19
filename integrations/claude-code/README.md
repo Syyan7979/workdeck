@@ -1,3 +1,12 @@
-# claude-code integration (placeholder until G4)
+# Claude Code activity adapter
 
-Workdeck will integrate with Claude Code exclusively through its officially supported hooks/plugins, launched as the terminal's runtime command and observed only via supported event surfaces. No prompt UI, provider API or output scraping. The exact hook/plugin contract will be verified against the locally installed `claude` CLI at G4 and documented here before any code lands in this directory.
+The adapter uses Claude Code's documented `Stop`, `StopFailure`, and
+`Notification` hooks. Workdeck supplies settings with `--settings` for the
+individual invocation; it does not edit Claude user/project settings. Hook
+input is treated as untrusted JSON. Agent-scoped hooks are ignored and a
+`Stop` is recorded only when the foreground session has stopped.
+
+The hook writes one atomic JSON event per invocation into the Workdeck-owned
+spool directory supplied by Workdeck. It does not inspect the transcript or
+terminal output. Delivery from a live model/API session has not yet been
+verified.

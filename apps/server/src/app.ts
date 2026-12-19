@@ -98,13 +98,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     rateLimitMax: options.rateLimitMax,
   };
   await app.register(authPlugin, authOptions);
+  await app.register(activityPlugin, database);
   await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(terminalsPlugin, { ...database, manager });
   await app.register(operationsPlugin, database);
   await app.register(preferencesPlugin, database);
-  await app.register(activityPlugin, database);
 
   app.get(`/api/${WORKDECK_API_VERSION}/health`, async () => ({
     status: 'ok',

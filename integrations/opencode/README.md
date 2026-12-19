@@ -1,3 +1,9 @@
-# opencode integration (placeholder until G4)
+# OpenCode activity adapter
 
-Workdeck will integrate with OpenCode exclusively through its officially supported hooks/plugins, launched as the terminal's runtime command and observed only via supported event surfaces. No prompt UI, provider API or output scraping. The exact hook/plugin contract will be verified against the locally installed `opencode` CLI at G4 and documented here before any code lands in this directory.
+Workdeck configures this plugin through an isolated `OPENCODE_CONFIG_DIR`;
+global and user OpenCode configuration is not modified. The plugin consumes
+documented session lifecycle and permission events, not terminal output.
+Completion is emitted only when the event includes session metadata proving
+that the session has no parent. OpenCode has no generic needs-input event.
+
+Spool delivery from a live model/API session has not yet been verified.

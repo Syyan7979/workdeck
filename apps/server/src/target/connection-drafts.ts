@@ -1,0 +1,659 @@
+/**
+ * Draft host-connection lifecycle (API-CONTRACTS.md § Auth and host
+ * browsing) — an in-memory, per-authenticated-user store with ~10 minute
+ * expiry.
+ *
+ * LOCAL drafts are immediately ready and bound to the local host row. SSH
+ * drafts ALWAYS start with a host-key challenge: `ssh-keyscan` runs BEFORE
+ * any ssh connect, its SHA-256 fingerprints become the challenge, and the
+ * scanned key only enters the managed known_hosts when the user explicitly
+ * accepts. Auth then proceeds per authKind:
+ * - config/agent: immediate BatchMode connect (success → ready, failure →
+ *   502 SSH_AUTH_FAILED error state with retry).
+ * - key: BatchMode first; an auth failure falls back to a real interactive
+ *   ssh session over node-pty whose passphrase prompt becomes the
+ *   `key_passphrase` challenge.
+ * - password: the same interactive session, surfacing a `password`
+ *   challenge. The typed value lives ONLY in draft memory for the draft's
+ *   lifetime — never logged, never persisted; persisted password hosts
+ *   store auth_kind with credential_ref NULL and every later use
+ *   re-challenges (ARCHITECTURE § Credentials: ephemeral unless opt-in).
+ *
+ * A changed host key is NEVER auto-trusted: any ssh failure carrying the
+ * host-key-changed marker maps to 502 SSH_HOST_KEY_CHANGED surfaced as a
+ * `host_key_changed` challenge; accepting it replaces the known_hosts
+ * entry through the same explicit path.
+ *
+ * On SSH draft success the `hosts` row is created (kind ssh, hostname/
+ * port/username, auth_kind, credential_ref NULL — the OS ssh config/agent
+ * is the credential source for key/agent/config — trusted_host_key_ref =
+ * the accepted fingerprint string) and the draft turns ready.
+ */
+import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import { and, eq } from 'drizzle-orm';
+import type { Host } from '@workdeck/shared';
+import { ERROR_CODES } from '@workdeck/shared';
+import { hosts as hostsTable, type Host as HostRow } from '@workdeck/database';
+import { AppError } from '../errors.js';
+import { toHostDTO } from '../serialize.js';
+import type { ServerDatabase } from '../db.js';
+import { toSshHostDTO } from './status.js';
+import {
+  appendKnownHosts,
+  hasKnownHostEntry,
+  removeKnownHostsFor,
+} from './known-hosts.js';
+import {
+  classifySshFailure,
+  runTarget,
+  SSH_HOSTNAME_PATTERN,
+  SSH_USERNAME_PATTERN,
+  targetHostOf,
+  type SshFailureKind,
+  type TargetHost,
+} from './runner.js';
+import { scanHostKeys, type ScannedHostKey } from './scanner.js';
+import { beginInteractiveSsh, type InteractiveSshHandle } from './interactive.js';
+import { resolveTargetHome } from './fsops.js';
+
+export const DEFAULT_DRAFT_TTL_MS = 10 * 60 * 1000;
+
+export type HostAuthKind = 'config' | 'key' | 'agent' | 'password';
+export const HOST_AUTH_KINDS: readonly HostAuthKind[] = ['config', 'key', 'agent', 'password'];
+
+export type DraftChallengeKind = 'host_key_fingerprint' | 'host_key_changed' | 'key_passphrase' | 'password';
+
+export interface DraftChallenge {
+  challengeId: string;
+  kind: DraftChallengeKind;
+  fingerprint?: string;
+  keyType?: string;
+  prompt?: string;
+}
+
+export type DraftState = 'challenges' | 'ready' | 'failed' | 'error';
+
+/** What the REST layer serializes for a draft. */
+export interface HostDraftSnapshot {
+  connectionId: string;
+  kind: 'local' | 'ssh';
+  state: DraftState;
+  challenges?: DraftChallenge[];
+  host?: Host;
+}
+
+/** Internal record — holds ephemeral state that never leaves memory. */
+interface DraftRecord {
+  id: string;
+  userId: string;
+  kind: 'local' | 'ssh';
+  state: DraftState;
+  createdAt: number;
+  expiresAt: number;
+  authKind: HostAuthKind | undefined;
+  hostname: string | undefined;
+  port: number | undefined;
+  username: string | undefined;
+  scannedKeys: ScannedHostKey[] | undefined;
+  trustedFingerprint: string | undefined;
+  trustedKeyType: string | undefined;
+  pendingChallenge: (DraftChallenge & { secretRequired: boolean }) | undefined;
+  answeredChallengeIds: Set<string>;
+  hostRow: HostRow | undefined;
+  homePath: string | undefined;
+  interactive: InteractiveSshHandle | undefined;
+  /** Ephemeral auth response (memory only, never logged or persisted). */
+  secret: string | undefined;
+}
+
+export interface CreateDraftInput {
+  kind: 'local' | 'ssh';
+  hostname?: string;
+  port?: number;
+  username?: string;
+  authKind?: HostAuthKind;
+}
+
+export interface AnswerChallengeInput {
+  accepted: boolean;
+  value?: string;
+}
+
+export interface HostConnectionStoreOptions extends ServerDatabase {
+  dataDir: string;
+  /** Draft lifetime; default ~10 minutes. */
+  ttlMs?: number;
+}
+
+/** A ready draft as consumed by the project-create flow. */
+export interface ReadyDraftRef {
+  connectionId: string;
+  kind: 'local' | 'ssh';
+  hostRow: HostRow;
+  homePath: string | null;
+}
+
+function notFound(): AppError {
+  return new AppError(ERROR_CODES.VALIDATION_ERROR, 'Host connection draft not found.', {
+    status: 404,
+    field: 'connectionId',
+  });
+}
+
+function sshTargetOf(draft: DraftRecord): TargetHost {
+  return {
+    kind: 'ssh',
+    hostname: draft.hostname ?? null,
+    port: draft.port ?? null,
+    username: draft.username ?? null,
+  };
+}
+
+export class HostConnectionStore {
+  private readonly drafts = new Map<string, DraftRecord>();
+  private readonly database: ServerDatabase;
+  private readonly dataDir: string;
+  private readonly ttlMs: number;
+
+  constructor(options: HostConnectionStoreOptions) {
+    this.database = options;
+    this.dataDir = options.dataDir;
+    this.ttlMs = options.ttlMs ?? DEFAULT_DRAFT_TTL_MS;
+  }
+
+  // -------------------------------------------------------------------------
+  // Housekeeping
+  // -------------------------------------------------------------------------
+
+  /** Drop expired drafts (called on every access; no background timers). */
+  prune(): void {
+    const now = Date.now();
+    for (const draft of this.drafts.values()) {
+      if (draft.expiresAt <= now) this.destroy(draft);
+    }
+  }
+
+  private destroy(draft: DraftRecord): void {
+    draft.interactive?.cancel();
+    draft.interactive = undefined;
+    draft.secret = undefined;
+    this.drafts.delete(draft.id);
+  }
+
+  /** Kill every live interactive session (app shutdown). */
+  dispose(): void {
+    for (const draft of this.drafts.values()) {
+      draft.interactive?.cancel();
+      draft.interactive = undefined;
+      draft.secret = undefined;
+    }
+  }
+
+  private requireDraft(userId: string, connectionId: string): DraftRecord {
+    this.prune();
+    const draft = this.drafts.get(connectionId);
+    if (draft === undefined || draft.userId !== userId) throw notFound();
+    return draft;
+  }
+
+  // -------------------------------------------------------------------------
+  // Draft creation
+  // -------------------------------------------------------------------------
+
+  async createDraft(userId: string, input: CreateDraftInput): Promise<HostDraftSnapshot> {
+    this.prune();
+    const id = randomUUID();
+    const now = Date.now();
+    const expiresAt = now + this.ttlMs;
+
+    if (input.kind === 'local') {
+      const draft: DraftRecord = {
+        id,
+        userId,
+        kind: 'local',
+        state: 'ready',
+        createdAt: now,
+        expiresAt,
+        authKind: undefined,
+        hostname: undefined,
+        port: undefined,
+        username: undefined,
+        scannedKeys: undefined,
+        trustedFingerprint: undefined,
+        trustedKeyType: undefined,
+        pendingChallenge: undefined,
+        answeredChallengeIds: new Set<string>(),
+        hostRow: this.database.localHost,
+        homePath: undefined,
+        interactive: undefined,
+        secret: undefined,
+      };
+      this.drafts.set(id, draft);
+      return { connectionId: id, kind: 'local', state: 'ready', host: toHostDTO(this.database.localHost, 'connected') };
+    }
+
+    // ---- ssh draft: validate, keyscan, present the fingerprint challenge.
+    const hostname = input.hostname ?? '';
+    if (!SSH_HOSTNAME_PATTERN.test(hostname)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'A valid ssh hostname is required.', {
+        field: 'hostname',
+      });
+    }
+    const port = input.port ?? 22;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'port must be an integer between 1 and 65535.', {
+        field: 'port',
+      });
+    }
+    const username = input.username ?? os.userInfo().username;
+    if (!SSH_USERNAME_PATTERN.test(username)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'A valid ssh username is required.', {
+        field: 'username',
+      });
+    }
+    const authKind = input.authKind;
+    if (authKind === undefined || !HOST_AUTH_KINDS.includes(authKind)) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'authKind must be one of config, key, agent or password.',
+        { field: 'authKind' },
+      );
+    }
+
+    // BEFORE any ssh connect: scan the host key (no trust granted here).
+    const keys = await scanHostKeys(hostname, port);
+    const primary = keys[0];
+    if (primary === undefined) {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
+    }
+
+    const pending: DraftChallenge & { secretRequired: boolean } = {
+      challengeId: randomUUID(),
+      kind: 'host_key_fingerprint',
+      fingerprint: primary.fingerprint,
+      keyType: primary.keyType,
+      secretRequired: false,
+    };
+    const draft: DraftRecord = {
+      id,
+      userId,
+      kind: 'ssh',
+      state: 'challenges',
+      createdAt: now,
+      expiresAt,
+      authKind,
+      hostname,
+      port,
+      username,
+      scannedKeys: keys,
+      trustedFingerprint: primary.fingerprint,
+      trustedKeyType: primary.keyType,
+      answeredChallengeIds: new Set<string>(),
+      pendingChallenge: pending,
+      hostRow: undefined,
+      homePath: undefined,
+      interactive: undefined,
+      secret: undefined,
+    };
+    this.drafts.set(id, draft);
+    return {
+      connectionId: id,
+      kind: 'ssh',
+      state: 'challenges',
+      challenges: [challengeDTO(pending)],
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Challenge answering
+  // -------------------------------------------------------------------------
+
+  async answerChallenge(
+    userId: string,
+    connectionId: string,
+    challengeId: string,
+    input: AnswerChallengeInput,
+  ): Promise<HostDraftSnapshot> {
+    const draft = this.requireDraft(userId, connectionId);
+    const pending = draft.pendingChallenge;
+    if (draft.state !== 'challenges' || pending === undefined) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        draft.state === 'failed'
+          ? 'Host connection draft has failed; start a new one to retry.'
+          : 'Host connection draft is not awaiting a challenge.',
+        { status: 409, field: 'challengeId' },
+      );
+    }
+    if (pending.challengeId !== challengeId) {
+      if (draft.answeredChallengeIds.has(challengeId)) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          'Challenge already answered; challenges are one-use.',
+          { status: 409, field: 'challengeId' },
+        );
+      }
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'No such pending challenge for this draft.', {
+        status: 404,
+        field: 'challengeId',
+      });
+    }
+    draft.answeredChallengeIds.add(challengeId);
+
+    if (!input.accepted) {
+      // Rejection: the draft fails and is retained briefly for retry
+      // (retry = a fresh POST /host-connections).
+      draft.state = 'failed';
+      draft.pendingChallenge = undefined;
+      draft.interactive?.cancel();
+      draft.interactive = undefined;
+      draft.secret = undefined;
+      if (pending.kind === 'host_key_fingerprint' || pending.kind === 'host_key_changed') {
+        throw new AppError(
+          ERROR_CODES.HOST_KEY_REJECTED,
+          'Host key fingerprint rejected; the draft has failed and nothing was trusted.',
+        );
+      }
+      throw new AppError(ERROR_CODES.SSH_AUTH_FAILED, 'Authentication declined; the draft has failed.');
+    }
+
+    if (pending.secretRequired) {
+      const value = input.value;
+      if (typeof value !== 'string' || value.length === 0) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          'A non-empty value is required to answer this challenge.',
+          { field: 'value' },
+        );
+      }
+      draft.secret = value; // memory only — never logged, never persisted
+      return this.answerInteractive(draft, value);
+    }
+
+    if (pending.kind === 'host_key_fingerprint') {
+      // Explicit acceptance: the scanned key enters the managed known_hosts.
+      // FIRST trust only — when an entry for this host:port already exists
+      // it is never silently replaced or shadowed: the connect attempt lets
+      // ssh itself refuse a changed key, which surfaces the explicit
+      // host_key_changed challenge (the only path that replaces an entry).
+      if (!hasKnownHostEntry(this.dataDir, draft.hostname ?? '', draft.port ?? 22)) {
+        appendKnownHosts(this.dataDir, (draft.scannedKeys ?? []).map((key) => key.line));
+      }
+      draft.pendingChallenge = undefined;
+      return this.attemptAuth(draft);
+    }
+
+    // host_key_changed: re-scan, REPLACE the trusted entry (the only path
+    // that ever removes a known_hosts entry), then re-attempt auth.
+    const keys = await scanHostKeys(draft.hostname ?? '', draft.port ?? 22);
+    const primary = keys[0];
+    if (primary === undefined) {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
+    }
+    draft.scannedKeys = keys;
+    draft.trustedFingerprint = primary.fingerprint;
+    draft.trustedKeyType = primary.keyType;
+    removeKnownHostsFor(this.dataDir, draft.hostname ?? '', draft.port ?? 22);
+    appendKnownHosts(this.dataDir, keys.map((key) => key.line));
+    draft.pendingChallenge = undefined;
+    return this.attemptAuth(draft);
+  }
+
+  // -------------------------------------------------------------------------
+  // Auth phases
+  // -------------------------------------------------------------------------
+
+  private async attemptAuth(draft: DraftRecord): Promise<HostDraftSnapshot> {
+    if (draft.authKind === 'password') {
+      return this.attemptInteractive(draft);
+    }
+    // config/agent/key: a non-interactive BatchMode connect first.
+    const result = await runTarget(sshTargetOf(draft), ['true'], {
+      dataDir: this.dataDir,
+      timeoutMs: 20_000,
+      control: true,
+    });
+    if (result.code === 0) return this.finalizeReady(draft);
+    const failure = classifySshFailure(result);
+    if (failure === 'auth' && draft.authKind === 'key') {
+      // The key may be passphrase-encrypted: watch the real prompt.
+      return this.attemptInteractive(draft);
+    }
+    throw await this.sshFailureError(draft, failure);
+  }
+
+  private async attemptInteractive(draft: DraftRecord): Promise<HostDraftSnapshot> {
+    draft.interactive?.cancel();
+    const handle = beginInteractiveSsh(sshTargetOf(draft), this.dataDir, ['true']);
+    draft.interactive = handle;
+    const event = await handle.next(30_000);
+    if (event.type === 'prompt') {
+      const pending: DraftChallenge & { secretRequired: boolean } = {
+        challengeId: randomUUID(),
+        kind: event.kind,
+        prompt: event.prompt,
+        secretRequired: true,
+      };
+      draft.pendingChallenge = pending;
+      return {
+        connectionId: draft.id,
+        kind: 'ssh',
+        state: 'challenges',
+        challenges: [challengeDTO(pending)],
+      };
+    }
+    if (event.type === 'success') return this.finalizeReady(draft);
+    throw await this.sshFailureError(
+      draft,
+      event.reason === 'timeout'
+        ? 'timeout'
+        : event.reason === 'host_key_changed'
+          ? 'host_key_changed'
+          : event.reason === 'auth'
+            ? 'auth'
+            : 'unknown',
+    );
+  }
+
+  /** Feed a typed ephemeral value into the waiting interactive session. */
+  private async answerInteractive(draft: DraftRecord, value: string): Promise<HostDraftSnapshot> {
+    const handle = draft.interactive;
+    if (handle === undefined) {
+      throw new AppError(ERROR_CODES.SSH_AUTH_FAILED, 'The interactive session has ended; start a new draft.');
+    }
+    handle.answer(value);
+    const event = await handle.next(30_000);
+    if (event.type === 'prompt') {
+      // Wrong value: ssh re-prompts — one fresh one-use challenge.
+      const pending: DraftChallenge & { secretRequired: boolean } = {
+        challengeId: randomUUID(),
+        kind: event.kind,
+        prompt: event.prompt,
+        secretRequired: true,
+      };
+      draft.pendingChallenge = pending;
+      return {
+        connectionId: draft.id,
+        kind: 'ssh',
+        state: 'challenges',
+        challenges: [challengeDTO(pending)],
+      };
+    }
+    if (event.type === 'success') return this.finalizeReady(draft);
+    throw await this.sshFailureError(
+      draft,
+      event.reason === 'timeout'
+        ? 'timeout'
+        : event.reason === 'host_key_changed'
+          ? 'host_key_changed'
+          : event.reason === 'auth'
+            ? 'auth'
+            : 'unknown',
+    );
+  }
+
+  /** Map an ssh-level failure onto the contract error (draft → error state). */
+  private async sshFailureError(draft: DraftRecord, failure: SshFailureKind): Promise<AppError> {
+    draft.state = 'error';
+    draft.interactive?.cancel();
+    draft.interactive = undefined;
+    if (failure === 'host_key_changed') {
+      // NEVER auto-trust: surface a host_key_changed challenge. The key is
+      // re-scanned so the fingerprint shown is the server's current one.
+      const keys = await scanHostKeys(draft.hostname ?? '', draft.port ?? 22);
+      const primary = keys[0];
+      if (primary === undefined) {
+        return new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
+      }
+      draft.scannedKeys = keys;
+      draft.trustedFingerprint = primary.fingerprint;
+      draft.trustedKeyType = primary.keyType;
+      const pending: DraftChallenge & { secretRequired: boolean } = {
+        challengeId: randomUUID(),
+        kind: 'host_key_changed',
+        secretRequired: false,
+        fingerprint: primary.fingerprint,
+        keyType: primary.keyType,
+      };
+      draft.pendingChallenge = pending;
+      draft.state = 'challenges';
+      return new AppError(
+        ERROR_CODES.SSH_HOST_KEY_CHANGED,
+        'The host key presented by the target differs from the trusted entry; accept the new fingerprint explicitly to continue.',
+        { details: { connectionId: draft.id, challenge: challengeDTO(pending) } },
+      );
+    }
+    if (failure === 'auth') {
+      return new AppError(
+        ERROR_CODES.SSH_AUTH_FAILED,
+        'SSH authentication failed; the draft is retained briefly — start a new draft to retry.',
+      );
+    }
+    if (failure === 'timeout') {
+      return new AppError(ERROR_CODES.HOST_UNREACHABLE, 'The SSH connection timed out.');
+    }
+    return new AppError(ERROR_CODES.HOST_UNREACHABLE, 'The SSH connection failed.');
+  }
+
+  // -------------------------------------------------------------------------
+  // Ready
+  // -------------------------------------------------------------------------
+
+  private finalizeReady(draft: DraftRecord): HostDraftSnapshot {
+    draft.interactive?.cancel();
+    draft.interactive = undefined;
+    draft.pendingChallenge = undefined;
+    draft.state = 'ready';
+    draft.hostRow = draft.kind === 'local' ? this.database.localHost : this.persistHostRow(draft);
+    const host =
+      draft.kind === 'local'
+        ? toHostDTO(draft.hostRow, 'connected')
+        : toSshHostDTO(draft.hostRow, 'connected');
+    return { connectionId: draft.id, kind: draft.kind, state: 'ready', host };
+  }
+
+  /** Create (or refresh) the persisted ssh host row on draft success. */
+  private persistHostRow(draft: DraftRecord): HostRow {
+    const hostname = draft.hostname ?? '';
+    const port = draft.port ?? 22;
+    const username = draft.username ?? '';
+    const label =
+      port === 22 ? `${username}@${hostname}` : `${username}@${hostname}:${String(port)}`;
+    const now = new Date().toISOString();
+    const existing = this.database.db
+      .select()
+      .from(hostsTable)
+      .where(and(eq(hostsTable.kind, 'ssh'), eq(hostsTable.hostname, hostname), eq(hostsTable.port, port)))
+      .get();
+    if (existing !== undefined) {
+      // Same target identity: refresh credentials reference + trusted key.
+      this.database.db
+        .update(hostsTable)
+        .set({
+          label,
+          username,
+          authKind: draft.authKind ?? null,
+          credentialRef: null,
+          trustedHostKeyRef: draft.trustedFingerprint ?? null,
+          updatedAt: now,
+        })
+        .where(eq(hostsTable.id, existing.id))
+        .run();
+      return this.database.db.select().from(hostsTable).where(eq(hostsTable.id, existing.id)).get()!;
+    }
+    const id = randomUUID();
+    this.database.db
+      .insert(hostsTable)
+      .values({
+        id,
+        kind: 'ssh',
+        label,
+        hostname,
+        port,
+        username,
+        authKind: draft.authKind ?? null,
+        credentialRef: null, // OS ssh config/agent is the credential source
+        trustedHostKeyRef: draft.trustedFingerprint ?? null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+    return this.database.db.select().from(hostsTable).where(eq(hostsTable.id, id)).get()!;
+  }
+
+  // -------------------------------------------------------------------------
+  // Accessors for the REST layer and the project-create flow
+  // -------------------------------------------------------------------------
+
+  /** A ready draft (project creation); null for anything else. */
+  getReadyDraft(userId: string, connectionId: string): ReadyDraftRef | null {
+    this.prune();
+    const draft = this.drafts.get(connectionId);
+    if (draft === undefined || draft.userId !== userId || draft.state !== 'ready') return null;
+    if (draft.hostRow === undefined) return null;
+    return {
+      connectionId: draft.id,
+      kind: draft.kind,
+      hostRow: draft.hostRow,
+      homePath: draft.homePath ?? null,
+    };
+  }
+
+  /** Any draft (ready or not) — used to give precise create errors. */
+  findDraftState(userId: string, connectionId: string): DraftState | null {
+    this.prune();
+    const draft = this.drafts.get(connectionId);
+    if (draft === undefined || draft.userId !== userId) return null;
+    return draft.state;
+  }
+
+  /** The draft's target home, probed once per draft and cached on it. */
+  async resolveDraftHome(userId: string, connectionId: string): Promise<string> {
+    const draft = this.requireDraft(userId, connectionId);
+    if (draft.homePath === undefined) {
+      draft.homePath = await resolveTargetHome(targetHostOf(draft.hostRow ?? sshTargetOf(draft)), this.dataDir);
+    }
+    return draft.homePath;
+  }
+
+  /** Cancel/expire a draft. True when a draft was removed. */
+  deleteDraft(userId: string, connectionId: string): boolean {
+    const draft = this.drafts.get(connectionId);
+    if (draft === undefined || draft.userId !== userId) return false;
+    if (draft.expiresAt <= Date.now()) {
+      this.destroy(draft);
+      return false;
+    }
+    this.destroy(draft);
+    return true;
+  }
+}
+
+function challengeDTO(challenge: DraftChallenge & { secretRequired: boolean }): DraftChallenge {
+  const dto: DraftChallenge = { challengeId: challenge.challengeId, kind: challenge.kind };
+  if (challenge.fingerprint !== undefined) dto.fingerprint = challenge.fingerprint;
+  if (challenge.keyType !== undefined) dto.keyType = challenge.keyType;
+  if (challenge.prompt !== undefined) dto.prompt = challenge.prompt;
+  return dto;
+}

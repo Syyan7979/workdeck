@@ -1,13 +1,10 @@
 /**
- * G2 projects REST: create on the local host, list with optional search,
- * fetch a project with its terminals, patch (name/selection), open
- * (stamps last_opened_at) and confirmed delete.
- *
- * Creation validates with the @workdeck/shared `CreateProjectBody` schema,
- * requires an absolute `rootPath` that exists as a directory on the backend
- * host and stores its fs.realpath (no symlink games). The git probe is real
- * and cheap: two `git -C <root> rev-parse` calls, best-effort; a missing git
- * binary is reported as `git.available=false`, never as an error.
+ * G2+G3 projects REST: create on the local host or (G3) through a ready
+ * ssh host-connection draft — rootPath is validated ON THE TARGET (exists,
+ * directory, realpath-canonical; remote targets via the TargetRunner) —
+ * then list with optional search, fetch a project with its terminals,
+ * patch (name/selection), open (stamps last_opened_at) and confirmed
+ * delete.
  *
  * `DELETE /projects/:id?confirmedStop=true` follows the reference contract:
  * when any of the project's terminals has a LIVE tmux session and the flag
@@ -18,17 +15,16 @@
  * The whole delete is an idempotent 202 Operation (replay returns the same
  * operation even after the rows are gone).
  */
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
 import {
   activity as activityTable,
   artifactRoots as artifactRootsTable,
   artifacts as artifactsTable,
+  hosts as hostsTable,
   projects as projectsTable,
   terminals as terminalsTable,
 } from '@workdeck/database';
@@ -42,16 +38,19 @@ import {
   type Project,
   type Terminal,
 } from '@workdeck/shared';
-import type { Project as ProjectRow, Terminal as TerminalRow } from '@workdeck/database';
+import type { Host as HostRow, Project as ProjectRow, Terminal as TerminalRow } from '@workdeck/database';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
 import { performIdempotentOperation } from '../operation-runner.js';
 import { toHostDTO, toProjectDTO, toTerminalDTO, type ProjectCounts } from '../serialize.js';
 import { forgetProcessState } from '../terminal/observe.js';
 import { TmuxManager } from '../terminal/manager.js';
+import type { HostConnectionStore } from '../target/connection-drafts.js';
+import { checkTargetDirectory, expandHomeWith } from '../target/fsops.js';
+import { probeGitOnTarget } from '../target/git.js';
+import { HostStatusCache, toSshHostDTO } from '../target/status.js';
+import { targetHostOf } from '../target/runner.js';
 import { requireAuth } from './auth.js';
-
-const execFileAsync = promisify(execFile);
 
 /** Zod issue path → safe `field` for the error body. */
 function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey> }>): string | undefined {
@@ -61,55 +60,14 @@ function validationField(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey
 }
 
 // ---------------------------------------------------------------------------
-// Real, cheap git probe (backend host)
+// Real, cheap git probe (backend host) — the local special case of the
+// target-side probe in src/target/git.ts; ssh hosts go through the runner.
 // ---------------------------------------------------------------------------
 
-async function execGit(root: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', root, ...args], {
-    timeout: 5000,
-    maxBuffer: 64 * 1024,
-  });
-  return stdout.trim();
-}
+const LOCAL_TARGET = { kind: 'local', hostname: null, port: null, username: null } as const;
 
-export async function probeGit(root: string): Promise<GitInfo> {
-  const git: GitInfo = {
-    available: false,
-    isRepo: false,
-    currentBranch: null,
-    head: null,
-    worktreeEnabled: false,
-    reason: 'worktree support arrives in G3',
-  };
-
-  let insideWorkTree: string;
-  try {
-    insideWorkTree = await execGit(root, ['rev-parse', '--is-inside-work-tree']);
-  } catch (error) {
-    // ENOENT → git binary absent (available=false); any other failure means
-    // git is present but the probe failed (not a repo, permissions, …).
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      git.available = true;
-    }
-    return git;
-  }
-
-  git.available = true;
-  if (insideWorkTree !== 'true') return git;
-  git.isRepo = true;
-
-  try {
-    const branch = await execGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    git.currentBranch = branch === '' || branch === 'HEAD' ? null : branch;
-  } catch {
-    // Detached or unborn HEAD: observed as null, never fabricated.
-  }
-  try {
-    git.head = await execGit(root, ['rev-parse', '--verify', 'HEAD']);
-  } catch {
-    git.head = null; // unborn HEAD
-  }
-  return git;
+export function probeGit(root: string): Promise<GitInfo> {
+  return probeGitOnTarget(LOCAL_TARGET, '', root);
 }
 
 // ---------------------------------------------------------------------------
@@ -165,16 +123,45 @@ function terminalUnread(database: ServerDatabase, terminalId: string): number {
 export interface ProjectsPluginOptions extends ServerDatabase {
   /** Shared tmux session manager used by the confirmed project delete. */
   manager: TmuxManager;
+  /** Draft host-connections (project create via a ready draft). */
+  drafts: HostConnectionStore;
+  /** Live per-host connection status (ssh host DTOs in listings). */
+  hostStatus: HostStatusCache;
+  /** Workdeck data dir (managed known_hosts lives there). */
+  dataDir: string;
 }
 
 export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (fastify, options) => {
   const apiPrefix = `/api/${WORKDECK_API_VERSION}`;
-  const hostDTO = toHostDTO(options.localHost, 'connected');
 
-  /** Project row → DTO with live git probe and real counts. */
+  function hostRowFor(project: ProjectRow): HostRow {
+    if (project.hostId === options.localHost.id) return options.localHost;
+    const row = options.db.select().from(hostsTable).where(eq(hostsTable.id, project.hostId)).get();
+    if (row === undefined) {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'The host row of this project is missing.');
+    }
+    return row;
+  }
+
+  /** Host label for the search filter (local row label or stored ssh label). */
+  function hostLabelOf(project: ProjectRow): string {
+    if (project.hostId === options.localHost.id) return options.localHost.label;
+    return options.db
+      .select({ label: hostsTable.label })
+      .from(hostsTable)
+      .where(eq(hostsTable.id, project.hostId))
+      .get()?.label ?? '';
+  }
+
+  /** Project row → DTO with live target-side git probe and real counts. */
   async function toProjectDTOFull(row: ProjectRow): Promise<Project> {
-    const git = await probeGit(row.rootPath);
-    return toProjectDTO(row, hostDTO, git, projectCountsOf(options, row.id));
+    const hostRow = hostRowFor(row);
+    const host =
+      hostRow.kind === 'local'
+        ? toHostDTO(hostRow, 'connected')
+        : toSshHostDTO(hostRow, await options.hostStatus.statusOf(hostRow, options.dataDir));
+    const git = await probeGitOnTarget(targetHostOf(hostRow), options.dataDir, row.rootPath);
+    return toProjectDTO(row, host, git, projectCountsOf(options, row.id));
   }
 
   function findProject(id: string): ProjectRow {
@@ -195,40 +182,60 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
     }
 
     const { name, connectionId, rootPath } = parsed.data;
+
+    // The project's host: the local row (unchanged G2 behavior when
+    // connectionId is the local host id) or a READY draft's host — the
+    // local row for a local draft, the created ssh row for an ssh draft.
+    let hostRow: HostRow = options.localHost;
     if (connectionId !== options.localHost.id) {
-      // G1 supports the local host only — honest absence, no fake SSH.
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        'Only the local host connection is supported in this release.',
-        { field: 'connectionId' },
-      );
+      const ready = options.drafts.getReadyDraft(request.user ?? '', connectionId);
+      if (ready === null) {
+        const draftState = options.drafts.findDraftState(request.user ?? '', connectionId);
+        if (draftState !== null) {
+          throw new AppError(
+            ERROR_CODES.VALIDATION_ERROR,
+            'Host connection draft is not ready; answer its pending challenges first.',
+            { field: 'connectionId', status: 409 },
+          );
+        }
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          'connectionId must be the local host or a ready host-connection draft.',
+          { field: 'connectionId' },
+        );
+      }
+      hostRow = ready.hostRow;
     }
-    if (!path.isAbsolute(rootPath)) {
+
+    // rootPath is validated ON THE TARGET: absolute (or `~`-expanded
+    // against the target home), an existing directory, realpath-canonical.
+    const home =
+      hostRow.kind === 'local'
+        ? os.homedir()
+        : await options.hostStatus.homeOf(hostRow, options.dataDir);
+    const requested = expandHomeWith(rootPath.trim(), home);
+    if (!path.isAbsolute(requested)) {
       throw new AppError(ERROR_CODES.INVALID_PATH, 'rootPath must be an absolute path.', {
         field: 'rootPath',
       });
     }
-    let stat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      stat = await fs.stat(rootPath);
-    } catch {
+    const check = await checkTargetDirectory(targetHostOf(hostRow), options.dataDir, requested);
+    if (!check.exists) {
       throw new AppError(ERROR_CODES.INVALID_PATH, 'rootPath does not exist on the host.', {
         field: 'rootPath',
       });
     }
-    if (!stat.isDirectory()) {
+    if (!check.isDirectory) {
       throw new AppError(ERROR_CODES.INVALID_PATH, 'rootPath is not a directory.', {
         field: 'rootPath',
       });
     }
-    let canonicalRoot: string;
-    try {
-      canonicalRoot = await fs.realpath(rootPath);
-    } catch {
+    if (check.canonicalPath === null) {
       throw new AppError(ERROR_CODES.INVALID_PATH, 'rootPath cannot be resolved on the host.', {
         field: 'rootPath',
       });
     }
+    const canonicalRoot = check.canonicalPath;
 
     const now = new Date().toISOString();
     const id = randomUUID();
@@ -236,7 +243,7 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
       .insert(projectsTable)
       .values({
         id,
-        hostId: options.localHost.id,
+        hostId: hostRow.id,
         name,
         rootPath: canonicalRoot,
         tmuxNamespace: `${TMUX_SOCKET_PREFIX}${id}`,
@@ -262,7 +269,7 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
       const matches = (value: string | null | undefined): boolean =>
         value !== null && value !== undefined && value.toLowerCase().includes(q);
       rows = rows.filter(
-        (row) => matches(row.name) || matches(row.rootPath) || matches(options.localHost.label),
+        (row) => matches(row.name) || matches(row.rootPath) || matches(hostLabelOf(row)),
       );
     }
     return Promise.all(rows.map((row) => toProjectDTOFull(row)));

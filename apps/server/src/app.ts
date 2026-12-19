@@ -27,6 +27,9 @@ import { registerAttachTicketRoute } from './terminal/attachments.js';
 import { TmuxManager, resolveDataDir } from './terminal/manager.js';
 import { reconcileTerminalProcesses } from './terminal/observe.js';
 import { registerTerminalStream } from './terminal/stream.js';
+import { hostConnectionsPlugin } from './plugins/host-connections.js';
+import { HostConnectionStore } from './target/connection-drafts.js';
+import { HostStatusCache } from './target/status.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
@@ -40,6 +43,10 @@ export interface CreateAppOptions {
   rateLimitMax?: number;
   /** Workdeck data dir (tmux.conf); defaults to WORKDECK_DATA_DIR (./data). */
   dataDir?: string;
+  /** Host-connection draft lifetime; defaults to ~10 minutes. */
+  draftTtlMs?: number;
+  /** Live status cache TTL for ssh hosts; defaults to 10 seconds. */
+  statusTtlMs?: number;
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -58,7 +65,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
 
   // One shared tmux manager (Workdeck's own -L sockets) for the lifecycle
   // endpoints and the byte-stream relay.
-  const manager = new TmuxManager(options.dataDir ?? resolveDataDir());
+  const dataDir = options.dataDir ?? resolveDataDir();
+  const manager = new TmuxManager(dataDir);
+
+  // G3 SSH: the draft host-connection store (in-memory, per-user, expiring)
+  // and the live per-host status cache shared by hosts/projects/drafts.
+  const hostStatus = new HostStatusCache(
+    options.statusTtlMs !== undefined ? { ttlMs: options.statusTtlMs } : {},
+  );
+  const hostDrafts = new HostConnectionStore({
+    ...database,
+    dataDir,
+    ...(options.draftTtlMs !== undefined ? { ttlMs: options.draftTtlMs } : {}),
+  });
+  app.addHook('onClose', async () => {
+    hostDrafts.dispose();
+  });
 
   // Boot reconcile (G2): the DB stores intent; tmux holds reality. For
   // every desired-running terminal probe the real session and record
@@ -75,8 +97,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     rateLimitMax: options.rateLimitMax,
   };
   await app.register(authPlugin, authOptions);
-  await app.register(hostsPlugin, database);
-  await app.register(projectsPlugin, { ...database, manager });
+  await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
+  await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
+  await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(terminalsPlugin, { ...database, manager });
   await app.register(operationsPlugin, database);
   await app.register(preferencesPlugin, database);

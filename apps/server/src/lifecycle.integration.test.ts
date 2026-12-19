@@ -531,8 +531,9 @@ describe('hosts: local directory listing and probe-directory', () => {
     repoDir = await makeRepoDir('wd-probe-repo-');
     plainDir = makeTempDir('wd-probe-plain-');
 
-    // A persisted ssh-kind host row (inserted directly; no API exists yet)
-    // must get an honest not-yet answer, never a fake listing.
+    // A persisted ssh-kind host row (inserted directly). G3 answers ssh
+    // hosts through the real transport; an unresolvable target gets the
+    // honest HOST_UNREACHABLE error, never a fake listing.
     const database = createDatabase(test.dbPath);
     sshHostId = randomUUID();
     database.db
@@ -651,15 +652,14 @@ describe('hosts: local directory listing and probe-directory', () => {
       url: `/api/v1/hosts/${sshHostId}/directories?path=/`,
       headers: { cookie: session.jar.header() },
     });
-    const sshBody = expectErrorBody(ssh, 422, 'VALIDATION_ERROR');
-    expect(sshBody.error.message).toContain('G3');
+    expectErrorBody(ssh, 503, 'HOST_UNREACHABLE');
 
     const unknown = await test.app.inject({
       method: 'GET',
       url: '/api/v1/hosts/11111111-2222-4333-8444-555555555555/directories?path=/',
       headers: { cookie: session.jar.header() },
     });
-    expectErrorBody(unknown, 400, 'VALIDATION_ERROR');
+    expectErrorBody(unknown, 404, 'VALIDATION_ERROR');
 
     expectErrorBody(
       await test.app.inject({ method: 'GET', url: `/api/v1/hosts/${hostId}/directories?path=/` }),
@@ -745,7 +745,7 @@ describe('hosts: local directory listing and probe-directory', () => {
       headers: authHeaders(session),
       payload: { path: '/some/remote/dir' },
     });
-    expectErrorBody(ssh, 422, 'VALIDATION_ERROR');
+    expectErrorBody(ssh, 503, 'HOST_UNREACHABLE');
     expectErrorBody(
       await test.app.inject({
         method: 'POST',

@@ -256,3 +256,41 @@ Landed on main in two rounds and pushed (main @ `7a4ef81ff3af`).
 
 - **G4 is COMPLETE** at `8fa866f8bd885cac1fba74be1b44b06f306a2722`; the combined verification passed as an aggregate and the combined-spec reviewer found no unmet criteria.
 - G4A — Artifacts — is the next gate and is **NOT STARTED**. G5 was not started; push delivery remains deferred to G5.
+
+---
+
+## 2026-12-19 — G4A: Artifacts
+
+**Integration and feature commits**
+
+- G4A round-1 apply integrated `bbd4c66e8c4b..edac02e8b50e` (2 commits, 34 files changed, +9171/-58): backend `48cf26c` and web `edac02e`. The integration helper combined verification reported PASS (116s; aggregate only). Features: scoped artifact registry and configured discovery roots with bounded periodic rescans and remote scoped polling/backoff (no remote daemon or inotify); search/filter/counts/cursor; fresh availability/checksums; local and SSH safe streamed download/preview (inert text/JSON, ZIP central-directory entries, safe raster image, unsupported metadata fallback); archiver 8.0.0 collision-safe streaming ZIP with pre-response validation, limits, timeout and abort; artifact SSE plus deduplicated/batched `artifacts_available` activity; terminal rename/delete snapshot lifetime without deleting host files.
+- G4A round-2 apply integrated `edac02e..10eaa707903d` (2 commits, 11 files changed, +3075/-61): CLI context `fd8f863` and README disclosure `10eaa70`. The integration helper combined verification reported PASS (116s; aggregate only). Features: executable `scripts/workdeck.mjs` (`workdeck artifact add`, `--registration-id` idempotent retry, `--timeout-ms`); private 0700/0600 context/token files injected for shell/Claude/OpenCode/custom launches locally and over SSH; CLI on PATH; stdin-based remote writes so no token or content appears in argv; strict SSH spool request/response polled independently of the browser PTY; shared registry delegation; token bound to project/terminal/host/generation; real per-file success/failure exit codes; detach persistence; revoke/cleanup on stop, restart, delete, project delete and dispose. Node.js is required and executable on local and SSH terminal targets; non-Node targets are unsupported (documented in `scripts/README.md`). Tokens are in-memory, so a server restart requires a new terminal session; cleanup can leave empty owned parent directories while preserving unrelated files.
+- Combined G4A review found gaps, fixed in `db9a235012db0453449fd747b61da0d2b0b95289` (`db9a235`): production artifact roots config UI and hooks calling real root endpoints (project-wide/terminal-scoped list/add/edit/delete/refresh, honest errors, host-file safety note); drawer row/preview now shows truthful Registered vs Discovered source; added real-socket large download, interrupted download/ZIP abort, and malformed/archive-bomb/ZIP64/timeout/entry-count metadata bounds tests plus preview/registry hardening. Focused review of the fixes passed, prior features remained intact, and `original.css` and the design reference were untouched in the fix.
+
+**Final verification on main HEAD `db9a235012db0453449fd747b61da0d2b0b95289`**
+
+All checks passed with no repairs needed and a clean working tree:
+
+- `pnpm install --frozen-lockfile` — PASS.
+- `pnpm -r typecheck` — PASS.
+- `pnpm lint` — PASS.
+- `pnpm -r build` — PASS (Vite built web 271 modules; existing large-chunk warning).
+- `pnpm test` — PASS, total **430**: database **16** (2 files), shared **79** (5 files), web **171** (16 files), server **164** (20 files).
+- `pnpm test:e2e` — PASS, **3 tests** (21.1s; includes the real sshd flow).
+- `RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare` — PASS, **2 tests** desktop and mobile (36.6s; no per-state diff ratios were printed).
+- `design/reference/v1.1` SHA256SUMS check — PASS.
+
+Task-level results reported earlier (not counts from the final chain): backend server **147** and shared **79** before the CLI round; CLI round full server **159**. The final post-fix full counts above are definitive. The two combined helper verify passes were aggregate only (116s each).
+
+**Limitations and honest notes**
+
+- No physical-device or iOS validation was performed for the artifact drawer; the visual compare is a Playwright desktop/mobile browser check.
+- Node.js is required on local and SSH terminal targets for the artifact CLI; non-Node targets are unsupported.
+- Artifact CLI tokens are in-memory, so a server restart requires a new terminal session.
+- Remote discovery uses scoped polling/backoff, not a remote daemon or inotify.
+- Workdeck never deletes host files, and there is no automatic external sharing.
+
+**Gate status**
+
+- **G4A is COMPLETE** with fix/evidence commit `db9a235` and feature commits `48cf26c`, `edac02e`, `fd8f863`, `10eaa70`. Main was at `db9a235` ahead of origin; this record is the next commit and no push was performed.
+- **G5 — Mobile/PWA/notifications — is NOT STARTED** and is the active next gate. G6 is not started.

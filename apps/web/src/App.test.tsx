@@ -1,7 +1,9 @@
 /**
  * Router guard tests: unauthenticated visits to G2 routes land on /login;
- * authenticated visits render the landing stub. The fetch stub is test
- * infrastructure and exists only in this file.
+ * authenticated visits render the real sessions landing. The G1
+ * verification harness route is gone — /harness now falls through to the
+ * wildcard redirect. The fetch stub is test infrastructure and exists only
+ * in this file.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -75,7 +77,7 @@ it('redirects an unauthenticated visit to /projects/:id to /login', async () => 
   expect(container?.querySelector('#wd-login-password')).not.toBeNull();
 });
 
-it('renders the G2 landing stub for an authenticated visit to /', async () => {
+it('renders the G2 landing page for an authenticated visit to /', async () => {
   fetchMock.mockImplementation(async (url: string) => {
     if (url === '/api/v1/auth/session') {
       return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-1' });
@@ -92,4 +94,21 @@ it('renders the G2 landing stub for an authenticated visit to /', async () => {
   expect(container?.querySelector('.brand')?.textContent).toContain('workdeck');
   // Production removes the prototype's demo label.
   expect(container?.querySelector('.demo-label')).toBeNull();
+});
+
+it('redirects /harness to / now that the G1 verification harness is gone', async () => {
+  fetchMock.mockImplementation(async (url: string) => {
+    if (url === '/api/v1/auth/session') {
+      return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-1' });
+    }
+    return jsonResponse(404, {});
+  });
+
+  window.history.pushState({}, '', '/harness');
+  renderApp();
+  await settle();
+
+  expect(window.location.pathname).toBe('/');
+  const heading = container?.querySelector('.home-head h1');
+  expect(heading?.textContent).toBe('Sessions');
 });

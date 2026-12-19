@@ -1,7 +1,7 @@
 /**
- * Login view component tests: success navigates to /harness; failure shows
- * the reference's `.error` box and stays on the form. The fetch stub is test
- * infrastructure and exists only in this file.
+ * Login view component tests: success navigates to the sessions landing
+ * (/); failure shows the reference's `.error` box and stays on the form.
+ * The fetch stub is test infrastructure and exists only in this file.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -31,7 +31,7 @@ function renderLogin(): void {
       <MemoryRouter initialEntries={['/login']}>
         <Routes>
           <Route path="/login" element={<LoginView />} />
-          <Route path="/harness" element={<div data-testid="wd-harness-marker" />} />
+          <Route path="/" element={<div data-testid="wd-landing-marker" />} />
         </Routes>
       </MemoryRouter>,
     );
@@ -66,7 +66,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('navigates to /harness after a successful login', async () => {
+it('navigates to / after a successful login', async () => {
   fetchMock.mockImplementation(async (url: string) => {
     if (url === '/api/v1/auth/login') {
       return jsonResponse(200, { userId: 'u1' });
@@ -80,7 +80,7 @@ it('navigates to /harness after a successful login', async () => {
   renderLogin();
   await submitPassword('g1-test-password');
 
-  expect(container.querySelector('[data-testid="wd-harness-marker"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="wd-landing-marker"]')).not.toBeNull();
   expect(container.querySelector('[data-testid="wd-login-error"]')).toBeNull();
 });
 
@@ -97,7 +97,7 @@ it('shows the server error and stays on the login form when the password is wron
   const error = container.querySelector('[data-testid="wd-login-error"]');
   expect(error).not.toBeNull();
   expect(error?.textContent).toBe('Incorrect password.');
-  expect(container.querySelector('[data-testid="wd-harness-marker"]')).toBeNull();
+  expect(container.querySelector('[data-testid="wd-landing-marker"]')).toBeNull();
   // The form is usable again for a retry.
   const submit = container.querySelector<HTMLButtonElement>('[data-testid="wd-login-submit"]');
   expect(submit?.disabled).toBe(false);

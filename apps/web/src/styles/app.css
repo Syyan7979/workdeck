@@ -55,3 +55,14 @@
 .wd-harness-controls form .row {
   align-items: flex-end;
 }
+
+/*
+ * The reference styles the new-session dialog head with .wizard-head
+ * (original.css: padding-bottom:0, so the step nav sits flush above the
+ * border). ModalShell's fixed .dialog-head wrapper cannot carry an extra
+ * class, so the sanctioned rule is restated structurally — same token,
+ * no new styling.
+ */
+.dialog-head:has(> .wizard-steps) {
+  padding-bottom: 0;
+}

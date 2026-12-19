@@ -22,7 +22,7 @@ export default function LoginView() {
     setError(null);
     try {
       await login(password);
-      navigate('/harness', { replace: true });
+      navigate('/', { replace: true });
     } catch (cause) {
       // Safe server-provided message (AUTH_REQUIRED etc.), never raw stderr.
       setError(

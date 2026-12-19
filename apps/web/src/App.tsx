@@ -2,8 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useState, type ReactElement } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
 import { fetchSession } from './api/client';
+import SettingsDialog from './components/settings/SettingsDialog';
 import LandingPage from './views/landing/LandingPage';
-import HarnessView from './views/HarnessView';
 import LoginView from './views/LoginView';
 import WorkspacePage from './views/workspace/WorkspacePage';
 
@@ -52,16 +52,11 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
+        {/* Store-driven global settings dialog; the workspace only toggles
+            the settingsOpen flag, never imports this component. */}
+        <SettingsDialog />
         <Routes>
           <Route path="/login" element={<LoginView />} />
-          <Route
-            path="/harness"
-            element={
-              <RequireAuth>
-                <HarnessView />
-              </RequireAuth>
-            }
-          />
           <Route
             path="/"
             element={

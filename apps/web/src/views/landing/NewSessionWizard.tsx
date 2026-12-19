@@ -12,13 +12,15 @@
 import { Fragment, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import type { Host } from '@workdeck/shared';
-import { ApiError } from '../../api/client';
+import { ApiError, createHostConnection, answerHostChallenge, deleteHostConnection, type HostConnectionDraft } from '../../api/client';
 import {
   useCreateProject,
   useDirectories,
   useHosts,
   useOpenProject,
   useProbeDirectory,
+  useDraftDirectories,
+  useDraftProbe,
   type DirectoryListing,
   type DirectoryProbe,
 } from '../../api/hooks';
@@ -184,18 +186,29 @@ export default function NewSessionWizard() {
   const [browseOpen, setBrowseOpen] = useState(false);
   const [browsePath, setBrowsePath] = useState('/');
   const [creating, setCreating] = useState(false);
+  const [draft, setDraft] = useState<HostConnectionDraft | null>(null);
+  const [secret, setSecret] = useState('');
+  const [connectionBusy, setConnectionBusy] = useState(false);
+  const [authKind, setAuthKind] = useState<'config'|'key'|'agent'|'password'>('config');
+  const [challengeIndex, setChallengeIndex] = useState(0);
+  const readyHostId = wizard.kind === 'ssh' ? (draft?.state === 'ready' ? draft.host?.id ?? null : null) : hostId;
+  const browseHostId = wizard.kind === 'ssh' ? readyHostId : hostId;
 
   // Live target-side probe; only runs while the Directory step is shown.
-  const probe = useProbeDirectory(hostId, wizard.rootPath.trim(), wizard.step === 2);
-  const listing = useDirectories(hostId, browsePath, browseOpen);
+  const probe = useProbeDirectory(browseHostId, wizard.rootPath.trim(), wizard.step === 2 && wizard.kind === 'local');
+  const listing = useDirectories(browseHostId, browsePath, browseOpen && wizard.kind === 'local');
+  const draftProbe = useDraftProbe(draft?.connectionId ?? null, wizard.rootPath.trim(), wizard.step === 2 && wizard.kind === 'ssh' && readyHostId !== null);
+  const draftListing = useDraftDirectories(draft?.connectionId ?? null, browsePath, browseOpen && wizard.kind === 'ssh' && readyHostId !== null);
+  const activeProbe = wizard.kind === 'ssh' ? draftProbe : probe;
+  const activeListing = wizard.kind === 'ssh' ? draftListing : listing;
 
   // Keep the draft's probe in sync with the server's real observation; the
   // draft copy is invalidated (set to null) whenever the target changes.
   useEffect(() => {
-    if (probe.data !== undefined) {
-      patchWizard({ gitProbe: probe.data });
+    if (activeProbe.data !== undefined) {
+      patchWizard({ gitProbe: activeProbe.data });
     }
-  }, [probe.data, patchWizard]);
+  }, [activeProbe.data, patchWizard]);
 
   const machineLabel =
     wizard.kind === 'ssh' ? `${wizard.username}@${wizard.hostname}:${wizard.port}` : 'Local machine';
@@ -251,13 +264,36 @@ export default function NewSessionWizard() {
     setWizardStep(step);
   };
 
+  async function respondChallenge(accepted: boolean): Promise<void> {
+    if (!draft || !draft.challenges?.[challengeIndex]) return;
+    const challenge = draft.challenges[challengeIndex]!;
+    if (!accepted) {
+      try { await answerHostChallenge(draft.connectionId, challenge.challengeId, { accepted: false }); } catch { /* rejection is expected to terminate authentication */ }
+      await deleteHostConnection(draft.connectionId).catch(() => undefined);
+      setDraft(null); setSecret(''); setError('SSH host verification was rejected. Retry to verify again.'); return;
+    }
+    setConnectionBusy(true);
+    try {
+      const result = await answerHostChallenge(draft.connectionId, challenge.challengeId, { accepted: true, ...(secret.length ? { value: secret } : {}) });
+      setSecret('');
+      setDraft(result);
+      if (result.state === 'ready') { setChallengeIndex(0); setError(null); goToStep(2); }
+      else { setChallengeIndex(0); }
+      if (result.state === 'failed' || result.state === 'error') setError('SSH authentication failed. Retry with valid credentials.');
+    } catch (e) { setSecret(''); setError(safeMessage(e, 'SSH authentication failed.')); }
+    finally { setConnectionBusy(false); }
+  }
+
   const onPrimary = () => {
     if (creating) {
       return;
     }
     if (wizard.step === 1) {
       if (wizard.kind === 'ssh') {
-        setError('SSH setup requires completing connection verification first.');
+        if (draft?.state === 'ready') { goToStep(2); return; }
+        if (draft?.state === 'challenges' && draft.challenges?.[challengeIndex]) { setError('Respond to the displayed SSH verification challenge first.'); return; }
+        setConnectionBusy(true);
+        void createHostConnection({ kind: 'ssh', hostname: wizard.hostname, port: Number(wizard.port) || 22, username: wizard.username, authKind }).then(result => { setDraft(result); setChallengeIndex(0); if (result.state === 'ready') goToStep(2); else if (result.state === 'failed' || result.state === 'error') setError('SSH connection failed. Check the connection details and retry.'); }).catch(e => setError(safeMessage(e, 'SSH connection failed.'))).finally(() => setConnectionBusy(false));
         return;
       }
       goToStep(2);
@@ -269,19 +305,19 @@ export default function NewSessionWizard() {
         setError('Enter an absolute directory path.');
         return;
       }
-      if (probe.isPending) {
+      if (activeProbe.isPending) {
         setError('Still checking the directory.');
         return;
       }
-      if (probe.error !== null) {
-        setError(safeMessage(probe.error, 'The directory could not be checked.'));
+      if (activeProbe.error !== null) {
+        setError(safeMessage(activeProbe.error, 'The directory could not be checked.'));
         return;
       }
-      if (probe.data === undefined || !probe.data.accessible) {
+      if (activeProbe.data === undefined || !activeProbe.data.accessible) {
         setError('Choose an accessible directory.');
         return;
       }
-      const canonical = probe.data.canonicalPath;
+      const canonical = activeProbe.data.canonicalPath;
       patchWizard({
         rootPath: canonical,
         name: wizard.name.trim().length > 0 ? wizard.name : basename(canonical),
@@ -294,13 +330,13 @@ export default function NewSessionWizard() {
       setError('Enter a session name.');
       return;
     }
-    if (hostId === null) {
+    if (readyHostId === null) {
       setError('The local host is not available yet.');
       return;
     }
     setCreating(true);
     create.mutate(
-      { name: wizard.name.trim(), connectionId: hostId, rootPath: wizard.rootPath },
+      { name: wizard.name.trim(), connectionId: readyHostId, rootPath: wizard.rootPath },
       {
         onSuccess: (project) => {
           openProject.mutate(project.id);
@@ -346,7 +382,7 @@ export default function NewSessionWizard() {
       }
       foot={
         <>
-          {wizard.step === 1 ? (
+            {wizard.step === 1 ? (
             <button type="button" className="ghost" onClick={closeWizard}>
               Cancel
             </button>
@@ -359,7 +395,7 @@ export default function NewSessionWizard() {
               Back
             </button>
           )}
-          <button type="button" className="primary" disabled={creating} onClick={onPrimary}>
+          <button type="button" className="primary" disabled={creating || connectionBusy} onClick={onPrimary}>
             {wizard.step === 3 ? 'Create session' : 'Continue'}
           </button>
         </>
@@ -375,13 +411,15 @@ export default function NewSessionWizard() {
               tabIndex={0}
               aria-label="Local machine"
               onClick={() => {
-                patchWizard({ kind: 'local' });
+                if (draft) void deleteHostConnection(draft.connectionId).catch(() => undefined);
+                setDraft(null); setSecret(''); patchWizard({ kind: 'local', gitProbe: null });
                 setError(null);
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  patchWizard({ kind: 'local' });
+                  if (draft) void deleteHostConnection(draft.connectionId).catch(() => undefined);
+                  setDraft(null); setSecret(''); patchWizard({ kind: 'local', gitProbe: null });
                   setError(null);
                 }
               }}
@@ -399,7 +437,7 @@ export default function NewSessionWizard() {
               </div>
               <span className="radio" />
             </div>
-            <button type="button" className={wizard.kind === 'ssh' ? 'option chosen' : 'option'} onClick={() => { patchWizard({ kind: 'ssh', gitProbe: null }); setError(null); }}>
+            <button type="button" className={wizard.kind === 'ssh' ? 'option chosen' : 'option'} onClick={() => { patchWizard({ kind: 'ssh', gitProbe: null }); setDraft(null); setSecret(''); setError(null); }}>
               <Icon name="server" />
               <div className="grow">
                 <strong>Remote SSH</strong>
@@ -408,6 +446,19 @@ export default function NewSessionWizard() {
               <span className="radio" />
             </button>
           </div>
+          {wizard.kind === 'ssh' && <div className="field">
+            <label htmlFor="wd-ssh-host">Host</label><input id="wd-ssh-host" value={wizard.hostname} onChange={e => { patchWizard({hostname:e.target.value}); setDraft(null); }} />
+            <label htmlFor="wd-ssh-user">Username</label><input id="wd-ssh-user" value={wizard.username} onChange={e => { patchWizard({username:e.target.value}); setDraft(null); }} />
+            <label htmlFor="wd-ssh-port">Port</label><input id="wd-ssh-port" inputMode="numeric" value={wizard.port} onChange={e => { patchWizard({port:e.target.value}); setDraft(null); }} />
+            <label htmlFor="wd-ssh-auth">Authentication</label><select id="wd-ssh-auth" value={authKind} onChange={e => setAuthKind(e.target.value as typeof authKind)}><option value="config">Existing SSH config</option><option value="key">Key</option><option value="agent">Agent</option><option value="password">Password</option></select>
+            {draft?.challenges?.[challengeIndex] && <div className="field" role="group" aria-label="SSH verification challenge">
+              <div>{draft.challenges[challengeIndex]?.kind === 'host_key_fingerprint' ? 'Verify host fingerprint' : draft.challenges[challengeIndex]?.kind === 'host_key_changed' ? 'WARNING: Host key changed' : draft.challenges[challengeIndex]?.kind === 'password' ? 'SSH password' : 'Key passphrase'}</div>
+              {draft.challenges[challengeIndex]?.fingerprint && <strong>Fingerprint: {draft.challenges[challengeIndex]?.fingerprint}</strong>}
+              {['password','key_passphrase'].includes(draft.challenges[challengeIndex]?.kind ?? '') && <input type="password" autoComplete="new-password" aria-label="SSH secret" value={secret} onChange={e => setSecret(e.target.value)} />}
+              {['host_key_fingerprint','host_key_changed'].includes(draft.challenges[challengeIndex]?.kind ?? '') ? <><button type="button" onClick={() => void respondChallenge(true)}>Accept fingerprint</button><button type="button" onClick={() => void respondChallenge(false)}>Reject</button></> : <button type="button" onClick={() => void respondChallenge(true)}>Submit securely</button>}
+            </div>}
+            {draft?.state === 'failed' || draft?.state === 'error' ? <button type="button" onClick={() => { setDraft(null); setError(null); }}>Retry SSH connection</button> : null}
+          </div>}
         </>
       )}
       {wizard.step === 2 && (
@@ -454,15 +505,15 @@ export default function NewSessionWizard() {
             </div>
             {browseOpen && (
               <DirectoryBrowser
-                listing={listing.data}
-                listingError={listing.error}
-                listingPending={listing.isPending}
+                listing={activeListing.data}
+                listingError={activeListing.error}
+                listingPending={activeListing.isPending}
                 browsePath={browsePath}
                 onBrowsePath={setBrowsePath}
                 onClose={() => setBrowseOpen(false)}
                 onSelect={() => {
                   patchWizard({
-                    rootPath: listing.data?.canonicalPath ?? browsePath,
+                    rootPath: activeListing.data?.canonicalPath ?? browsePath,
                     gitProbe: null,
                   });
                   setBrowseOpen(false);

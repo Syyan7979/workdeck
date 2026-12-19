@@ -199,7 +199,7 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     // repository so the wizard's directory probe has a real repo to find.
     projectRootDir = mkdtempSync(path.join('/tmp/opencode', 'wd-g2-root-'));
     for (const args of [
-      ['init', '-b', 'main'],
+      ['init', '-b', 'feature/g3-base'],
       ['-c', 'user.name=Workdeck E2E', '-c', 'user.email=e2e@workdeck.test', 'commit', '--allow-empty', '-m', 'init'],
     ]) {
       const result = spawnSync('git', args, { cwd: projectRootDir });
@@ -245,13 +245,23 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     });
     await expect(page.getByText('Git repository detected')).toBeVisible();
 
-    // ---- New terminal: Session directory + Default shell are the only
-    // enabled G2 modes; auto worktree and other runtimes stay disabled.
+    // Preserve uncommitted primary checkout data while creating a real sibling worktree.
+    const dirtyFile = path.join(projectRootDir, 'e2e-dirty.txt');
+    await import('node:fs/promises').then(({ writeFile }) => writeFile(dirtyFile, 'preserve me'));
+    // ---- New terminal: create a real automatic worktree from the current
+    // non-main base branch. The preview is server-derived and explicitly confirmed.
     await page.getByRole('button', { name: 'New terminal' }).click();
     const dialog = page.getByRole('dialog', { name: 'New terminal' });
     await expect(dialog).toBeVisible();
     await dialog.getByLabel('Terminal name').fill('main');
+    await dialog.locator('.option').filter({ hasText: 'Automatic worktree' }).click();
+    await expect(dialog.locator('#wd-worktree-base')).toHaveValue('feature/g3-base');
+    await dialog.getByRole('button', { name: 'Preview worktree' }).click();
+    await expect(dialog.getByText(/Will create workdeck\/main at/)).toBeVisible();
+    await dialog.getByRole('button', { name: 'Confirm this plan' }).click();
     await dialog.getByRole('button', { name: 'Create terminal' }).click();
+    await expect.poll(() => spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: projectRootDir, encoding: 'utf8' }).stdout).toContain('branch refs/heads/workdeck/main');
+    expect(await (await import('node:fs/promises')).readFile(dirtyFile, 'utf8')).toBe('preserve me');
 
     // ---- The pane attaches to a real tmux session via the WS byte relay.
     await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 60_000 });

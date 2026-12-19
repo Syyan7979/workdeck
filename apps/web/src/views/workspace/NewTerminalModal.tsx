@@ -9,7 +9,7 @@
  * goes through the real 202-Operation path and then selects the new
  * terminal; no fabricated success, no double submit.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { CreateTerminalBody, Project, Terminal } from '@workdeck/shared';
 import { ApiError } from '../../api/client';
 import { fetchBranches, planWorktree, type WorktreePlan } from '../../api/client';
@@ -58,7 +58,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   const generatedBranch = `workdeck/${(name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal')}`;
   const branchValue = branchTouched ? branch : generatedBranch;
   const [branches, setBranches] = useState<{ref:string;label:string}[]>([]);
-  useState(() => { void fetchBranches(project.id).then((result) => { setBranches(result.branches); if (result.currentBranch) setBaseRef(result.currentBranch); }).catch(() => undefined); });
+  useEffect(() => { let active = true; void fetchBranches(project.id, branchSearch).then((result) => { if (active) { setBranches(result.branches); if (result.currentBranch) setBaseRef((old) => old || result.currentBranch || ''); } }).catch(() => undefined); return () => { active = false; }; }, [project.id, branchSearch]);
 
   function openBrowse(): void {
     setBrowseFolder(customPath.trim().length > 0 ? customPath.trim() : project.rootPath);
@@ -107,6 +107,12 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
     } catch (failure) {
       // Server-side validation/operation failure: keep the modal open with
       // the safe server message; the inputs survive for correction.
+      if (failure instanceof ApiError && ['PLAN_STALE', 'WORKTREE_PATH_CONFLICT'].includes(failure.code)) {
+        setPlan(null);
+        setConfirmedPlan(null);
+        setError('The worktree plan changed or is stale. Refresh the preview and confirm the updated plan.');
+        return;
+      }
       setError(
         failure instanceof ApiError ? failure.message : 'Terminal could not be created. Try again.',
       );
@@ -120,6 +126,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
         : !project.git.worktreeEnabled
           ? 'Unavailable: this repository does not support worktrees.'
         : project.git.head === null ? 'Unavailable: repository has no commit (unborn HEAD).' : '';
+  const autoAvailable = project.git.available && project.git.isRepo && project.git.worktreeEnabled && project.git.head !== null;
 
   return (
     <ModalShell
@@ -177,7 +184,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
           </div>
           <span className="radio" />
         </button>
-        {project.git.worktreeEnabled ? <button type="button" className={mode === 'auto' ? 'option chosen' : 'option'} onClick={() => setMode('auto')}>
+        {autoAvailable ? <button type="button" className={mode === 'auto' ? 'option chosen' : 'option'} onClick={() => setMode('auto')}>
           <Icon name="branch" />
           <div className="grow">
             <strong>Automatic worktree</strong>

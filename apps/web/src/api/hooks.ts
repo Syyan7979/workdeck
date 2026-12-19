@@ -39,6 +39,15 @@ import {
   listHosts,
   type SessionResponse,
 } from './client';
+import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree } from './client';
+
+export const useCreateHostConnection = () => useMutation({ mutationFn: createHostConnection });
+export const useAnswerHostChallenge = () => useMutation({ mutationFn: ({ id, challengeId, accepted, value }: { id:string; challengeId:string; accepted:boolean; value?:string }) => answerHostChallenge(id, challengeId, { accepted, ...(value === undefined ? {} : { value }) }) });
+export const useDeleteHostConnection = () => useMutation({ mutationFn: deleteHostConnection });
+export const useDraftDirectories = (id: string | null, path: string, enabled: boolean) => useQuery({ queryKey: ['host-draft', id, 'directories', path], queryFn: () => browseHostDraft(id as string, path), enabled: enabled && id !== null && path.length > 0 });
+export const useDraftProbe = (id: string | null, path: string, enabled: boolean) => useQuery({ queryKey: ['host-draft', id, 'probe', path], queryFn: () => probeHostDraft(id as string, path), enabled: enabled && id !== null && path.length > 0 });
+export const useGitBranches = (projectId: string, query: string) => useQuery({ queryKey: ['projects', projectId, 'branches', query], queryFn: () => fetchBranches(projectId, query) });
+export const useWorktreePlan = () => useMutation({ mutationFn: ({ projectId, body }: { projectId:string; body:{name:string;branch:string;baseRef?:string} }) => planWorktree(projectId, body) });
 
 // ---------------------------------------------------------------------------
 // Response shapes without a shared schema

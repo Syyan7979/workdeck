@@ -79,6 +79,8 @@ vi.mock('../../api/hooks', async () => {
     useHosts: () => ({ data: [], isPending: false, error: null }),
     useDirectories: () => ({ data: undefined, isPending: false, error: null }),
     useProbeDirectory: () => ({ data: undefined, isPending: false, error: null }),
+    useDraftDirectories: () => ({ data: undefined, isPending: false, error: null }),
+    useDraftProbe: () => ({ data: undefined, isPending: false, error: null }),
     useCreateProject: () => ({ isPending: false, mutate: () => {} }),
   };
 });

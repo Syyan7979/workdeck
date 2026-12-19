@@ -25,7 +25,22 @@ const wiz = vi.hoisted(() => ({
   createCalls: [] as Array<Record<string, unknown>>,
   openCalls: [] as string[],
   createSucceeds: true,
+  draft: null as Record<string, unknown> | null,
+  challengeAnswers: [] as Array<Record<string, unknown>>,
 }));
+
+vi.mock('../../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/client')>();
+  return {
+    ...actual,
+    createHostConnection: async () => wiz.draft,
+    answerHostChallenge: async (_id: string, challengeId: string, body: Record<string, unknown>) => {
+      wiz.challengeAnswers.push({ challengeId, ...body });
+      return { connectionId: 'draft-ssh', kind: 'ssh', state: 'ready', host: { id: 'remote-host' } };
+    },
+    deleteHostConnection: async () => undefined,
+  };
+});
 
 vi.mock('../../api/hooks', () => ({
   useHosts: () => ({ data: wiz.hosts, isPending: false, error: null }),
@@ -39,6 +54,8 @@ vi.mock('../../api/hooks', () => ({
     isPending: false,
     error: wiz.probeErrors[path] ?? null,
   }),
+  useDraftDirectories: () => ({ data: undefined, isPending: false, error: null }),
+  useDraftProbe: () => ({ data: undefined, isPending: false, error: null }),
   useCreateProject: () => ({
     isPending: false,
     mutate: (body: Record<string, unknown>, opts: { onSuccess?: (project: { id: string }) => void }) => {
@@ -166,7 +183,20 @@ beforeEach(() => {
   wiz.createCalls = [];
   wiz.openCalls = [];
   wiz.createSucceeds = true;
+  wiz.draft = { connectionId: 'draft-ssh', kind: 'ssh', state: 'challenges', challenges: [{ challengeId: 'challenge-fp', kind: 'host_key_fingerprint', fingerprint: 'SHA256:test-fingerprint' }] };
+  wiz.challengeAnswers = [];
   useUiStore.getState().resetWizard();
+});
+
+it('shows a host fingerprint, requires acceptance and keeps auth secrets out of the wizard store', async () => {
+  renderWizard();
+  await click(container?.querySelector('.options .option:nth-child(2)') ?? document.createElement('button'));
+  await setInputValue(container?.querySelector<HTMLInputElement>('#wd-ssh-host') ?? document.createElement('input'), 'ssh.example.test');
+  await click(primary());
+  expect(container?.textContent).toContain('SHA256:test-fingerprint');
+  expect(useUiStore.getState().wizard).not.toHaveProperty('secret');
+  await click([...container!.querySelectorAll('button')].find((button) => button.textContent?.includes('Accept fingerprint'))!);
+  expect(wiz.challengeAnswers).toEqual([{ challengeId: 'challenge-fp', accepted: true }]);
 });
 
 afterEach(async () => {
@@ -184,7 +214,7 @@ afterEach(async () => {
 
 // --- tests ----------------------------------------------------------------
 
-it('shows step 1 with the preselected local host and the disabled SSH reason', () => {
+it('shows local selected and exposes SSH connection configuration', () => {
   renderWizard();
 
   expect(container?.querySelector('.dialog')?.getAttribute('aria-label')).toBe('New session');
@@ -197,9 +227,8 @@ it('shows step 1 with the preselected local host and the disabled SSH reason', (
   expect(chosen?.textContent).toContain('Local machine');
   expect(chosen?.textContent).toContain('Run terminals on Local machine (devbox).');
 
-  const ssh = container?.querySelector('.option.unavailable');
-  expect(ssh?.getAttribute('aria-disabled')).toBe('true');
-  expect(ssh?.textContent).toContain('SSH hosts arrive in G3');
+  expect(container?.querySelector('.option.unavailable')).toBeNull();
+  expect(container?.textContent).toContain('Remote SSH');
 
   expect(primary().disabled).toBe(false);
   expect(primary().textContent).toBe('Continue');

@@ -28,6 +28,8 @@ const API_BASE = '/api/v1';
 export type HostChallenge = { challengeId: string; kind: 'host_key_fingerprint' | 'host_key_changed' | 'key_passphrase' | 'password'; fingerprint?: string; keyType?: string; prompt?: string };
 export type HostConnectionDraft = { connectionId: string; kind: 'local' | 'ssh'; state: 'ready' | 'challenges' | 'failed' | 'error'; challenges?: HostChallenge[]; host?: Host };
 export type WorktreePlan = { planId: string; expiresAt: string; action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string; existingBranch: boolean; warning?: string };
+export type DraftDirectoryListing = { canonicalPath: string; parentPath: string; homePath: string; entries: {name:string;path:string;isDirectory:boolean;accessible:boolean}[]; nextCursor?: string };
+export type DraftDirectoryProbe = { canonicalPath: string; accessible: boolean; git: { available:boolean; isRepo:boolean; currentBranch?:string|null; head?:string|null } };
 
 /** Typed API failure: safe server message, never raw stderr. */
 export class ApiError extends Error {
@@ -244,19 +246,19 @@ export async function createTerminal(
   return OperationSchema.parse(operation);
 }
 
-export function createHostConnection(body: { kind: 'local' | 'ssh'; hostname?: string; port?: number; username?: string; authKind: 'config' | 'key' | 'agent' | 'password'; credential?: string }): Promise<HostConnectionDraft> {
+export function createHostConnection(body: { kind: 'local' | 'ssh'; hostname?: string; port?: number; username?: string; authKind?: 'config' | 'key' | 'agent' | 'password' }): Promise<HostConnectionDraft> {
   return apiFetch('/host-connections', { method: 'POST', body });
 }
-export function answerHostChallenge(id: string, challengeId: string, body: { accepted?: boolean; response?: string }): Promise<HostConnectionDraft> {
+export function answerHostChallenge(id: string, challengeId: string, body: { accepted: boolean; value?: string }): Promise<HostConnectionDraft> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}/challenges/${encodeURIComponent(challengeId)}`, { method: 'POST', body });
 }
 export function deleteHostConnection(id: string): Promise<void> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
-export function browseHostDraft(id: string, path: string): Promise<unknown> {
+export function browseHostDraft(id: string, path: string): Promise<DraftDirectoryListing> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}/directories?path=${encodeURIComponent(path)}`);
 }
-export function probeHostDraft(id: string, path: string): Promise<unknown> {
+export function probeHostDraft(id: string, path: string): Promise<DraftDirectoryProbe> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}/probe-directory`, { method: 'POST', body: { path } });
 }
 export function planWorktree(projectId: string, body: { name: string; branch: string; baseRef?: string }): Promise<WorktreePlan> {

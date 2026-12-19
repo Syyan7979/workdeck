@@ -89,6 +89,15 @@ vi.mock('../../api/hooks', () => ({
   useDirectories: () => ({ data: api.state.directories ?? undefined }),
 }));
 
+vi.mock('../../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/client')>();
+  return {
+    ...actual,
+    fetchBranches: async () => ({ currentBranch: 'feature/current', head: 'abc123', branches: [{ ref: 'refs/heads/feature/current', label: 'feature/current', kind: 'local', commit: 'abc123' }], worktreeEnabled: true }),
+    planWorktree: async (_id: string, body: { branch: string }) => ({ planId: 'plan-1', expiresAt: '2099-01-01T00:00:00Z', action: 'create', canonicalPath: `/tmp/worktrees/${body.branch}`, branch: body.branch, baseCommit: 'abc123', existingBranch: false }),
+  };
+});
+
 vi.mock('../../terminal/TerminalPane', async () => {
   const { createElement, useEffect } = await import('react');
   const Stub = (props: {
@@ -608,7 +617,7 @@ describe('new terminal modal', () => {
     expect(dialog?.textContent).toContain('Local machine · ~/project');
   });
 
-  it('offers exactly three directory modes with honest disabled reasons', () => {
+  it('offers exactly three directory modes and enables worktrees when Git allows them', () => {
     renderWorkspace();
     openModal();
     const dialog = container?.querySelector('[role="dialog"]');
@@ -620,10 +629,8 @@ describe('new terminal modal', () => {
     ]);
     // Session directory is chosen by default.
     expect(options[0]?.className).toContain('chosen');
-    // Repo project: the worktree option explains the G3 absence.
-    expect(options[1]?.className).toContain('unavailable');
-    expect(options[1]?.getAttribute('aria-disabled')).toBe('true');
-    expect(options[1]?.textContent).toContain('Git worktree creation arrives in G3');
+    expect(options[1]?.className).not.toContain('unavailable');
+    expect((options[1] as HTMLButtonElement)?.disabled).toBe(false);
   });
 
   it('explains the no-repo reason when the session directory is not a Git repository', () => {
@@ -638,7 +645,7 @@ describe('new terminal modal', () => {
     );
   });
 
-  it('disables every launch runtime except the default shell with the G3 reason', () => {
+  it('offers launch runtimes and exposes custom command only when selected', () => {
     renderWorkspace();
     openModal();
     const grid = [...(container?.querySelectorAll('[role="dialog"] .runtime-grid button') ?? [])];
@@ -649,15 +656,10 @@ describe('new terminal modal', () => {
       'Custom command',
     ]);
     expect(grid[0]?.className).toContain('chosen');
-    for (const button of grid.slice(1)) {
-      expect((button as HTMLButtonElement).disabled).toBe(true);
-      expect(button.getAttribute('aria-label')).toContain('arrives in G3');
-    }
-    expect(container?.querySelector('[role="dialog"]')?.textContent).toContain(
-      'Claude Code, OpenCode and custom commands arrive in G3.',
-    );
-    // No command field is shown for the disabled custom runtime.
-    expect(container?.querySelector('[role="dialog"] input[placeholder="e.g. npm run dev"]')).toBeNull();
+    for (const button of grid.slice(1)) expect((button as HTMLButtonElement).disabled).toBe(false);
+    expect(container?.querySelector('[role="dialog"] #wd-custom-command')).toBeNull();
+    click(grid[3] ?? null);
+    expect(container?.querySelector('[role="dialog"] #wd-custom-command')).not.toBeNull();
   });
 
   it('validates a required name and an absolute custom path', () => {

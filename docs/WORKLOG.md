@@ -341,3 +341,53 @@ All checks passed with no repairs, 0 failed tests, and a clean working tree:
 
 - **G5 is COMPLETE** at `a4547b01b35e66272b4058bed2aaa014677310f5` (feature commits `30226cc`, `bcd79b4`, `eaa1c5c`; review-gap fix `a4547b0`). Main was at that commit ahead of origin; this record is the next commit and no push was performed.
 - **G6 — Deploy/reliability — is NOT STARTED** and is the active next gate; HTTPS/proxy/`Secure` cookie, backup/restore, auth audit, failure matrix and final visual sign-off remain G6. No G6 work was started.
+
+---
+
+## 2026-12-19 — G6: deploy/reliability (code ready — deployment acceptance paused)
+
+G6 code and assets are implemented and locally verified on main. **Deployment acceptance has not been executed**: the user intentionally paused the devbox deployment, so G6 is recorded as CODE READY / DEPLOYMENT ACCEPTANCE PAUSED, **not COMPLETE**, and nothing below claims a remote deployment, a failure-matrix run, or a final visual sign-off.
+
+**Commits (main, in order)**
+
+- `7610a60` — proxy/security hardening: `WORKDECK_TRUST_PROXY` scoped trust, `WORKDECK_COOKIE_SECURE`/public-origin `Secure` cookies on session/CSRF/logout, HTTPS-aware SSE same-origin, per-client rate-limit identity behind a trusted proxy, graceful SIGTERM/SIGINT shutdown via `registerGracefulShutdown(app)` bounded by `WORKDECK_SHUTDOWN_TIMEOUT_MS`, and secrets/terminal-bytes log tests.
+- `c847cec` — ops/backup/deploy assets: online SQLite backup via better-sqlite3 `.backup()`, checksum sidecar, restore with migrations/integrity/stale WAL+SHM cleanup/atomic replace, hardened non-root systemd system/user units and backup timer, Caddy tailnet sample, DEPLOYMENT/RECOVERY runbooks, scripts workspace and root `pnpm backup`/`restore`.
+- `713bf64` — artifact authorization/streaming/retention audit: route/CLI authorization, cross-project isolation, stale/foreign token rejection, path policy, probe→open/post-hash recheck, per-entry checked ZIP opens, exact-byte large streaming, timeout/abort, unreachable-remote honest errors, bounded registration-record retention only.
+- `657fcf3` — docs/deploy env fixes: accurate graceful-shutdown docs, exact `WORKDECK_TRUST_PROXY`, `WORKDECK_COOKIE_SECURE`, `WORKDECK_SHUTDOWN_TIMEOUT_MS` setup for tailnet HTTPS, preventing SSE 403 and non-Secure cookies; devbox acceptance remains pending.
+
+**Focused docs verification after `657fcf3`**
+
+- `node --test scripts/deploy-docs.test.mjs` — **9 pass** (DEPLOYMENT.md/RECOVERY.md env-value and runbook consistency).
+- Focused shutdown/proxy vitest — **19 pass**.
+- The full verification chain below was rerun after the docs fix, so the counts reflect final HEAD.
+
+**Final verification on main HEAD `657fcf3ff4188bbcd7f682650d65db695f00d36a` (all passed; working tree clean)**
+
+- `cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS` — **16/16 OK**.
+- `pnpm install --frozen-lockfile` — PASS.
+- `pnpm -r typecheck` — PASS.
+- `pnpm lint` — PASS.
+- `pnpm -r build` — PASS (web 275 modules; only the existing 829 kB chunk warning).
+- `pnpm test` — PASS, **583 passed, 0 failed**: shared **81**, database **16**, web **259**, server **208**, scripts **19**.
+- `pnpm test:e2e` — PASS, **4 tests** (36.6s).
+- `RUN_VISUAL=1 pnpm exec playwright test --config tests/visual/playwright.config.ts compare` — PASS, **2 tests** desktop+mobile (35.4s).
+
+**Devbox deployment status (honest)**
+
+- Devbox deployment is **intentionally paused by the user**. No remote devbox deployment, fresh-host systemd install, tailnet HTTPS browser acceptance, reboot/tmux-crash failure matrix, live stop→restore→start, or final user-approved visual signoff has been executed.
+- A local SSH key was generated for devbox access, but the remote key authorization was not completed; **no remote state was changed**.
+
+**Known remaining G6 acceptance items (not claimed as done)**
+
+- Private tailnet devbox deploy.
+- systemd unit on a real host.
+- TLS proxy/Serve with `WORKDECK_TRUST_PROXY` and `WORKDECK_COOKIE_SECURE`.
+- Real browser SSE/WSS/PWA acceptance over tailnet HTTPS.
+- Host reboot / tmux crash / network interruption / backend restart failure matrix.
+- Backup/restore drill on a live deployment.
+- Final user-approved visual comparison.
+- Any physical-device checks, if applicable.
+
+**Gate status**
+
+- **G6 is CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** at `657fcf3ff4188bbcd7f682650d65db695f00d36a` (commits `7610a60`, `c847cec`, `713bf64`, `657fcf3`): the code and deploy/backup assets are implemented and fully verified locally, but the gate's exit evidence — end-to-end acceptance on the devbox, the failure matrix, the recovery drill and the user-approved visual comparison — has not been run, so the gate is **not COMPLETE**. Main is ahead of origin; no push was performed.

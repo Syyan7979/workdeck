@@ -260,6 +260,7 @@ async function handleConnection(
     const args = remote
       ? sshTargetArgs(host, ['tmux', '-L', tmuxSocketName(record.projectId), '-f', '/dev/null', 'attach', '-t', tmuxSessionName(record.terminalId)], { dataDir: manager.dataDir, batch: true }).slice(1)
       : manager.attachArgs(record.projectId, record.terminalId);
+    if (remote) args.unshift('-tt');
     pty = spawn(remote ? 'ssh' : 'tmux', args, {
       name: 'xterm-256color',
       cols: record.cols,

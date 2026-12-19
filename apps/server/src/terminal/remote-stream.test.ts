@@ -1,0 +1,150 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { promisify } from 'node:util';
+import WebSocket from 'ws';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabase } from '@workdeck/database';
+import { startSshd, type SshdHarness } from '../ssh-harness/sshd.js';
+import { authHeaders, buildApp, cleanupTestDir, openSession, type AuthedSession, type TestApp } from '../ssh-harness/http.js';
+import { SESSION_SECRET } from '../ssh-harness/http.js';
+import { tmuxSessionName, tmuxSocketName } from './manager.js';
+
+const execFileAsync = promisify(execFile);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('real SSH terminal stream', () => {
+  let harness: SshdHarness;
+  let restore: () => void;
+  let test: TestApp;
+  let session: AuthedSession;
+  let hostId: string;
+  let projectId: string;
+  let terminalId: string;
+  const isolatedProject = `remote-isolated-${crypto.randomUUID()}`;
+  const isolatedSession = `wd-t-${crypto.randomUUID()}`;
+  let cwd: string;
+  let wsUrl: string;
+  let database: ReturnType<typeof createDatabase>;
+  const sockets: WebSocket[] = [];
+  let previousSecret: string | undefined;
+  let previousDbPath: string | undefined;
+
+  beforeAll(async () => {
+    harness = await startSshd({ authorize: ['plain'] });
+    restore = harness.activateClientConfig();
+    previousSecret = process.env['WORKDECK_SESSION_SECRET'];
+    process.env['WORKDECK_SESSION_SECRET'] = SESSION_SECRET;
+    test = await buildApp({ dataDir: harness.dataDir });
+    previousDbPath = process.env['WORKDECK_DB_PATH'];
+    process.env['WORKDECK_DB_PATH'] = test.dbPath;
+    session = await openSession(test.app);
+    const address = await test.app.listen({ host: '127.0.0.1', port: 0 });
+    wsUrl = `ws://127.0.0.1:${(test.app.server.address() as AddressInfo).port}/terminal-stream`;
+    const draft = await test.app.inject({
+      method: 'POST', url: '/api/v1/host-connections',
+      headers: authHeaders(session),
+      payload: { kind: 'ssh', hostname: harness.hostname, port: harness.port, username: harness.username, authKind: 'key' },
+    });
+    expect(draft.statusCode).toBe(200);
+    const d = draft.json() as { connectionId: string; challenges: Array<{ challengeId: string }> };
+    const accepted = await test.app.inject({
+      method: 'POST', url: `/api/v1/host-connections/${d.connectionId}/challenges/${d.challenges[0]!.challengeId}`,
+      headers: authHeaders(session), payload: { accepted: true },
+    });
+    expect(accepted.statusCode).toBe(200);
+    hostId = (accepted.json() as { host: { id: string } }).host.id;
+    cwd = fs.mkdtempSync('/tmp/opencode/wd-remote-attach-cwd-');
+    database = createDatabase(test.dbPath);
+    const now = new Date().toISOString();
+    projectId = 'remote-project-' + crypto.randomUUID();
+    terminalId = 'remote-terminal-' + crypto.randomUUID();
+    database.sqlite.prepare(`INSERT INTO projects
+      (id, host_id, name, root_path, tmux_namespace, created_at, updated_at)
+      VALUES (?, ?, 'remote', ?, ?, ?, ?)`).run(projectId, hostId, cwd, tmuxSocketName(projectId), now, now);
+    database.sqlite.prepare(`INSERT INTO terminals
+      (id, project_id, name, directory_mode, cwd, runtime, tmux_session_name, desired_state, lifecycle, created_at, updated_at)
+      VALUES (?, ?, 'remote terminal', 'root', ?, 'shell', ?, 'running', 'active', ?, ?)`)
+      .run(terminalId, projectId, cwd, tmuxSessionName(terminalId), now, now);
+    await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(isolatedProject)}' -f /dev/null new-session -d -s '${isolatedSession}' -c '${cwd}' /bin/sh`]);
+    void address;
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const socket of sockets) if (socket.readyState === WebSocket.OPEN) socket.close();
+    await sleep(250);
+    if (database) {
+      await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(projectId)}' -f /dev/null kill-session -t '${tmuxSessionName(terminalId)}'`]).catch(() => undefined);
+      await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(isolatedProject)}' -f /dev/null kill-session -t '${isolatedSession}'`]).catch(() => undefined);
+      database.sqlite.close();
+    }
+    await test.app.close();
+    restore();
+    if (previousSecret === undefined) delete process.env['WORKDECK_SESSION_SECRET'];
+    else process.env['WORKDECK_SESSION_SECRET'] = previousSecret;
+    if (previousDbPath === undefined) delete process.env['WORKDECK_DB_PATH'];
+    else process.env['WORKDECK_DB_PATH'] = previousDbPath;
+    await harness.stop();
+    cleanupTestDir(cwd);
+    cleanupTestDir(test.dir);
+  });
+
+  async function ticket(mode: 'write' | 'observe' = 'write', takeover = false): Promise<string> {
+    const response = await test.app.inject({
+      method: 'POST', url: `/api/v1/projects/${projectId}/terminals/${terminalId}/attach-ticket`,
+      headers: authHeaders(session), payload: { cols: 80, rows: 24, mode, takeover },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    return (response.json() as { ticket: string }).ticket;
+  }
+
+  async function connect(token: string, origin?: string, cookie = session.jar.header()) {
+    const socket = new WebSocket(wsUrl, { headers: cookie ? { cookie } : {}, ...(origin ? { origin } : {}) });
+    sockets.push(socket);
+    const frames: Array<Record<string, unknown>> = [];
+    const output: Buffer[] = [];
+    socket.on('message', (data: Buffer, binary: boolean) => binary ? output.push(Buffer.from(data)) : frames.push(JSON.parse(data.toString()) as Record<string, unknown>));
+    await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+    socket.send(JSON.stringify({ type: 'attach', ticket: token }));
+    const until = async (predicate: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 15_000;
+      while (!predicate()) { if (Date.now() > deadline) throw new Error(`timeout; frames=${JSON.stringify(frames)}`); await sleep(20); }
+    };
+    return { socket, frames, output, until };
+  }
+
+  it('trusts the real host key, relays over ssh PTY, resizes, retains and reattaches with writer takeover', async () => {
+    const trusted = harness.knownHosts();
+    expect(trusted).toContain(`[${harness.hostname}]:${harness.port}`);
+    const first = await connect(await ticket());
+    await first.until(() => first.frames.some((f) => f.type === 'ready'));
+    first.socket.send(Buffer.from('printf "remote-attach-echo\\n"\n'));
+    await first.until(() => Buffer.concat(first.output).includes(Buffer.from('remote-attach-echo')));
+    first.socket.send(JSON.stringify({ type: 'resize', cols: 103, rows: 31 }));
+    await first.until(async () => {
+      const { stdout } = await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(projectId)}' -f /dev/null display-message -p -t '${tmuxSessionName(terminalId)}' '#{window_width}x#{window_height}'`]);
+      return stdout.trim() === '103x31';
+    });
+    first.socket.close();
+    await new Promise<void>((resolve) => first.socket.once('close', () => resolve()));
+    const list = await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(projectId)}' -f /dev/null list-sessions -F '#{session_name}'`]);
+    expect(list.stdout.trim()).toBe(tmuxSessionName(terminalId));
+    const isolated = await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(isolatedProject)}' -f /dev/null list-sessions -F '#{session_name}'`]);
+    expect(isolated.stdout.trim()).toBe(isolatedSession);
+    const second = await connect(await ticket());
+    await second.until(() => second.frames.some((f) => f.type === 'ready'));
+    const takeover = await connect(await ticket('write', true));
+    await takeover.until(() => takeover.frames.some((f) => f.type === 'ready'));
+    await second.until(() => second.frames.some((f) => f.type === 'writer-revoked'));
+    second.socket.send(Buffer.from('printf "REVOKED-REMOTE\\n"\n'));
+    takeover.socket.send(Buffer.from('printf "takeover-remote\\n"\n'));
+    await takeover.until(() => Buffer.concat(takeover.output).includes(Buffer.from('takeover-remote')));
+    expect(Buffer.concat(takeover.output).includes(Buffer.from('REVOKED-REMOTE'))).toBe(false);
+    const unauth = await connect(await ticket(), undefined, '');
+    const code = await new Promise<number>((resolve) => unauth.socket.once('close', (n) => resolve(n)));
+    expect(code).toBe(1008);
+    const crossOrigin = await connect(await ticket(), 'http://evil.invalid');
+    expect(await new Promise<number>((resolve) => crossOrigin.socket.once('close', (n) => resolve(n)))).toBe(1008);
+  }, 90_000);
+});

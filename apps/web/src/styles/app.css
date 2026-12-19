@@ -145,3 +145,52 @@
   background: #fff;
   border-color: #fff;
 }
+
+/*
+ * G5 mobile keyboard and safe-area overrides (≤680px only; original.css is
+ * untouched and desktop keeps its existing 100dvh geometry). TerminalPane
+ * publishes --wd-viewport-height from visualViewport so the focused terminal
+ * shrinks above the virtual keyboard; the helper bar scrolls inside its own
+ * row instead of widening the page; bottom chrome and the artifact drawer's
+ * persistent footer honor the safe-area inset. The mobile artifact panel is
+ * already full-screen with an independently scrolling feed and flex:none
+ * footer; these only constrain min-widths so long paths cannot widen the page.
+ */
+@media (max-width: 680px) {
+  .layout {
+    height: var(--wd-viewport-height, 100dvh);
+    max-height: var(--wd-viewport-height, 100dvh);
+  }
+  .workspace.mobile-terminal {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .workspace.mobile-terminal .terminal-pane {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .kbd-bar {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .terminal-footer {
+    height: calc(25px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .artifact-panel,
+  .artifact-preview,
+  .artifact-tools,
+  .artifact-feed,
+  .artifact-row,
+  .artifact-foot {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .artifact-feed,
+  .artifact-preview {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+}

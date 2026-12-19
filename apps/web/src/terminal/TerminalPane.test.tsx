@@ -8,7 +8,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Terminal as TerminalModel } from '@workdeck/shared';
-import TerminalPane from './TerminalPane';
+import TerminalPane, { type TerminalInputHandle } from './TerminalPane';
 
 (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = true;
 
@@ -22,6 +22,7 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     written: Array<string | Uint8Array> = [];
     cleared = 0;
     disposed = false;
+    focused = 0;
     options: Record<string, unknown>;
     addons: FakeFitAddon[] = [];
     private readonly dataHandlers = new Set<(data: string) => void>();
@@ -45,6 +46,10 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     }
 
     open() {}
+
+    focus() {
+      this.focused += 1;
+    }
 
     loadAddon(addon: unknown) {
       const candidate = addon as Partial<FakeFitAddon> & { term?: FakeTerminal | null };
@@ -181,9 +186,86 @@ const terminalFixture = {
 } as const satisfies TerminalModel;
 
 let container: HTMLDivElement;
-let root: Root;
+let root: Root | null = null;
 let fetchMock: ReturnType<typeof vi.fn>;
 let ticketCounter = 0;
+
+const originalVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+const originalMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+
+interface FakeVisualViewport {
+  height: number;
+  width: number;
+  offsetTop: number;
+  offsetLeft: number;
+  scale: number;
+  addEventListener(type: string, listener: () => void): void;
+  removeEventListener(type: string, listener: () => void): void;
+  dispatch(type: string): void;
+  listenerCount(): number;
+}
+
+function makeVisualViewport(
+  overrides: Partial<Pick<FakeVisualViewport, 'height' | 'width' | 'offsetTop' | 'offsetLeft' | 'scale'>> = {},
+): FakeVisualViewport {
+  const listeners = new Map<string, Set<() => void>>();
+  return {
+    height: 844,
+    width: 390,
+    offsetTop: 0,
+    offsetLeft: 0,
+    scale: 1,
+    ...overrides,
+    addEventListener(type, listener) {
+      let set = listeners.get(type);
+      if (set === undefined) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    dispatch(type) {
+      for (const listener of [...(listeners.get(type) ?? [])]) {
+        listener();
+      }
+    },
+    listenerCount() {
+      let total = 0;
+      for (const set of listeners.values()) {
+        total += set.size;
+      }
+      return total;
+    },
+  };
+}
+
+function installVisualViewport(viewport: FakeVisualViewport): void {
+  Object.defineProperty(window, 'visualViewport', {
+    configurable: true,
+    writable: true,
+    value: viewport,
+  });
+}
+
+function setMobileMatchMedia(mobile: boolean): void {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: vi.fn((query: string) => ({
+      matches: mobile && query === '(max-width: 680px)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
 
 function currentTerm(): FakeTerminal {
   const term = FakeTerminalClass.instances.at(-1);
@@ -198,7 +280,7 @@ async function renderPane(): Promise<void> {
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(<TerminalPane projectId="p1" terminal={terminalFixture} />);
+    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} />);
   });
 }
 
@@ -243,7 +325,18 @@ afterEach(async () => {
   await act(async () => {
     root?.unmount();
   });
+  root = null;
   container?.remove();
+  if (originalVisualViewport === undefined) {
+    delete (window as unknown as Record<string, unknown>)['visualViewport'];
+  } else {
+    Object.defineProperty(window, 'visualViewport', originalVisualViewport);
+  }
+  if (originalMatchMedia === undefined) {
+    delete (window as unknown as Record<string, unknown>)['matchMedia'];
+  } else {
+    Object.defineProperty(window, 'matchMedia', originalMatchMedia);
+  }
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -414,12 +507,12 @@ it('does not blind-retry after a server error frame (policy failures are termina
 });
 
 it('exposes the imperative send path through inputHandle and clears it on dispose', async () => {
-  const handle: { current: { send: (data: string) => void } | null } = { current: null };
+  const handle: { current: TerminalInputHandle | null } = { current: null };
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(<TerminalPane projectId="p1" terminal={terminalFixture} inputHandle={handle} />);
+    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} inputHandle={handle} />);
   });
 
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
@@ -427,6 +520,7 @@ it('exposes the imperative send path through inputHandle and clears it on dispos
 
   // Attached writer: handle.send writes the same raw BINARY frame as onData.
   expect(handle.current).not.toBeNull();
+  expect(typeof handle.current?.focus).toBe('function');
   await act(async () => {
     handle.current?.send('ls\r');
   });
@@ -444,7 +538,100 @@ it('exposes the imperative send path through inputHandle and clears it on dispos
   expect(ws.binaryFrames.length).toBe(1);
 
   await act(async () => {
-    root.unmount();
+    root?.unmount();
   });
+  root = null;
   expect(handle.current).toBeNull();
+});
+
+it('refits, sends resize frames and publishes visualViewport height on keyboard/viewport changes, then cleans up', async () => {
+  const viewport = makeVisualViewport({ height: 844, width: 390 });
+  installVisualViewport(viewport);
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+
+  const term = currentTerm();
+  const fitAddon = term.addons[0];
+  if (fitAddon === undefined) {
+    throw new Error('FitAddon was not loaded');
+  }
+  expect(document.documentElement.style.getPropertyValue('--wd-viewport-height')).toBe('844px');
+
+  // Virtual keyboard opens: visualViewport shrinks, FitAddon recomputes.
+  fitAddon.fitCols = 52;
+  fitAddon.fitRows = 20;
+  viewport.height = 420;
+  await act(async () => {
+    viewport.dispatch('resize');
+  });
+  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 52, rows: 20 });
+  expect(document.documentElement.style.getPropertyValue('--wd-viewport-height')).toBe('420px');
+
+  // visualViewport scroll also refits and reports the new grid.
+  fitAddon.fitCols = 60;
+  fitAddon.fitRows = 18;
+  viewport.offsetTop = 100;
+  await act(async () => {
+    viewport.dispatch('scroll');
+  });
+  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 60, rows: 18 });
+  expect(viewport.listenerCount()).toBeGreaterThan(0);
+
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  expect(viewport.listenerCount()).toBe(0);
+  expect(document.documentElement.style.getPropertyValue('--wd-viewport-height')).toBe('');
+});
+
+it('auto-focuses the terminal input on mobile ready/visibility and exposes focus without sending input', async () => {
+  setMobileMatchMedia(true);
+  const handle: { current: TerminalInputHandle | null } = { current: null };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} inputHandle={handle} />);
+  });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+
+  const term = currentTerm();
+  expect(term.focused).toBeGreaterThanOrEqual(1);
+  const focusedAfterReady = term.focused;
+
+  // The pane starts display:none on mobile; becoming visible refocuses once.
+  const host = container.querySelector('.wd-term-host') as HTMLElement;
+  host.getBoundingClientRect = () =>
+    ({ width: 390, height: 600, top: 0, left: 0, right: 390, bottom: 600, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  const observer = FakeResizeObserverClass.instances.at(-1);
+  if (observer === undefined) {
+    throw new Error('no resize observer');
+  }
+  await act(async () => {
+    observer.trigger();
+  });
+  expect(term.focused).toBe(focusedAfterReady + 1);
+  await act(async () => {
+    observer.trigger();
+  });
+  expect(term.focused).toBe(focusedAfterReady + 1);
+
+  // Imperative focus restores the textarea without emitting terminal bytes.
+  const framesBefore = ws.binaryFrames.length;
+  await act(async () => {
+    handle.current?.focus();
+  });
+  expect(term.focused).toBe(focusedAfterReady + 2);
+  expect(ws.binaryFrames.length).toBe(framesBefore);
+});
+
+it('does not auto-focus or intercept desktop ready', async () => {
+  setMobileMatchMedia(false);
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  expect(currentTerm().focused).toBe(0);
 });

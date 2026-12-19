@@ -4,10 +4,15 @@
  * trigger in the header; the G1 TerminalPane for the selected terminal; the
  * mobile `.kbd-bar` (Esc/Tab/Ctrl/Alt/arrows/Paste) wired through the
  * pane's imperative send path; and the terminal-only footer (branch,
- * UTF-8, xterm, font-size selector). Keyboard/visualViewport handling
- * beyond these basics arrives in G5 — nothing here pretends to have it.
+ * UTF-8, xterm, font-size selector).
+ *
+ * G5 mobile input: Ctrl/Alt helper toggles arm the next helper key and
+ * combine with physical Ctrl/Alt state (tracked read-only from key events);
+ * helper taps prevent mouse focus loss and refocus xterm's textarea; Paste
+ * uses the Clipboard API with an honest native-paste fallback when it is
+ * unavailable or denied.
  */
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import type { Terminal } from '@workdeck/shared';
 import Icon from '../../components/Icon';
 import { showToast } from '../../components/toast';
@@ -35,6 +40,13 @@ const ARROW_LETTERS: Record<'↑' | '↓' | '←' | '→', string> = {
   '←': 'D',
 };
 
+interface ModifierState {
+  ctrl: boolean;
+  alt: boolean;
+}
+
+const NO_MODIFIERS: ModifierState = { ctrl: false, alt: false };
+
 export default function TerminalPaneSection({
   projectId,
   terminal,
@@ -43,54 +55,123 @@ export default function TerminalPaneSection({
   onFontMenu,
 }: TerminalPaneSectionProps) {
   const inputHandle = useRef<TerminalInputHandle | null>(null);
-  // Ctrl/Alt arm the NEXT helper key (arrows send the modified sequence);
-  // combining them with the physical keyboard arrives with G5 input work.
-  const [modifier, setModifier] = useState<'ctrl' | 'alt' | null>(null);
+  // Ctrl/Alt helper toggles arm the NEXT helper key for arrow sequences.
+  const [armed, setArmed] = useState<ModifierState>(NO_MODIFIERS);
+  // Physical keyboard modifiers are tracked read-only (capture-phase
+  // listeners without preventDefault) so they combine with helper taps and
+  // never interfere with xterm's own physical keyboard input.
+  const physical = useRef<ModifierState>(NO_MODIFIERS);
 
-  function sendKey(key: KbdKey): void {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      physical.current = {
+        ctrl: event.ctrlKey || event.key === 'Control',
+        alt: event.altKey || event.key === 'Alt',
+      };
+    };
+    const onKeyUp = (event: KeyboardEvent): void => {
+      physical.current = {
+        ctrl: event.key === 'Control' ? false : event.ctrlKey,
+        alt: event.key === 'Alt' ? false : event.altKey,
+      };
+    };
+    const onBlur = (): void => {
+      physical.current = NO_MODIFIERS;
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  function focusTerminal(): void {
+    const handle = inputHandle.current;
+    if (handle !== null) {
+      handle.focus?.();
+    }
+  }
+
+  function consumeArmed(): void {
+    if (armed.ctrl || armed.alt) {
+      setArmed(NO_MODIFIERS);
+    }
+  }
+
+  function toggleModifier(kind: 'ctrl' | 'alt'): void {
+    const label = kind === 'ctrl' ? 'Ctrl' : 'Alt';
+    const next = !armed[kind];
+    setArmed({ ...armed, [kind]: next });
+    showToast(next ? `${label} set for next key` : `${label} cleared`);
+  }
+
+  function sendKey(key: KbdKey, event: MouseEvent<HTMLButtonElement>): void {
+    // Helper taps keep (or restore) the terminal textarea focus; the
+    // button's mousedown is prevented so the virtual keyboard stays open.
+    focusTerminal();
     if (key === 'Ctrl' || key === 'Alt') {
-      const next = modifier === key.toLowerCase() ? null : (key.toLowerCase() as 'ctrl' | 'alt');
-      setModifier(next);
-      showToast(next === null ? `${key} cleared` : `${key} set for next key`);
+      toggleModifier(key === 'Ctrl' ? 'ctrl' : 'alt');
       return;
     }
+
     const handle = inputHandle.current;
     if (key === 'Paste') {
+      consumeArmed();
       const clipboard = navigator.clipboard;
-      if (clipboard !== undefined && clipboard !== null) {
+      if (clipboard !== undefined && clipboard !== null && typeof clipboard.readText === 'function') {
         clipboard
           .readText()
           .then((text) => {
             if (text.length > 0) {
-              handle?.send(text);
+              inputHandle.current?.send(text);
             }
+            focusTerminal();
           })
           .catch(() => {
             showToast("Use your keyboard's paste action.");
+            focusTerminal();
           });
       } else {
         showToast("Use your keyboard's paste action.");
+        focusTerminal();
       }
       return;
     }
+
     if (handle === null) {
+      consumeArmed();
       return;
     }
     if (key === 'Esc') {
       handle.send('\x1b');
+      consumeArmed();
       return;
     }
     if (key === 'Tab') {
       handle.send('\t');
+      consumeArmed();
       return;
     }
     const letter = ARROW_LETTERS[key];
     if (letter !== undefined) {
-      // CSI sequences: plain, ctrl-modified (5) and alt-modified (3).
-      handle.send(modifier === 'ctrl' ? `\x1b[1;5${letter}` : modifier === 'alt' ? `\x1b[1;3${letter}` : `\x1b[${letter}`);
-      if (modifier !== null) {
-        setModifier(null);
+      const ctrl = armed.ctrl || physical.current.ctrl || event.ctrlKey;
+      const alt = armed.alt || physical.current.alt || event.altKey;
+      // CSI sequences: plain (A), ctrl (1;5), alt (1;3), ctrl+alt (1;7).
+      let sequence: string;
+      if (ctrl && alt) {
+        sequence = `\x1b[1;7${letter}`;
+      } else if (ctrl) {
+        sequence = `\x1b[1;5${letter}`;
+      } else if (alt) {
+        sequence = `\x1b[1;3${letter}`;
+      } else {
+        sequence = `\x1b[${letter}`;
       }
+      handle.send(sequence);
+      consumeArmed();
     }
   }
 
@@ -120,11 +201,20 @@ export default function TerminalPaneSection({
       </div>
       <TerminalPane projectId={projectId} terminal={terminal} inputHandle={inputHandle} />
       <div className="kbd-bar" aria-label="Helper keys">
-        {KBD_KEYS.map((key) => (
-          <button key={key} type="button" onClick={() => sendKey(key)}>
-            {key}
-          </button>
-        ))}
+        {KBD_KEYS.map((key) => {
+          const modifierKey = key === 'Ctrl' ? 'ctrl' : key === 'Alt' ? 'alt' : null;
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={modifierKey === null ? undefined : armed[modifierKey]}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => sendKey(key, event)}
+            >
+              {key}
+            </button>
+          );
+        })}
       </div>
       <footer className="terminal-footer">
         <div className="row branch truncate">

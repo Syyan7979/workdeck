@@ -32,9 +32,23 @@ export interface TerminalPaneProps {
  * Handle exposed through `TerminalPaneProps.inputHandle` — see its doc
  * comment. `send` encodes UTF-8 and writes one BINARY frame of raw terminal
  * input bytes; it is a no-op until the socket is open and the pane is writer.
+ * `focus` (G5, additive) focuses xterm's input textarea so mobile helper keys
+ * can restore focus without touching the socket protocol.
  */
 export interface TerminalInputHandle {
   send(data: string): void;
+  focus(): void;
+}
+
+function isMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return window.matchMedia('(max-width: 680px)').matches;
+  } catch {
+    return false;
+  }
 }
 
 type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error';
@@ -99,6 +113,21 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
     let terminalFailed = false;
     let lastCols = term.cols;
     let lastRows = term.rows;
+    let wasVisible = false;
+    let viewportStyleApplied = false;
+    let previousViewportHeight = '';
+    const rootStyle = document.documentElement.style;
+
+    const focusTerminalInput = (): void => {
+      if (disposed) {
+        return;
+      }
+      try {
+        term.focus();
+      } catch {
+        // jsdom/older shells may not implement xterm focus; never fatal.
+      }
+    };
 
     const sendControl = (frame: WsClientFrame): void => {
       if (socket !== null && socket.readyState === WebSocket.OPEN) {
@@ -132,7 +161,7 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
       socket.send(encoder.encode(data));
     };
     if (inputHandle !== undefined) {
-      inputHandle.current = { send: sendInput };
+      inputHandle.current = { send: sendInput, focus: focusTerminalInput };
     }
 
     const dataSubscription = term.onData((data) => {
@@ -200,6 +229,9 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
                   // container may still be unsized; ResizeObserver refits
                 }
                 sendResize();
+                if (isMobileViewport()) {
+                  focusTerminalInput();
+                }
                 stopPing();
                 pingTimer = setInterval(() => sendControl({ type: 'ping' }), PING_INTERVAL_MS);
                 break;
@@ -254,13 +286,89 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
       }
     };
 
+    const nudgeFocusedInputIntoView = (): void => {
+      const viewport = window.visualViewport;
+      if (viewport === undefined || viewport === null) {
+        return;
+      }
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !host.contains(active)) {
+        return;
+      }
+      if (typeof active.getBoundingClientRect !== 'function') {
+        return;
+      }
+      const rect = active.getBoundingClientRect();
+      const visibleTop = viewport.offsetTop;
+      const visibleBottom = viewport.offsetTop + viewport.height;
+      if (rect.bottom > visibleBottom || rect.top < visibleTop) {
+        if (typeof active.scrollIntoView === 'function') {
+          try {
+            active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          } catch {
+            // Best-effort keyboard keep-above-input adjustment.
+          }
+        }
+      }
+    };
+
+    /**
+     * Mobile virtual keyboard / viewport changes: publish the visible
+     * visualViewport height for the ≤680px CSS override, refit xterm, send a
+     * resize control frame when the grid changed, and keep the focused input
+     * inside the visible viewport.
+     */
+    const applyViewport = (): void => {
+      if (disposed) {
+        return;
+      }
+      const viewport = window.visualViewport ?? null;
+      if (viewport !== null) {
+        if (!viewportStyleApplied) {
+          previousViewportHeight = rootStyle.getPropertyValue('--wd-viewport-height');
+          viewportStyleApplied = true;
+        }
+        rootStyle.setProperty('--wd-viewport-height', `${Math.max(0, Math.round(viewport.height))}px`);
+      }
+      try {
+        fit.fit();
+      } catch {
+        // Zero-sized until layout settles.
+      }
+      sendResize();
+      nudgeFocusedInputIntoView();
+    };
+
+    const onViewportChange = (): void => {
+      applyViewport();
+    };
+    const visualViewport = window.visualViewport ?? null;
+    visualViewport?.addEventListener('resize', onViewportChange);
+    visualViewport?.addEventListener('scroll', onViewportChange);
+    window.addEventListener('resize', onViewportChange);
+    if (visualViewport !== null) {
+      applyViewport();
+    }
+
     const observer = new ResizeObserver(() => {
+      if (disposed) {
+        return;
+      }
+      const rect = host.getBoundingClientRect();
+      const visible = rect.width > 0 && rect.height > 0;
+      const becameVisible = visible && !wasVisible;
+      wasVisible = visible;
       try {
         fit.fit();
       } catch {
         return;
       }
       sendResize();
+      // On mobile the pane is hidden until the list → terminal transition;
+      // focus the terminal input as soon as it actually becomes visible.
+      if (becameVisible && isMobileViewport()) {
+        focusTerminalInput();
+      }
     });
     observer.observe(host);
 
@@ -274,6 +382,16 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
       }
       if (inputHandle !== undefined && inputHandle.current?.send === sendInput) {
         inputHandle.current = null;
+      }
+      visualViewport?.removeEventListener('resize', onViewportChange);
+      visualViewport?.removeEventListener('scroll', onViewportChange);
+      window.removeEventListener('resize', onViewportChange);
+      if (viewportStyleApplied) {
+        if (previousViewportHeight === '') {
+          rootStyle.removeProperty('--wd-viewport-height');
+        } else {
+          rootStyle.setProperty('--wd-viewport-height', previousViewportHeight);
+        }
       }
       observer.disconnect();
       dataSubscription.dispose();

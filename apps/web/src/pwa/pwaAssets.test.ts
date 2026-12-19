@@ -1,0 +1,124 @@
+// @vitest-environment node
+/**
+ * PWA/mobile asset validation: the manifest is a real standalone web app
+ * manifest with existing valid PNG icons of the declared sizes, index.html
+ * wires manifest/theme/apple/icon metadata while keeping viewport-fit=cover,
+ * and app.css carries the ≤680px visualViewport/safe-area overrides without
+ * touching the sanctioned original.css copy.
+ */
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const publicDir = fileURLToPath(new URL('../../public/', import.meta.url));
+const webDir = fileURLToPath(new URL('../../', import.meta.url));
+
+interface ManifestIcon {
+  src: string;
+  sizes: string;
+  type: string;
+  purpose?: string;
+}
+
+interface Manifest {
+  name: string;
+  short_name: string;
+  start_url: string;
+  scope: string;
+  display: string;
+  background_color: string;
+  theme_color: string;
+  icons: ManifestIcon[];
+}
+
+function readPngSize(file: string): { width: number; height: number } {
+  const header = readFileSync(file).subarray(0, 24);
+  expect(header.subarray(0, 8).toString('hex'), `${file} must be a PNG`).toBe('89504e470d0a1a0a');
+  return { width: header.readUInt32BE(16), height: header.readUInt32BE(20) };
+}
+
+function resolvePublicAsset(src: string): string {
+  expect(src.startsWith('/')).toBe(true);
+  const relative = src.slice(1).split('/').map((part) => decodeURIComponent(part));
+  const resolved = path.resolve(publicDir, ...relative);
+  expect(resolved.startsWith(path.resolve(publicDir))).toBe(true);
+  return resolved;
+}
+
+describe('PWA manifest and icons', () => {
+  const manifestPath = path.join(publicDir, 'manifest.webmanifest');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Manifest;
+
+  it('declares a standalone installable app at / with the approved colors', () => {
+    expect(manifest.name).toBe('Workdeck');
+    expect(manifest.short_name).toBe('Workdeck');
+    expect(manifest.start_url).toBe('/');
+    expect(manifest.scope).toBe('/');
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.background_color).toBe('#111318');
+    expect(manifest.theme_color).toBe('#111318');
+  });
+
+  it('lists existing valid 192/512 PNG icons plus a maskable purpose icon', () => {
+    const icons = manifest.icons;
+    expect(Array.isArray(icons)).toBe(true);
+    const declared = icons.map((icon) => {
+      expect(icon.type).toBe('image/png');
+      const file = resolvePublicAsset(icon.src);
+      expect(existsSync(file), `${icon.src} must exist`).toBe(true);
+      expect(statSync(file).size).toBeGreaterThan(0);
+      const [declaredWidth, declaredHeight] = icon.sizes.split('x').map((part) => Number(part));
+      const png = readPngSize(file);
+      expect(png).toEqual({ width: declaredWidth, height: declaredHeight });
+      return icon;
+    });
+    expect(declared.some((icon) => icon.sizes === '192x192')).toBe(true);
+    expect(declared.some((icon) => icon.sizes === '512x512')).toBe(true);
+    expect(declared.some((icon) => (icon.purpose ?? '').split(/\s+/).includes('maskable'))).toBe(true);
+  });
+
+  it('provides the referenced apple-touch icon and /sw.js in public assets', () => {
+    const apple = path.join(publicDir, 'icons/apple-touch-icon.png');
+    expect(existsSync(apple)).toBe(true);
+    expect(readPngSize(apple)).toEqual({ width: 180, height: 180 });
+    const sw = path.join(publicDir, 'sw.js');
+    expect(existsSync(sw)).toBe(true);
+    expect(statSync(sw).size).toBeGreaterThan(0);
+  });
+});
+
+describe('index.html PWA metadata', () => {
+  const html = readFileSync(path.join(webDir, 'index.html'), 'utf8');
+
+  it('links the manifest, theme color, icons and apple metadata while keeping viewport-fit=cover', () => {
+    expect(html).toContain('<link rel="manifest" href="/manifest.webmanifest">');
+    expect(html).toContain('<meta name="theme-color" content="#111318">');
+    expect(html).toContain('viewport-fit=cover');
+    expect(html).toContain('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">');
+    expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes">');
+    expect(html).toContain('<meta name="apple-mobile-web-app-title" content="Workdeck">');
+    expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">');
+  });
+});
+
+describe('mobile keyboard/safe-area CSS overrides', () => {
+  const appCss = readFileSync(path.join(webDir, 'src/styles/app.css'), 'utf8');
+  const originalCss = readFileSync(path.join(webDir, 'src/styles/original.css'), 'utf8');
+
+  it('scopes viewport-height, safe-area and overflow hardening to the ≤680px breakpoint only', () => {
+    const mediaStart = appCss.indexOf('@media (max-width: 680px)');
+    expect(mediaStart).toBeGreaterThanOrEqual(0);
+    const mobileBlock = appCss.slice(mediaStart);
+    expect(mobileBlock).toContain('height: var(--wd-viewport-height, 100dvh)');
+    expect(mobileBlock).toContain('env(safe-area-inset-bottom)');
+    expect(mobileBlock).toContain('.workspace.mobile-terminal .terminal-pane');
+    expect(mobileBlock).toContain('.artifact-feed');
+    expect(mobileBlock).toContain('max-width: 100%');
+  });
+
+  it('leaves the sanctioned original.css copy free of G5 overrides', () => {
+    expect(originalCss).not.toContain('--wd-viewport-height');
+    expect(originalCss).not.toContain('overscroll-behavior');
+  });
+});

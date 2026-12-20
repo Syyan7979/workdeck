@@ -89,6 +89,57 @@ it('preserves the deep-link query in the login next redirect', async () => {
   );
 });
 
+it('does not redirect on a 429 session probe and surfaces a retryable error instead', async () => {
+  let probes = 0;
+  fetchMock.mockImplementation(async (url: string) => {
+    if (url === '/api/v1/auth/session') {
+      probes += 1;
+      if (probes === 1) {
+        return jsonResponse(429, {
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Rate limit exceeded; retry after 1 second.',
+            retryable: true,
+            requestId: 'req-429',
+          },
+        });
+      }
+      return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-1' });
+    }
+    return jsonResponse(404, {});
+  });
+
+  renderApp();
+  await settle();
+
+  expect(window.location.pathname).toBe('/');
+  expect(container?.querySelector('#wd-login-password')).toBeNull();
+  expect(container?.querySelector('[data-testid="wd-session-error"]')).not.toBeNull();
+
+  const retry = container?.querySelector<HTMLButtonElement>('[data-testid="wd-session-retry"]');
+  expect(retry).not.toBeNull();
+  await act(async () => {
+    retry?.click();
+  });
+  await settle();
+
+  expect(probes).toBe(2);
+  expect(container?.querySelector('[data-testid="wd-session-error"]')).toBeNull();
+  expect(container?.querySelector('.home-head h1')?.textContent).toBe('Sessions');
+});
+
+it('does not redirect on a network session-probe failure and keeps the protected path', async () => {
+  fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+
+  window.history.pushState({}, '', '/projects/p1');
+  renderApp();
+  await settle();
+
+  expect(window.location.pathname).toBe('/projects/p1');
+  expect(container?.querySelector('#wd-login-password')).toBeNull();
+  expect(container?.querySelector('[data-testid="wd-session-error"]')).not.toBeNull();
+});
+
 it('renders the G2 landing page for an authenticated visit to /', async () => {
   fetchMock.mockImplementation(async (url: string) => {
     if (url === '/api/v1/auth/session') {

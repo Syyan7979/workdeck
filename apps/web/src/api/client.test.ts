@@ -111,6 +111,107 @@ describe('apiFetch', () => {
     expect(unauthorized).not.toHaveBeenCalled();
   });
 
+  it('shares one in-flight session probe between concurrent callers', async () => {
+    let resolveResponse!: (response: Response) => void;
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveResponse = resolve;
+        }),
+    );
+
+    const first = api.fetchSession();
+    const second = api.fetchSession();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveResponse(jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-single' }));
+    const [firstSession, secondSession] = await Promise.all([first, second]);
+
+    expect(firstSession).toEqual({ userId: 'u1', csrfToken: 'csrf-single' });
+    expect(secondSession).toEqual(firstSession);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // The in-flight slot clears once settled so later probes run normally.
+    fetchMock.mockResolvedValue(jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-next' }));
+    await expect(api.fetchSession()).resolves.toEqual({
+      userId: 'u1',
+      csrfToken: 'csrf-next',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes the session once and retries a CSRF 403 mutation', async () => {
+    let sessionCalls = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/auth/session') {
+        sessionCalls += 1;
+        return jsonResponse(200, {
+          userId: 'u1',
+          csrfToken: sessionCalls === 1 ? 'csrf-stale' : 'csrf-fresh',
+        });
+      }
+      if (url === '/api/v1/projects' && init?.method === 'POST') {
+        const token = (init.headers as Record<string, string>)['x-csrf-token'];
+        if (token !== 'csrf-fresh') {
+          return jsonResponse(403, {
+            error: {
+              code: 'FORBIDDEN',
+              message: 'CSRF token missing or invalid.',
+              retryable: false,
+              requestId: 'req-csrf',
+            },
+          });
+        }
+        return jsonResponse(201, { ok: true });
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    await expect(
+      api.apiFetch<unknown>('/projects', { method: 'POST', body: { name: 'p' } }),
+    ).resolves.toEqual({ ok: true });
+
+    expect(sessionCalls).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const calls = fetchMock.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls[0]?.[0]).toBe('/api/v1/auth/session');
+    expect((calls[1]?.[1].headers as Record<string, string>)['x-csrf-token']).toBe('csrf-stale');
+    expect(calls[2]?.[0]).toBe('/api/v1/auth/session');
+    expect((calls[3]?.[1].headers as Record<string, string>)['x-csrf-token']).toBe('csrf-fresh');
+  });
+
+  it('does not loop when the retried mutation still fails with a CSRF 403', async () => {
+    let sessionCalls = 0;
+    let postCalls = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/auth/session') {
+        sessionCalls += 1;
+        return jsonResponse(200, { userId: 'u1', csrfToken: `csrf-${sessionCalls}` });
+      }
+      if (url === '/api/v1/projects' && init?.method === 'POST') {
+        postCalls += 1;
+        return jsonResponse(403, {
+          error: {
+            code: 'FORBIDDEN',
+            message: 'CSRF token missing or invalid.',
+            retryable: false,
+            requestId: 'req-csrf',
+          },
+        });
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    await expect(
+      api.apiFetch<unknown>('/projects', { method: 'POST', body: { name: 'p' } }),
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    expect(postCalls).toBe(2);
+    expect(sessionCalls).toBe(2);
+  });
+
   it('login stores the session CSRF token after a successful login', async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/v1/auth/login') {

@@ -120,36 +120,58 @@ async function toApiError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, code, message, { retryable, requestId, field });
 }
 
+function isCsrfFailure(error: ApiError): boolean {
+  return (
+    error.status === 403 &&
+    error.code === 'FORBIDDEN' &&
+    error.message.toLowerCase().includes('csrf')
+  );
+}
+
 /** Shared authenticated request path: credentials, JSON body and CSRF. */
 async function performApiRequest(path: string, options: ApiFetchOptions): Promise<Response> {
   const method = options.method ?? 'GET';
-  const headers: Record<string, string> = { ...options.headers };
-  if (options.body !== undefined) {
-    headers['content-type'] = 'application/json';
-  }
-  if (csrfToken !== null && method !== 'GET' && method !== 'HEAD') {
-    headers['x-csrf-token'] = csrfToken;
-  }
-
-  const response = await window.fetch(`${API_BASE}${path}`, {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body: options.body !== undefined ? JSON.stringify(options.body) : null,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
-
-  if (response.status === 401) {
-    csrfToken = null;
-    if (options.redirectOn401 !== false) {
-      unauthorizedHandler();
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  for (let attempt = 0; ; attempt += 1) {
+    const headers: Record<string, string> = { ...options.headers };
+    if (options.body !== undefined) {
+      headers['content-type'] = 'application/json';
     }
-    throw await toApiError(response);
+    if (csrfToken !== null && isMutation) {
+      headers['x-csrf-token'] = csrfToken;
+    }
+
+    const response = await window.fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: options.body !== undefined ? JSON.stringify(options.body) : null,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+
+    if (response.status === 401) {
+      csrfToken = null;
+      if (options.redirectOn401 !== false) {
+        unauthorizedHandler();
+      }
+      throw await toApiError(response);
+    }
+    if (!response.ok) {
+      const error = await toApiError(response);
+      if (attempt === 0 && isMutation && isCsrfFailure(error)) {
+        try {
+          const session = await fetchSession();
+          if (session !== null) {
+            continue;
+          }
+        } catch {
+          // Session refresh failed; surface the original CSRF error.
+        }
+      }
+      throw error;
+    }
+    return response;
   }
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
-  return response;
 }
 
 /**
@@ -298,12 +320,9 @@ export function refreshArtifacts(projectId: string, rootIds?: string[]): Promise
   }).then((operation) => OperationSchema.parse(operation));
 }
 
-/**
- * Probe the session (GET /auth/session). Returns null when unauthenticated —
- * without triggering the /login redirect, so route guards can navigate
- * themselves.
- */
-export async function fetchSession(): Promise<SessionResponse | null> {
+let sessionInFlight: Promise<SessionResponse | null> | null = null;
+
+async function requestSession(): Promise<SessionResponse | null> {
   try {
     const session = await apiFetch<SessionResponse>('/auth/session', { redirectOn401: false });
     csrfToken = session.csrfToken;
@@ -314,6 +333,25 @@ export async function fetchSession(): Promise<SessionResponse | null> {
     }
     throw error;
   }
+}
+
+/**
+ * Probe the session (GET /auth/session). Returns null when unauthenticated —
+ * without triggering the /login redirect, so route guards can navigate
+ * themselves. Concurrent callers share one in-flight request so they cannot
+ * race separate `_csrf` secrets/tokens.
+ */
+export function fetchSession(): Promise<SessionResponse | null> {
+  if (sessionInFlight !== null) {
+    return sessionInFlight;
+  }
+  const request = requestSession().finally(() => {
+    if (sessionInFlight === request) {
+      sessionInFlight = null;
+    }
+  });
+  sessionInFlight = request;
+  return request;
 }
 
 /** POST /auth/login with the single-user password; stores the CSRF token. */

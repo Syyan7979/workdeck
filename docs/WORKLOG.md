@@ -391,3 +391,28 @@ G6 code and assets are implemented and locally verified on main. **Deployment ac
 **Gate status**
 
 - **G6 is CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** at `657fcf3ff4188bbcd7f682650d65db695f00d36a` (commits `7610a60`, `c847cec`, `713bf64`, `657fcf3`): the code and deploy/backup assets are implemented and fully verified locally, but the gate's exit evidence — end-to-end acceptance on the devbox, the failure matrix, the recovery drill and the user-approved visual comparison — has not been run, so the gate is **not COMPLETE**. Main is ahead of origin; no push was performed.
+
+---
+
+## 2026-12-20 — runtime fix: workspace refetch storm and modal stability
+
+User reported terminal creation showing **“This project could not be loaded.”** and modals fidgeting/re-rendering.
+
+**Root cause**
+
+- `WorkspacePage` treated background project-refetch errors as fatal even when cached data existed.
+- Terminal creation/SSE triggered a redundant refetch storm.
+- `ModalShell` reattached listeners on every render; `ArtifactRootsDialog` could remount between list/preview branches; mobile viewport sizing was applied globally.
+
+**Fix — commit `75ae548` on main HEAD `75ae548b90d346ed5758a10887a574c954828a43` (clean, unpushed)**
+
+- `75ae548` — "Fix workspace refetch storm and modal stability": Workspace keeps cached project data on background refetch errors and shows the fatal page only when no data exists. Redundant query invalidations were removed/coalesced; terminal creation appends to cached project detail; activity SSE patches caches instead of refetching project detail/list; `AbortSignal` is plumbed on hot queries. `ModalShell` Escape listener was stabilized; `ArtifactsDrawer` root dialog is rendered once; mobile viewport sizing is scoped to the focused terminal layout.
+
+**Verification (all passed)**
+
+- Focused web tests: **136 passed**.
+- Full web suite: **24 files / 267 passed**.
+- Repo typecheck, lint, web build: PASS.
+- Full unit/integration chain at `75ae548`: **591 passed** — shared **81**, database **16**, web **267**, server **208**, scripts **19**; typecheck/lint/build PASS.
+- After the user stopped the live dev app, `pnpm test:e2e` — PASS, **4 tests** (39.5s); visual compare — PASS, **2 tests** desktop+mobile (38.4s).
+- No e2e/visual regressions.

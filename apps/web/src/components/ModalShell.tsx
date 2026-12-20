@@ -5,7 +5,7 @@
  * Escape and a click on the backdrop itself close the dialog; clicks inside
  * the dialog never do. Styling comes only from original.css.
  */
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import Icon from './Icon';
 
 export interface ModalShellProps {
@@ -23,17 +23,21 @@ export interface ModalShellProps {
 }
 
 export default function ModalShell({ title, wide = false, onClose, head, children, foot }: ModalShellProps) {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div

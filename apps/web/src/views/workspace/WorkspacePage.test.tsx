@@ -61,7 +61,9 @@ const api = vi.hoisted(() => {
     artifactTotalOverride: number | null;
     artifactPreview: unknown;
     activityReadError: unknown;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null };
+    detailIsError: boolean;
+    detailError: unknown;
+  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null, detailIsError: false, detailError: null };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -123,7 +125,8 @@ vi.mock('../../api/hooks', async () => {
   useProject: () => ({
     data: api.state.project === null ? undefined : { project: api.state.project, terminals: api.state.terminals },
     isLoading: api.state.project === null,
-    isError: false,
+    isError: api.state.detailIsError,
+    error: api.state.detailError,
   }),
   useUpdateProject: () => api.mutation('updateProject'),
   useCreateTerminal: () => ({
@@ -424,6 +427,8 @@ beforeEach(() => {
   api.state.artifactTotalOverride = null;
   api.state.artifactPreview = null;
   api.state.activityReadError = null;
+  api.state.detailIsError = false;
+  api.state.detailError = null;
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -583,6 +588,61 @@ describe('workspace topbar', () => {
     renderWorkspace();
     click(container?.querySelector('button[aria-label="All sessions"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+});
+
+// --- background refresh resilience -------------------------------------------
+
+describe('workspace background refetch resilience', () => {
+  it('keeps cached project data rendered when a background refetch errors', () => {
+    renderWorkspace();
+    expect(text('.project-name')).toBe('The Life Archives');
+    expect(container?.querySelector('.sidebar .terminal-card')).not.toBeNull();
+
+    api.state.detailIsError = true;
+    api.state.detailError = new ApiError(429, 'RATE_LIMITED', 'Too many requests.');
+    // Trigger a parent re-render as an SSE/invalidation update would.
+    act(() => {
+      useUiStore.getState().setActivityOpen(true);
+    });
+
+    expect(text('.project-name')).toBe('The Life Archives');
+    expect(container?.textContent).not.toContain('This project could not be loaded.');
+    expect(container?.querySelector('.sidebar .terminal-card')).not.toBeNull();
+  });
+
+  it('shows the fatal error page only when there is no cached project data', () => {
+    api.state.project = null;
+    api.state.detailIsError = true;
+    api.state.detailError = new ApiError(500, 'INTERNAL_ERROR', 'Server error.');
+    renderWorkspace();
+    expect(container?.querySelector('.activity-empty')?.textContent).toBe(
+      'This project could not be loaded.',
+    );
+  });
+
+  it('keeps an open modal and its input state mounted across background refetch errors', () => {
+    renderWorkspace();
+    click(
+      [...(container?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('New terminal'),
+      ),
+    );
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Keep this draft');
+
+    api.state.detailIsError = true;
+    api.state.detailError = new ApiError(429, 'RATE_LIMITED', 'Too many requests.');
+    act(() => {
+      useUiStore.getState().setActivityOpen(true);
+    });
+
+    const stillDialog = container?.querySelector('[role="dialog"]');
+    expect(stillDialog).toBe(dialog);
+    expect((stillDialog?.querySelector('#wd-new-terminal-name') as HTMLInputElement).value).toBe(
+      'Keep this draft',
+    );
   });
 });
 

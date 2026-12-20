@@ -313,14 +313,6 @@ export default function ArtifactsDrawer({
     }
   }
 
-  const rootsDialog = rootsOpen ? (
-    <ArtifactRootsDialog
-      projectId={projectId}
-      terminals={terminals}
-      onClose={() => setRootsOpen(false)}
-    />
-  ) : null;
-
   const head = (
     <div className="artifact-head">
       <div className="row space">
@@ -352,6 +344,8 @@ export default function ArtifactsDrawer({
       </div>
     </div>
   );
+
+  let panelContent: ReactNode;
 
   if (previewId !== null) {
     const previewArtifact = detailQuery.data ?? all.find((artifact) => artifact.id === previewId) ?? null;
@@ -429,10 +423,8 @@ export default function ArtifactsDrawer({
       }
     }
 
-    return (
+    panelContent = (
       <>
-        <aside className="artifact-panel" aria-label="Artifacts">
-        {head}
         <div className="artifact-preview">
           <div className="row">
             <button
@@ -481,12 +473,9 @@ export default function ArtifactsDrawer({
             </a>
           </div>
         ) : null}
-        </aside>
-        {rootsDialog}
       </>
     );
-  }
-
+  } else {
   let feedContent: ReactNode;
   if (artifactsQuery.isError) {
     feedContent = (
@@ -538,10 +527,8 @@ export default function ArtifactsDrawer({
     ));
   }
 
-  return (
+  panelContent = (
     <>
-    <aside className="artifact-panel" aria-label="Artifacts">
-      {head}
       <div className="artifact-tools">
         <div className="search">
           <Icon name="search" />
@@ -618,8 +605,23 @@ export default function ArtifactsDrawer({
           Download ZIP
         </button>
       </div>
-    </aside>
-    {rootsDialog}
+    </>
+  );
+  }
+
+  return (
+    <>
+      <aside className="artifact-panel" aria-label="Artifacts">
+        {head}
+        {panelContent}
+      </aside>
+      {rootsOpen ? (
+        <ArtifactRootsDialog
+          projectId={projectId}
+          terminals={terminals}
+          onClose={() => setRootsOpen(false)}
+        />
+      ) : null}
     </>
   );
 }

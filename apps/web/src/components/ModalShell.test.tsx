@@ -95,3 +95,29 @@ it('stops listening after unmount', async () => {
   });
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it('keeps the document keydown listener attached across parent re-renders', () => {
+  const addSpy = vi.spyOn(document, 'addEventListener');
+  const removeSpy = vi.spyOn(document, 'removeEventListener');
+  try {
+    const nextClose = vi.fn();
+    act(() => {
+      root?.render(
+        <ModalShell title="New session" onClose={nextClose}>
+          <p data-testid="wd-modal-body">Body content</p>
+        </ModalShell>,
+      );
+    });
+    // Neither the initial attach nor the re-render churns the keydown listener.
+    expect(addSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(0);
+    expect(removeSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(0);
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(nextClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  } finally {
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  }
+});

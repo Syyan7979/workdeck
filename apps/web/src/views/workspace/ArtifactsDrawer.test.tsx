@@ -176,7 +176,7 @@ function makeArtifact(overrides: Partial<ArtifactFixture> = {}): ArtifactFixture
     sizeBytes: 512,
     mime: 'text/markdown',
     source: 'registered',
-    registeredAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+    registeredAt: '2026-12-19T06:00:00.000Z',
     availability: 'available',
     ...overrides,
   };
@@ -1018,5 +1018,29 @@ describe('artifact root configuration dialog', () => {
       vars: { projectId: 'p1' },
     });
     expect(toastText()).toBe('Artifact discovery refresh finished');
+  });
+
+  it('keeps the roots dialog mounted with its local state when switching between list and preview', () => {
+    api.state.artifacts = [makeArtifact()];
+    api.state.previewData = { kind: 'text', text: '# Hi', truncated: false };
+    renderDrawer();
+    const dialog = openRootsDialog();
+    const pathInput = dialog.querySelector('#artifact-root-path');
+    type(pathInput, '/srv/in-progress');
+
+    // Switch the drawer from list to preview while the dialog is open.
+    click(container?.querySelector('.artifact-file'));
+    const previewDialog = container?.querySelector('[role="dialog"]');
+    expect(previewDialog).toBe(dialog);
+    expect((dialog.querySelector('#artifact-root-path') as HTMLInputElement).value).toBe(
+      '/srv/in-progress',
+    );
+
+    // And back to the list view.
+    click(container?.querySelector('.artifact-preview-close'));
+    expect(container?.querySelector('[role="dialog"]')).toBe(dialog);
+    expect((dialog.querySelector('#artifact-root-path') as HTMLInputElement).value).toBe(
+      '/srv/in-progress',
+    );
   });
 });

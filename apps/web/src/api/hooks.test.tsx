@@ -303,6 +303,168 @@ describe('queries', () => {
     });
   });
 
+  it('applies activity SSE events to caches without refetching project detail/list', async () => {
+    let detailFetches = 0;
+    let listFetches = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1') {
+        detailFetches += 1;
+        return jsonResponse(200, { project: projectFixture, terminals: [terminalFixture] });
+      }
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [projectFixture]);
+      }
+      if (url.startsWith('/api/v1/projects/p1/activity?')) {
+        return jsonResponse(200, { items: [], nextCursor: null, unreadCount: 0 });
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        const list = listeners.get(type) ?? [];
+        list.push(listener as (event: MessageEvent<string>) => void);
+        listeners.set(type, list);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return {
+        detail: hooks.useProject('p1'),
+        list: hooks.useProjects(),
+        all: hooks.useActivity('p1', false),
+        unread: hooks.useActivity('p1', true),
+      };
+    });
+    await until(() => {
+      expect(harness.read()?.detail.data?.project.unreadCount).toBe(0);
+      expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(0);
+      expect(harness.read()?.all.data?.items).toEqual([]);
+      expect(harness.read()?.unread.data?.items).toEqual([]);
+    });
+    expect(detailFetches).toBe(1);
+    expect(listFetches).toBe(1);
+
+    const dispatch = (type: string, event: Record<string, unknown>): void => {
+      const message = { type, data: JSON.stringify(event) } as MessageEvent<string>;
+      act(() => {
+        for (const listener of listeners.get(type) ?? []) {
+          listener(message);
+        }
+      });
+    };
+
+    const activity = {
+      id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: 'Needs attention', observedAt: '2026-12-19T07:10:00.000Z', readAt: null,
+    };
+    dispatch('activity.created', {
+      id: 'evt-created', type: 'activity.created', projectId: 'p1',
+      occurredAt: activity.observedAt, payload: activity,
+    });
+    await until(() => {
+      expect(harness.read()?.all.data?.items.map((item) => item.id)).toEqual(['a1']);
+      expect(harness.read()?.unread.data?.unreadCount).toBe(1);
+      expect(harness.read()?.detail.data?.project.unreadCount).toBe(1);
+      expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(1);
+    });
+
+    const readActivity = { ...activity, readAt: '2026-12-19T07:11:00.000Z' };
+    dispatch('activity.read', {
+      id: 'evt-read', type: 'activity.read', projectId: 'p1',
+      occurredAt: readActivity.readAt, payload: readActivity,
+    });
+    await until(() => {
+      expect(harness.read()?.all.data?.items[0]?.readAt).toBe(readActivity.readAt);
+      expect(harness.read()?.unread.data?.unreadCount).toBe(0);
+      expect(harness.read()?.detail.data?.project.unreadCount).toBe(0);
+      expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(0);
+    });
+    await settle(80);
+    expect(detailFetches).toBe(1);
+    expect(listFetches).toBe(1);
+  });
+
+  it('coalesces bursts of project.updated, terminal.updated and resync_required invalidations', async () => {
+    let detailFetches = 0;
+    let listFetches = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1') {
+        detailFetches += 1;
+        return jsonResponse(200, { project: projectFixture, terminals: [terminalFixture] });
+      }
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [projectFixture]);
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        const list = listeners.get(type) ?? [];
+        list.push(listener as (event: MessageEvent<string>) => void);
+        listeners.set(type, list);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return { detail: hooks.useProject('p1'), list: hooks.useProjects() };
+    });
+    await until(() => {
+      expect(harness.read()?.detail.data?.terminals).toHaveLength(1);
+      expect(harness.read()?.list.data).toHaveLength(1);
+    });
+    expect(detailFetches).toBe(1);
+    expect(listFetches).toBe(1);
+
+    const dispatch = (type: string, data: string): void => {
+      const message = { type, data } as MessageEvent<string>;
+      act(() => {
+        for (const listener of listeners.get(type) ?? []) {
+          listener(message);
+        }
+      });
+    };
+    dispatch(
+      'project.updated',
+      JSON.stringify({
+        id: 'evt-project', type: 'project.updated', projectId: 'p1',
+        occurredAt: '2026-12-19T07:20:00.000Z', payload: projectFixture,
+      }),
+    );
+    dispatch(
+      'terminal.updated',
+      JSON.stringify({
+        id: 'evt-terminal', type: 'terminal.updated', projectId: 'p1',
+        occurredAt: '2026-12-19T07:20:00.001Z', payload: terminalFixture,
+      }),
+    );
+    dispatch(
+      'terminal.updated',
+      JSON.stringify({
+        id: 'evt-terminal-2', type: 'terminal.updated', projectId: 'p1',
+        occurredAt: '2026-12-19T07:20:00.002Z', payload: terminalFixture,
+      }),
+    );
+    dispatch('resync_required', 'resync_required');
+
+    await until(() => {
+      expect(detailFetches).toBe(2);
+      expect(listFetches).toBe(2);
+    });
+    await settle(120);
+    expect(detailFetches).toBe(2);
+    expect(listFetches).toBe(2);
+  });
+
   it('plays the in-app sound only for new matching activity.created when sounds are enabled', async () => {
     const initialActivity = {
       id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
@@ -542,8 +704,9 @@ describe('project mutations', () => {
     await until(() => expect(listFetches).toBe(2));
   });
 
-  it('updates a project and refreshes list + detail caches', async () => {
+  it('updates a project and refreshes the list without broad project invalidation', async () => {
     let listFetches = 0;
+    let detailFetches = 0;
     let renamed = false;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/v1/projects') {
@@ -551,6 +714,7 @@ describe('project mutations', () => {
         return jsonResponse(200, [projectFixture]);
       }
       if (url === '/api/v1/projects/p1' && init?.method === 'GET') {
+        detailFetches += 1;
         const project = renamed ? { ...projectFixture, name: 'Renamed' } : projectFixture;
         return jsonResponse(200, { project, terminals: [] });
       }
@@ -559,15 +723,24 @@ describe('project mutations', () => {
         renamed = true;
         return jsonResponse(200, { ...projectFixture, name: 'Renamed' });
       }
+      if (url === '/api/v1/projects/p1/artifacts') {
+        return jsonResponse(200, artifactPage([]));
+      }
       return jsonResponse(404, {});
     });
 
     const harness = await renderHook(() => ({
       list: hooks.useProjects(),
       detail: hooks.useProject('p1'),
+      artifacts: hooks.useArtifacts('p1'),
       update: hooks.useUpdateProject(),
     }));
-    await until(() => expect(harness.read()?.detail.data?.project.name).toBe('The Life Archives'));
+    await until(() => {
+      expect(harness.read()?.detail.data?.project.name).toBe('The Life Archives');
+      expect(harness.read()?.artifacts.data?.items).toEqual([]);
+    });
+    const initialArtifactFetches = callsTo('/projects/p1/artifacts').length;
+    expect(detailFetches).toBe(1);
 
     await act(async () => {
       await harness
@@ -575,10 +748,63 @@ describe('project mutations', () => {
         ?.update.mutateAsync({ projectId: 'p1', body: { name: 'Renamed' } });
     });
 
-    // The detail cache now carries the renamed project...
+    // The detail cache carries the PATCH response without a broad refetch...
     await until(() => expect(harness.read()?.detail.data?.project.name).toBe('Renamed'));
-    // ...and the list was invalidated and refetched.
+    // ...and only the list was invalidated and refetched.
     await until(() => expect(listFetches).toBe(2));
+    await settle();
+    expect(detailFetches).toBe(1);
+    expect(callsTo('/projects/p1/artifacts').length).toBe(initialArtifactFetches);
+  });
+
+  it('opens a project into cache and only invalidates list summaries', async () => {
+    let listFetches = 0;
+    let detailFetches = 0;
+    let artifactFetches = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [projectFixture]);
+      }
+      if (url === '/api/v1/projects/p1' && init?.method === 'GET') {
+        detailFetches += 1;
+        return jsonResponse(200, { project: projectFixture, terminals: [] });
+      }
+      if (url === '/api/v1/projects/p1/open' && init?.method === 'POST') {
+        return jsonResponse(200, {
+          project: { ...projectFixture, lastOpenedAt: '2026-12-20T00:00:00.000Z' },
+          terminals: [terminalFixture],
+        });
+      }
+      if (url === '/api/v1/projects/p1/artifacts') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([]));
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      list: hooks.useProjects(),
+      detail: hooks.useProject('p1'),
+      artifacts: hooks.useArtifacts('p1'),
+      open: hooks.useOpenProject(),
+    }));
+    await until(() => {
+      expect(harness.read()?.detail.data?.terminals).toEqual([]);
+      expect(harness.read()?.artifacts.data?.items).toEqual([]);
+    });
+    expect(detailFetches).toBe(1);
+    expect(artifactFetches).toBe(1);
+
+    await act(async () => {
+      await harness.read()?.open.mutateAsync('p1');
+    });
+
+    await until(() => expect(harness.read()?.detail.data?.terminals).toHaveLength(1));
+    await until(() => expect(listFetches).toBe(2));
+    await settle();
+    expect(detailFetches).toBe(1);
+    expect(artifactFetches).toBe(1);
   });
 
   it('deletes with confirmedStop=true, polls the 202 and drops the cache', async () => {
@@ -613,7 +839,7 @@ describe('project mutations', () => {
 });
 
 describe('terminal mutations', () => {
-  it('creates a terminal via the 202 Operation and invalidates its project', async () => {
+  it('creates a terminal via the 202 Operation and appends it to cached detail without a duplicate refetch', async () => {
     let detailFetches = 0;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/v1/projects/p1' && init?.method === 'GET') {
@@ -647,7 +873,11 @@ describe('terminal mutations', () => {
     });
 
     expect(harness.read()?.create.data?.id).toBe('t1');
-    await until(() => expect(detailFetches).toBe(2));
+    await until(() => {
+      expect(harness.read()?.detail.data?.terminals.map((terminal) => terminal.id)).toEqual(['t1']);
+    });
+    await settle();
+    expect(detailFetches).toBe(1);
   });
 
   it('stops a terminal with {confirmed:true} and refreshes the project', async () => {

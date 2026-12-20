@@ -239,12 +239,16 @@ function artifactListPath(
 export async function fetchArtifacts(
   projectId: string,
   filters: ArtifactListFilters = {},
+  signal?: AbortSignal,
 ): Promise<ArtifactListPage> {
   const items: ArtifactItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   for (;;) {
-    const raw = await apiFetch<unknown>(artifactListPath(projectId, filters, cursor));
+    const raw = await apiFetch<unknown>(
+      artifactListPath(projectId, filters, cursor),
+      signal === undefined ? {} : { signal },
+    );
     const page = ArtifactListPageSchema.parse(raw);
     items.push(...page.items);
     if (page.nextCursor === null || page.nextCursor.length === 0) {
@@ -271,7 +275,7 @@ export function useArtifacts(
 ) {
   return useQuery({
     queryKey: artifactKeys.list(projectId ?? '', filters),
-    queryFn: () => fetchArtifacts(projectId as string, filters),
+    queryFn: ({ signal }) => fetchArtifacts(projectId as string, filters, signal),
     enabled: projectId !== null && enabled,
   });
 }
@@ -551,9 +555,14 @@ const ActivityPageSchema = z.object({
 export const activityKey = (projectId: string, unread: boolean) =>
   ['projects', projectId, 'activity', unread] as const;
 
-export async function fetchActivity(projectId: string, unread = false): Promise<ActivityPage> {
+export async function fetchActivity(
+  projectId: string,
+  unread = false,
+  signal?: AbortSignal,
+): Promise<ActivityPage> {
   const body = await apiFetch<unknown>(
     `/projects/${encodeURIComponent(projectId)}/activity?unread=${unread}&limit=50`,
+    signal === undefined ? {} : { signal },
   );
   return ActivityPageSchema.parse(body);
 }
@@ -561,7 +570,7 @@ export async function fetchActivity(projectId: string, unread = false): Promise<
 export function useActivity(projectId: string | null, unread: boolean) {
   return useQuery({
     queryKey: activityKey(projectId ?? '', unread),
-    queryFn: () => fetchActivity(projectId as string, unread),
+    queryFn: ({ signal }) => fetchActivity(projectId as string, unread, signal),
     enabled: projectId !== null,
   });
 }
@@ -616,10 +625,45 @@ export function useMarkAllActivityRead() {
 }
 
 /**
+ * Keep cached project unread counts in sync with activity SSE events without
+ * refetching full project detail/list payloads (which caused 429 storms).
+ */
+function updateCachedProjectUnreadCount(
+  queryClient: ReturnType<typeof useQueryClient>,
+  projectId: string,
+  update: (current: number) => number,
+): void {
+  queryClient.setQueryData<ProjectDetail>(projectKeys.detail(projectId), (previous) => {
+    if (previous === undefined) return previous;
+    const nextUnread = Math.max(0, update(previous.project.unreadCount));
+    if (nextUnread === previous.project.unreadCount) return previous;
+    return { ...previous, project: { ...previous.project, unreadCount: nextUnread } };
+  });
+  queryClient.setQueriesData<Project[]>({ queryKey: projectKeys.list() }, (previous) => {
+    if (previous === undefined) return previous;
+    let changed = false;
+    const next = previous.map((project) => {
+      if (project.id !== projectId) return project;
+      const nextUnread = Math.max(0, update(project.unreadCount));
+      if (nextUnread === project.unreadCount) return project;
+      changed = true;
+      return { ...project, unreadCount: nextUnread };
+    });
+    return changed ? next : previous;
+  });
+}
+
+/** Coalesce bursts of SSE-driven invalidations into one refetch per window. */
+const SSE_INVALIDATION_COALESCE_MS = 50;
+
+/**
  * Keep activity metadata live; EventSource uses same-origin cookies by default.
  * A new activity.created event plays the in-app sound only when the caller
  * passes the current `sounds` preference as enabled (foreground/audio checks
  * live in the sound helper). Initial history/resync never plays a sound.
+ * Activity events patch activity/unread caches directly instead of refetching
+ * the project detail and list; project/terminal/resync invalidations coalesce
+ * per project so a burst cannot fan out multiple refetches.
  */
 export function useActivityEvents(
   projectId: string | null,
@@ -633,14 +677,31 @@ export function useActivityEvents(
     installNotificationSoundUnlock();
     if (projectId === null || !enabled) return;
     const source = new EventSource('/api/v1/events', { withCredentials: true });
+    let projectInvalidationTimer: ReturnType<typeof setTimeout> | null = null;
+    let artifactInvalidationTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleProjectInvalidation = () => {
+      if (projectInvalidationTimer !== null) return;
+      projectInvalidationTimer = setTimeout(() => {
+        projectInvalidationTimer = null;
+        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
+      }, SSE_INVALIDATION_COALESCE_MS);
+    };
+    const scheduleArtifactInvalidation = () => {
+      if (artifactInvalidationTimer !== null) return;
+      artifactInvalidationTimer = setTimeout(() => {
+        artifactInvalidationTimer = null;
+        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+      }, SSE_INVALIDATION_COALESCE_MS);
+    };
     const handleMessage = (message: MessageEvent<string>) => {
       let raw: unknown;
       try { raw = JSON.parse(message.data) as unknown; } catch { raw = undefined; }
       if (message.type === 'resync_required' || message.data === 'resync_required' ||
         (typeof raw === 'object' && raw !== null && 'type' in raw && raw.type === 'resync_required')) {
         void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
-        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
-        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+        scheduleProjectInvalidation();
+        scheduleArtifactInvalidation();
         return;
       }
       const parsed = SseEventSchema.safeParse(raw);
@@ -651,15 +712,15 @@ export function useActivityEvents(
         parsed.data.type === 'artifact.availability' ||
         parsed.data.type === 'artifact.counts'
       ) {
-        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+        scheduleArtifactInvalidation();
         return;
       }
       if (parsed.data.type === 'project.updated' || parsed.data.type === 'terminal.updated') {
         // Two-device resume/sync: remote selection, name, unread counts or
         // terminal metadata/status changes refetch the authoritative project
-        // detail (Terminal[] included) and the project list summaries.
-        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
-        void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
+        // detail (Terminal[] included) and the project list summaries. Bursts
+        // of events coalesce into a single detail/list refetch.
+        scheduleProjectInvalidation();
         return;
       }
       if (parsed.data.type === 'activity.read') {
@@ -668,28 +729,37 @@ export function useActivityEvents(
           void queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'activity'] });
           return;
         }
+        const cachedAll = queryClient.getQueryData<ActivityPage>(activityKey(projectId, false));
+        const cachedUnread = queryClient.getQueryData<ActivityPage>(activityKey(projectId, true));
+        const knownItem =
+          cachedAll?.items.find((item) => item.id === readActivity.data.id) ??
+          cachedUnread?.items.find((item) => item.id === readActivity.data.id);
+        const wasUnread = knownItem?.readAt === null;
         for (const unreadOnly of [false, true]) {
           queryClient.setQueryData<ActivityPage>(activityKey(projectId, unreadOnly), (previous) => {
             if (previous === undefined) return previous;
-            const wasUnread = previous.items.some((item) => item.id === readActivity.data.id && item.readAt === null);
+            const itemWasUnread = previous.items.some((item) => item.id === readActivity.data.id && item.readAt === null);
             return {
               ...previous,
               items: previous.items.map((item) => item.id === readActivity.data.id ? readActivity.data : item)
                 .filter((item) => !unreadOnly || item.readAt === null),
-              unreadCount: Math.max(0, previous.unreadCount - (wasUnread ? 1 : 0)),
+              unreadCount: Math.max(0, previous.unreadCount - (itemWasUnread ? 1 : 0)),
             };
           });
         }
-        void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+        if (wasUnread) {
+          updateCachedProjectUnreadCount(queryClient, projectId, (current) => current - 1);
+        }
         return;
       }
       if (parsed.data.type !== 'activity.created') return;
       const activity = ActivitySchema.safeParse(parsed.data.payload);
       if (!activity.success || activity.data.projectId !== projectId) return;
       const allPage = queryClient.getQueryData<ActivityPage>(activityKey(projectId, false));
+      const unreadPage = queryClient.getQueryData<ActivityPage>(activityKey(projectId, true));
       const wasPresent =
-        allPage?.items.some((item) => item.id === activity.data.id) ??
-        false;
+        (allPage?.items.some((item) => item.id === activity.data.id) ?? false) ||
+        (unreadPage?.items.some((item) => item.id === activity.data.id) ?? false);
       for (const unreadOnly of [false, true]) {
         queryClient.setQueryData<ActivityPage>(activityKey(projectId, unreadOnly), (previous) => {
           if (previous === undefined) return previous;
@@ -704,14 +774,15 @@ export function useActivityEvents(
           };
         });
       }
+      if (activity.data.readAt === null && !wasPresent) {
+        updateCachedProjectUnreadCount(queryClient, projectId, (current) => current + 1);
+      }
       if (soundsRef.current && activity.data.readAt === null && !wasPresent) {
         void playNotificationSound();
       }
       if (activity.data.kind === 'artifacts_available') {
-        void queryClient.invalidateQueries({ queryKey: artifactKeys.project(projectId) });
+        scheduleArtifactInvalidation();
       }
-      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
-      void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     };
     source.onmessage = handleMessage;
     source.addEventListener('activity.created', (message) => handleMessage(message as MessageEvent<string>));
@@ -723,7 +794,11 @@ export function useActivityEvents(
     source.addEventListener('project.updated', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('terminal.updated', (message) => handleMessage(message as MessageEvent<string>));
     source.addEventListener('resync_required', (message) => handleMessage(message as MessageEvent<string>));
-    return () => source.close();
+    return () => {
+      if (projectInvalidationTimer !== null) clearTimeout(projectInvalidationTimer);
+      if (artifactInvalidationTimer !== null) clearTimeout(artifactInvalidationTimer);
+      source.close();
+    };
   }, [enabled, projectId, queryClient]);
 }
 
@@ -736,10 +811,12 @@ export function isVersionConflict(error: unknown): boolean {
 // Typed endpoint helpers (no behavior beyond the contract)
 // ---------------------------------------------------------------------------
 
-export function fetchProjects(query?: string): Promise<Project[]> {
+export function fetchProjects(query?: string, signal?: AbortSignal): Promise<Project[]> {
   const path =
     query !== undefined && query.length > 0 ? `/projects?q=${encodeURIComponent(query)}` : '/projects';
-  return apiFetch<unknown>(path).then((body) => ProjectSchema.array().parse(body));
+  return apiFetch<unknown>(path, signal === undefined ? {} : { signal }).then((body) =>
+    ProjectSchema.array().parse(body),
+  );
 }
 
 /**
@@ -881,14 +958,17 @@ export function useHosts() {
 }
 
 export function useProjects(query?: string) {
-  return useQuery({ queryKey: projectKeys.list(query), queryFn: () => fetchProjects(query) });
+  return useQuery({
+    queryKey: projectKeys.list(query),
+    queryFn: ({ signal }) => fetchProjects(query, signal),
+  });
 }
 
 /** GET /projects/:id → {project, terminals}; disabled until an id exists. */
 export function useProject(projectId: string | null) {
   return useQuery({
     queryKey: projectKeys.detail(projectId ?? ''),
-    queryFn: () => fetchProjectDetail(projectId as string),
+    queryFn: ({ signal }) => fetchProjectDetail(projectId as string, signal),
     enabled: projectId !== null,
   });
 }
@@ -934,7 +1014,8 @@ export function useOpenProject() {
     mutationFn: (projectId: string) => openProject(projectId),
     onSuccess: (detail: ProjectDetail) => {
       queryClient.setQueryData(projectKeys.detail(detail.project.id), detail);
-      void queryClient.invalidateQueries({ queryKey: projectKeys.all });
+      // Detail comes from the open response; refresh only list summaries.
+      void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     },
   });
 }
@@ -948,7 +1029,9 @@ export function useUpdateProject() {
       queryClient.setQueryData(projectKeys.detail(project.id), (previous: ProjectDetail | undefined) =>
         previous === undefined ? previous : { project, terminals: previous.terminals },
       );
-      void queryClient.invalidateQueries({ queryKey: projectKeys.all });
+      // The PATCH response already updated the detail cache; refresh only
+      // list summaries instead of invalidating every project-scoped query.
+      void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     },
   });
 }
@@ -982,7 +1065,17 @@ export function useCreateTerminal() {
       return extractTerminal(finished.result);
     },
     onSuccess: (terminal: Terminal) => {
-      void queryClient.invalidateQueries({ queryKey: projectKeys.detail(terminal.projectId) });
+      // Append the created terminal to cached detail immediately; the
+      // selection PATCH response and coalesced SSE events keep it current
+      // without a duplicate detail refetch from this mutation.
+      queryClient.setQueryData<ProjectDetail>(projectKeys.detail(terminal.projectId), (previous) => {
+        if (previous === undefined) return previous;
+        const exists = previous.terminals.some((candidate) => candidate.id === terminal.id);
+        const terminals = exists
+          ? previous.terminals.map((candidate) => (candidate.id === terminal.id ? terminal : candidate))
+          : [...previous.terminals, terminal];
+        return { ...previous, terminals };
+      });
       void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
     },
   });

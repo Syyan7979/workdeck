@@ -97,6 +97,8 @@ export interface ApiFetchOptions {
    * session probe and the login form itself).
    */
   redirectOn401?: boolean;
+  /** Lets TanStack Query cancel superseded refetches in flight. */
+  signal?: AbortSignal;
 }
 
 async function toApiError(response: Response): Promise<ApiError> {
@@ -134,6 +136,7 @@ async function performApiRequest(path: string, options: ApiFetchOptions): Promis
     headers,
     credentials: 'same-origin',
     body: options.body !== undefined ? JSON.stringify(options.body) : null,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
 
   if (response.status === 401) {
@@ -378,8 +381,12 @@ export function createProject(body: CreateProjectBody): Promise<Project> {
 }
 
 /** GET /projects/:id — "Project + Terminal[]". */
-export async function fetchProjectDetail(projectId: string): Promise<{ project: Project; terminals: Terminal[] }> {
-  const body = (await apiFetch<Record<string, unknown>>(`/projects/${projectId}`)) ?? {};
+export async function fetchProjectDetail(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<{ project: Project; terminals: Terminal[] }> {
+  const body =
+    (await apiFetch<Record<string, unknown>>(`/projects/${projectId}`, signal === undefined ? {} : { signal })) ?? {};
   const projectRaw = ('project' in body ? body['project'] : body) as Record<string, unknown>;
   const project = ProjectSchema.parse(projectRaw);
   const terminalsRaw = 'terminals' in body ? body['terminals'] : [];

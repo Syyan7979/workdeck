@@ -157,7 +157,14 @@
  * footer; these only constrain min-widths so long paths cannot widen the page.
  */
 @media (max-width: 680px) {
-  .layout {
+  /*
+   * Scope the visualViewport-driven height to the focused terminal
+   * workspace: keyboard resize events previously resized every .layout
+   * (including modal/landing chrome behind dialogs), causing mobile
+   * jitter. The G5 keyboard path still applies because it adds
+   * .mobile-terminal to .workspace while a terminal is focused.
+   */
+  .layout:has(.workspace.mobile-terminal) {
     height: var(--wd-viewport-height, 100dvh);
     max-height: var(--wd-viewport-height, 100dvh);
   }

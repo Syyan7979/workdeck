@@ -128,6 +128,20 @@ export default function WorkspacePage() {
   }, []);
 
   const hasProjectData = detail.data !== undefined;
+  const reportedBackgroundError = useRef<unknown>(null);
+  useEffect(() => {
+    if (hasProjectData && detail.isError) {
+      const marker = detail.error ?? 'background-refetch-error';
+      if (reportedBackgroundError.current !== marker) {
+        reportedBackgroundError.current = marker;
+        showToast('Could not refresh this project. Showing the last loaded state.');
+      }
+      return;
+    }
+    if (!detail.isError) {
+      reportedBackgroundError.current = null;
+    }
+  }, [hasProjectData, detail.isError, detail.error]);
   useEffect(() => {
     if (projectId === null || !hasProjectData || detail.data === undefined) {
       return;
@@ -237,16 +251,16 @@ export default function WorkspacePage() {
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [rename, setRename] = useState<RenameState | null>(null);
 
-  if (detail.isError) {
-    return (
-      <div className="layout">
-        <main className="workspace">
-          <div className="activity-empty">This project could not be loaded.</div>
-        </main>
-      </div>
-    );
-  }
   if (detail.data === undefined) {
+    if (detail.isError) {
+      return (
+        <div className="layout">
+          <main className="workspace">
+            <div className="activity-empty">This project could not be loaded.</div>
+          </main>
+        </div>
+      );
+    }
     return (
       <div className="layout">
         <main className="workspace">

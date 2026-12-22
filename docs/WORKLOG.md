@@ -416,3 +416,61 @@ User reported terminal creation showing **“This project could not be loaded.�
 - Full unit/integration chain at `75ae548`: **591 passed** — shared **81**, database **16**, web **267**, server **208**, scripts **19**; typecheck/lint/build PASS.
 - After the user stopped the live dev app, `pnpm test:e2e` — PASS, **4 tests** (39.5s); visual compare — PASS, **2 tests** desktop+mobile (38.4s).
 - No e2e/visual regressions.
+
+---
+
+## 2026-12-20 — runtime fix: login CSRF dead-end
+
+User reported persistent **“CSRF token missing or invalid.”** after page refresh / clearing site data.
+
+**Root cause**
+
+- `/login` did not probe an existing valid session; submitting login with a valid `wd_session` cookie but a null in-memory CSRF token triggered a CSRF 403.
+- The session probe also treated any non-401 error as anonymous, and concurrent `/auth/session` calls could race the `_csrf` cookie/token.
+
+**Fix — commit `7c744889d63fb444fe959f9c13a38b9a76b4597f` (`7c74488`, already pushed at origin/main)**
+
+- `7c74488` — "Fix login CSRF dead-end from transient session probe failures": `LoginView` probes the session on mount (valid session navigates to safe `next`/home; anonymous shows the form; transient errors show a retryable state); `useSessionProbe` treats only 401 as anonymous and surfaces 429/network errors; `fetchSession()` is single-flight; `performApiRequest` refreshes the session once and retries a CSRF-403 mutation without looping; server CSRF enforcement is unchanged.
+
+**Verification (all passed)**
+
+- Focused web tests: **3 files / 30 tests**.
+- Full web suite: **24 files / 274 passed**.
+- Typecheck, lint, build: PASS.
+- Focused review passed.
+
+---
+
+## 2026-12-22 — runtime feature: explicit SSH host reconnect
+
+Explicit reconnect for an existing persisted SSH host, with authenticated/CSRF `POST /api/v1/hosts/:id/reconnect`. Commits `6d8b451` (backend) and `eda4a6d` (web); integration apply `7c74488..eda4a6d`: **2 commits**, **19 files changed**, **+2575/-28**.
+
+**Backend — commit `6d8b451` (`6d8b451`, "Add explicit SSH host reconnect backend")**
+
+- Authenticated/CSRF `POST /api/v1/hosts/:id/reconnect` returns the existing `HostConnectionDraft` shape; the draft is bound to the authenticated user and the exact persisted SSH host row, and uses the stored host identity.
+- Keyscan runs before connect; strict managed `known_hosts` only, no auto-trust. A matching trusted key skips the trust challenge; a missing/changed key requires explicit `host_key_fingerprint`/`host_key_changed` acceptance; rejection leaves the row and trust unchanged.
+- Accepting updates managed trust and the exact row in place, preserving id, label, project refs and `credential_ref = NULL`; existing ephemeral password/passphrase/key challenge/retry/cancel/expiry/one-use semantics are reused and secrets remain in memory only.
+- `HostStatusCache.invalidate(hostId)` with an in-flight generation guard on start/trust/finalize/failure.
+- Real-sshd reconnect tests cover status, row, trust, secrets, user binding, replay/expiry, CSRF/auth, and reattaching the existing remote tmux terminal after key/control loss.
+
+**Web — commit `eda4a6d91b3998f728e65e065a92c64c054a7828` (`eda4a6d`, "Implement SSH host reconnect web flow")**
+
+- `reconnectHost` client plus `useReconnectHost` and targeted invalidation (hosts and project detail/list; no refetch storm).
+- New `HostReconnectDialog` with an explicit Reconnect action, challenge fingerprint and changed-key accept/reject, password/passphrase prompt/validation, local-only secrets cleared, failure retry, best-effort draft cleanup on cancel/close, and ready callback/close.
+- SSH-only topbar reconnect button when disconnected, SSH-only terminal menu item, and an error alert “Reconnect SSH host” button without auto-retry on auth frames; a reconnect epoch remounts `TerminalPane` for a fresh attach ticket/`ensureRemoteSession` to the same remote tmux.
+- Preserves the recent `75ae548`/`7c74488` resilience fixes and mobile/desktop behavior.
+
+**Verification (all passed)**
+
+- Backend focused: drafts **5**, host-connections **20**, remote-stream **3**.
+- Full server suite: **25 files / 217 passed**.
+- Web focused: **6 files / 150**; full web suite: **25 files / 299 passed**.
+- Typecheck, lint, build: PASS.
+- Combined helper verification: **PASS** (150s; install/typecheck/lint/build/unit/e2e/visual; 4 e2e and desktop/mobile visual compare reported aggregate pass).
+- Combined final review found no gaps. No design reference or `original.css` changes.
+
+**Limitations and honest notes**
+
+- Reconnect tests use a real local sshd harness; a physical external remote host/public deployment remains untested.
+- Remote CLI Node requirement and other prior limitations remain as before.
+- G6 devbox deployment/failure matrix remains intentionally paused.

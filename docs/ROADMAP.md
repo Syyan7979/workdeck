@@ -94,3 +94,13 @@ user and has not been run, so G6 is not COMPLETE. The gate table remains the
 authoritative acceptance contract; no untested capability is claimed. Real external
 push-service delivery and OS/browser notification display remain unverified and are
 named as limitations in docs/WORKLOG.md.
+
+**Post-G6 runtime fixes (appended to the record; G6 status unchanged)**
+
+- `75ae548` — workspace refetch storm and modal stability fix (recorded in `f1c9e9b`).
+- `7c74488` — login CSRF dead-end from transient session probe failures.
+- `6d8b451`/`eda4a6d` — explicit SSH host reconnect backend and web flow.
+
+These are runtime fixes/features on top of the G6 code-ready baseline. G6 remains
+**CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** (not COMPLETE), and all paused
+deployment/failure-matrix items above are unchanged.

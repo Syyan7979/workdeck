@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabase } from '@workdeck/database';
 import {
   authHeaders,
   buildApp,
@@ -132,6 +133,81 @@ describe('G3 draft host-connections without ssh', () => {
       });
       expect(response.statusCode).toBe(404);
       expect((response.json() as { error: { code: string } }).error.code).toBe('VALIDATION_ERROR');
+    }
+  });
+
+
+  it('protects reconnect with auth/CSRF and rejects missing, local or invalid targets safely', async () => {
+    const hostsResponse = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(hostsResponse.statusCode).toBe(200);
+    const local = (hostsResponse.json() as Array<{ id: string; kind: string }>).find(
+      (host) => host.kind === 'local',
+    );
+    expect(local).toBeDefined();
+    const localId = local!.id;
+
+    // 401 without a session.
+    const unauth = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${localId}/reconnect`,
+      headers: {},
+    });
+    expect(unauth.statusCode).toBe(401);
+    expect((unauth.json() as { error: { code: string } }).error.code).toBe('AUTH_REQUIRED');
+
+    // 403 without the CSRF header.
+    const noCsrf = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${localId}/reconnect`,
+      headers: authHeaders(session, { csrf: false }),
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    expect((noCsrf.json() as { error: { code: string } }).error.code).toBe('FORBIDDEN');
+
+    // Missing host id.
+    const missing = await test.app.inject({
+      method: 'POST',
+      url: '/api/v1/hosts/00000000-0000-0000-0000-000000000000/reconnect',
+      headers: authHeaders(session),
+    });
+    expect(missing.statusCode).toBe(404);
+    expect((missing.json() as { error: { code: string } }).error.code).toBe('VALIDATION_ERROR');
+
+    // Existing non-ssh (local) host is not reconnectable.
+    const nonSsh = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${localId}/reconnect`,
+      headers: authHeaders(session),
+    });
+    expect(nonSsh.statusCode).toBe(404);
+    expect((nonSsh.json() as { error: { code: string } }).error.code).toBe('VALIDATION_ERROR');
+
+    // Existing ssh row with invalid stored identity/auth kind is rejected safely.
+    const database = createDatabase(test.dbPath);
+    try {
+      const now = new Date().toISOString();
+      const badId = 'bad-ssh-host-' + crypto.randomUUID();
+      database.sqlite
+        .prepare(
+          `INSERT INTO hosts
+             (id, kind, label, hostname, port, username, auth_kind, credential_ref,
+              trusted_host_key_ref, created_at, updated_at)
+           VALUES (?, 'ssh', 'bad', ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        )
+        .run(badId, 'host with spaces', 22, 'user', 'not-a-kind', now, now);
+      const invalid = await test.app.inject({
+        method: 'POST',
+        url: `/api/v1/hosts/${badId}/reconnect`,
+        headers: authHeaders(session),
+      });
+      expect(invalid.statusCode).toBe(404);
+      expect((invalid.json() as { error: { code: string } }).error.code).toBe('VALIDATION_ERROR');
+    } finally {
+      database.sqlite.close();
     }
   });
 

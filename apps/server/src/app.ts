@@ -147,6 +147,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const hostDrafts = new HostConnectionStore({
     ...database,
     dataDir,
+    hostStatus,
     ...(options.draftTtlMs !== undefined ? { ttlMs: options.draftTtlMs } : {}),
   });
   app.addHook('onClose', async () => {
@@ -185,7 +186,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   });
   manager.setArtifactRegistration(app.artifactRegistration, app.artifactRegistry);
   await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
-  await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, dataDir });
+  await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(terminalsPlugin, { ...database, manager });
   await app.register(operationsPlugin, database);

@@ -29,7 +29,8 @@
  * is the credential source for key/agent/config — trusted_host_key_ref =
  * the accepted fingerprint string) and the draft turns ready.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import { and, eq } from 'drizzle-orm';
 import type { Host } from '@workdeck/shared';
@@ -38,14 +39,16 @@ import { hosts as hostsTable, type Host as HostRow } from '@workdeck/database';
 import { AppError } from '../errors.js';
 import { toHostDTO } from '../serialize.js';
 import type { ServerDatabase } from '../db.js';
-import { toSshHostDTO } from './status.js';
+import { toSshHostDTO, type HostStatusCache } from './status.js';
 import {
   appendKnownHosts,
   hasKnownHostEntry,
+  hostPatternFor,
   removeKnownHostsFor,
 } from './known-hosts.js';
 import {
   classifySshFailure,
+  knownHostsPath,
   runTarget,
   SSH_HOSTNAME_PATTERN,
   SSH_USERNAME_PATTERN,
@@ -105,6 +108,8 @@ interface DraftRecord {
   interactive: InteractiveSshHandle | undefined;
   /** Ephemeral auth response (memory only, never logged or persisted). */
   secret: string | undefined;
+  /** Existing persisted ssh host row this draft reconnects (never duplicated). */
+  reconnectHostId: string | undefined;
 }
 
 export interface CreateDraftInput {
@@ -122,6 +127,8 @@ export interface AnswerChallengeInput {
 
 export interface HostConnectionStoreOptions extends ServerDatabase {
   dataDir: string;
+  /** Live per-host status cache invalidated across reconnect lifecycle. */
+  hostStatus?: HostStatusCache;
   /** Draft lifetime; default ~10 minutes. */
   ttlMs?: number;
 }
@@ -141,6 +148,47 @@ function notFound(): AppError {
   });
 }
 
+function reconnectHostNotFound(): AppError {
+  return new AppError(ERROR_CODES.VALIDATION_ERROR, 'SSH host not found.', {
+    status: 404,
+    field: 'hostId',
+  });
+}
+
+function keyFingerprintOf(keyType: string, blob: string): string {
+  void keyType;
+  const digest = createHash('sha256').update(Buffer.from(blob, 'base64')).digest('base64');
+  return `SHA256:${digest.replace(/=+$/, '')}`;
+}
+
+/** Managed known_hosts entries for one (hostname, port) target identity. */
+function managedKnownHostsFor(
+  dataDir: string,
+  hostname: string,
+  port: number,
+): { any: boolean; matches: (fingerprint: string) => boolean } {
+  const pattern = hostPatternFor(hostname, port);
+  let any = false;
+  const fingerprints = new Set<string>();
+  let contents: string;
+  try {
+    contents = fs.readFileSync(knownHostsPath(dataDir), 'utf8');
+  } catch {
+    return { any: false, matches: () => false };
+  }
+  for (const rawLine of contents.split('\n')) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const fields = line.split(/\s+/);
+    if (fields.length < 3) continue;
+    const [patterns, keyType, blob] = fields as [string, string, string];
+    if (!patterns.split(',').includes(pattern)) continue;
+    any = true;
+    fingerprints.add(keyFingerprintOf(keyType, blob));
+  }
+  return { any, matches: (fingerprint) => fingerprints.has(fingerprint) };
+}
+
 function sshTargetOf(draft: DraftRecord): TargetHost {
   return {
     kind: 'ssh',
@@ -154,12 +202,18 @@ export class HostConnectionStore {
   private readonly drafts = new Map<string, DraftRecord>();
   private readonly database: ServerDatabase;
   private readonly dataDir: string;
+  private readonly hostStatus: HostStatusCache | undefined;
   private readonly ttlMs: number;
 
   constructor(options: HostConnectionStoreOptions) {
     this.database = options;
     this.dataDir = options.dataDir;
+    this.hostStatus = options.hostStatus;
     this.ttlMs = options.ttlMs ?? DEFAULT_DRAFT_TTL_MS;
+  }
+
+  private invalidateHostStatus(hostId: string | undefined): void {
+    if (hostId !== undefined) this.hostStatus?.invalidate(hostId);
   }
 
   // -------------------------------------------------------------------------
@@ -228,6 +282,7 @@ export class HostConnectionStore {
         homePath: undefined,
         interactive: undefined,
         secret: undefined,
+        reconnectHostId: undefined,
       };
       this.drafts.set(id, draft);
       return { connectionId: id, kind: 'local', state: 'ready', host: toHostDTO(this.database.localHost, 'connected') };
@@ -295,6 +350,7 @@ export class HostConnectionStore {
       homePath: undefined,
       interactive: undefined,
       secret: undefined,
+      reconnectHostId: undefined,
     };
     this.drafts.set(id, draft);
     return {
@@ -303,6 +359,98 @@ export class HostConnectionStore {
       state: 'challenges',
       challenges: [challengeDTO(pending)],
     };
+  }
+
+  /**
+   * Start an explicit reconnect draft for an existing persisted ssh host.
+   * The draft targets the stored row identity only (no client-supplied host
+   * fields), never inserts a duplicate row, and never auto-trusts a key.
+   * A matching managed trust entry + trustedHostKeyRef skips the explicit
+   * trust challenge and proceeds straight to the existing auth flow;
+   * otherwise an explicit fingerprint/changed-key challenge is returned.
+   */
+  async createReconnectDraft(userId: string, hostId: string): Promise<HostDraftSnapshot> {
+    this.prune();
+    const row = this.database.db.select().from(hostsTable).where(eq(hostsTable.id, hostId)).get();
+    if (row === undefined || row.kind !== 'ssh') throw reconnectHostNotFound();
+    const hostname = row.hostname ?? '';
+    const port = row.port;
+    const username = row.username ?? '';
+    const authKind = row.authKind;
+    if (
+      !SSH_HOSTNAME_PATTERN.test(hostname) ||
+      port === null ||
+      !Number.isSafeInteger(port) ||
+      port < 1 ||
+      port > 65535 ||
+      !SSH_USERNAME_PATTERN.test(username) ||
+      authKind === null ||
+      !HOST_AUTH_KINDS.includes(authKind as HostAuthKind)
+    ) {
+      throw reconnectHostNotFound();
+    }
+
+    // Reconnect starts: any cached status for this host is no longer trusted.
+    this.invalidateHostStatus(hostId);
+
+    // Always keyscan BEFORE any connect; scanning never grants trust.
+    const keys = await scanHostKeys(hostname, port);
+    const primary = keys[0];
+    if (primary === undefined) {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
+    }
+    const scanned = primary.fingerprint;
+    const ref = row.trustedHostKeyRef ?? '';
+    const managed = managedKnownHostsFor(this.dataDir, hostname, port);
+    const trusted = ref !== '' && ref === scanned && managed.matches(scanned);
+
+    let pending: (DraftChallenge & { secretRequired: boolean }) | undefined;
+    if (!trusted) {
+      const changed =
+        (ref !== '' && ref !== scanned) || (managed.any && !managed.matches(scanned));
+      pending = {
+        challengeId: randomUUID(),
+        kind: changed ? 'host_key_changed' : 'host_key_fingerprint',
+        fingerprint: primary.fingerprint,
+        keyType: primary.keyType,
+        secretRequired: false,
+      };
+    }
+
+    const id = randomUUID();
+    const now = Date.now();
+    const draft: DraftRecord = {
+      id,
+      userId,
+      kind: 'ssh',
+      state: 'challenges',
+      createdAt: now,
+      expiresAt: now + this.ttlMs,
+      authKind: authKind as HostAuthKind,
+      hostname,
+      port,
+      username,
+      scannedKeys: keys,
+      trustedFingerprint: primary.fingerprint,
+      trustedKeyType: primary.keyType,
+      pendingChallenge: pending,
+      answeredChallengeIds: new Set<string>(),
+      hostRow: row,
+      homePath: undefined,
+      interactive: undefined,
+      secret: undefined,
+      reconnectHostId: hostId,
+    };
+    this.drafts.set(id, draft);
+    if (pending !== undefined) {
+      return {
+        connectionId: id,
+        kind: 'ssh',
+        state: 'challenges',
+        challenges: [challengeDTO(pending)],
+      };
+    }
+    return this.attemptAuth(draft);
   }
 
   // -------------------------------------------------------------------------
@@ -349,6 +497,7 @@ export class HostConnectionStore {
       draft.interactive?.cancel();
       draft.interactive = undefined;
       draft.secret = undefined;
+      this.invalidateHostStatus(draft.reconnectHostId);
       if (pending.kind === 'host_key_fingerprint' || pending.kind === 'host_key_changed') {
         throw new AppError(
           ERROR_CODES.HOST_KEY_REJECTED,
@@ -381,6 +530,7 @@ export class HostConnectionStore {
         appendKnownHosts(this.dataDir, (draft.scannedKeys ?? []).map((key) => key.line));
       }
       draft.pendingChallenge = undefined;
+      this.invalidateHostStatus(draft.reconnectHostId);
       return this.attemptAuth(draft);
     }
 
@@ -397,6 +547,7 @@ export class HostConnectionStore {
     removeKnownHostsFor(this.dataDir, draft.hostname ?? '', draft.port ?? 22);
     appendKnownHosts(this.dataDir, keys.map((key) => key.line));
     draft.pendingChallenge = undefined;
+    this.invalidateHostStatus(draft.reconnectHostId);
     return this.attemptAuth(draft);
   }
 
@@ -498,6 +649,7 @@ export class HostConnectionStore {
     draft.state = 'error';
     draft.interactive?.cancel();
     draft.interactive = undefined;
+    this.invalidateHostStatus(draft.reconnectHostId);
     if (failure === 'host_key_changed') {
       // NEVER auto-trust: surface a host_key_changed challenge. The key is
       // re-scanned so the fingerprint shown is the server's current one.
@@ -544,8 +696,9 @@ export class HostConnectionStore {
     draft.interactive?.cancel();
     draft.interactive = undefined;
     draft.pendingChallenge = undefined;
-    draft.state = 'ready';
     draft.hostRow = draft.kind === 'local' ? this.database.localHost : this.persistHostRow(draft);
+    draft.state = 'ready';
+    this.invalidateHostStatus(draft.reconnectHostId);
     const host =
       draft.kind === 'local'
         ? toHostDTO(draft.hostRow, 'connected')
@@ -555,12 +708,35 @@ export class HostConnectionStore {
 
   /** Create (or refresh) the persisted ssh host row on draft success. */
   private persistHostRow(draft: DraftRecord): HostRow {
+    const now = new Date().toISOString();
+    if (draft.reconnectHostId !== undefined) {
+      // Reconnect updates the exact existing row in place: identity fields
+      // (id, label, hostname, port) and project associations stay intact;
+      // only safe connection metadata changes and credential_ref is NULL.
+      const existing = this.database.db
+        .select()
+        .from(hostsTable)
+        .where(eq(hostsTable.id, draft.reconnectHostId))
+        .get();
+      if (existing === undefined || existing.kind !== 'ssh') throw reconnectHostNotFound();
+      this.database.db
+        .update(hostsTable)
+        .set({
+          username: draft.username ?? existing.username,
+          authKind: draft.authKind ?? existing.authKind,
+          credentialRef: null,
+          trustedHostKeyRef: draft.trustedFingerprint ?? existing.trustedHostKeyRef,
+          updatedAt: now,
+        })
+        .where(eq(hostsTable.id, existing.id))
+        .run();
+      return this.database.db.select().from(hostsTable).where(eq(hostsTable.id, existing.id)).get()!;
+    }
     const hostname = draft.hostname ?? '';
     const port = draft.port ?? 22;
     const username = draft.username ?? '';
     const label =
       port === 22 ? `${username}@${hostname}` : `${username}@${hostname}:${String(port)}`;
-    const now = new Date().toISOString();
     const existing = this.database.db
       .select()
       .from(hostsTable)

@@ -33,9 +33,25 @@ export class HostStatusCache {
   private readonly status = new Map<string, StatusCacheEntry>();
   private readonly homes = new Map<string, HomeCacheEntry>();
   private readonly inflight = new Map<string, Promise<ConnectionState>>();
+  /** Bumped on invalidate so pre-invalidation probes never repopulate. */
+  private readonly generations = new Map<string, number>();
 
   constructor(options: { ttlMs?: number } = {}) {
     this.statusTtlMs = options.ttlMs ?? STATUS_TTL_MS;
+  }
+
+  /**
+   * Drop cached status + inflight probe for a host (explicit reconnect
+   * start/finish/failure must never serve the previous 10s-TTL answer).
+   */
+  invalidate(hostId: string): void {
+    this.status.delete(hostId);
+    const hadInflight = this.inflight.delete(hostId);
+    // Only an in-flight probe can later repopulate stale state; bump the
+    // generation so its result is discarded instead of cached.
+    if (hadInflight) {
+      this.generations.set(hostId, (this.generations.get(hostId) ?? 0) + 1);
+    }
   }
 
   /** Live status of a persisted host row (probed, briefly cached). */
@@ -46,6 +62,7 @@ export class HostStatusCache {
     const pending = this.inflight.get(host.id);
     if (pending !== undefined) return pending;
 
+    const generation = this.generations.get(host.id) ?? 0;
     const probe = (async (): Promise<ConnectionState> => {
       try {
         const result = await runTarget(targetHostOf(host), ['true'], {
@@ -55,14 +72,20 @@ export class HostStatusCache {
         });
         const value: ConnectionState =
           result.code === 0 ? 'connected' : statusForFailure(classifySshFailure(result));
-        this.status.set(host.id, { value, expiresAt: Date.now() + this.statusTtlMs });
+        if ((this.generations.get(host.id) ?? 0) === generation) {
+          this.status.set(host.id, { value, expiresAt: Date.now() + this.statusTtlMs });
+        }
         return value;
       } catch {
         const value: ConnectionState = 'unknown';
-        this.status.set(host.id, { value, expiresAt: Date.now() + this.statusTtlMs });
+        if ((this.generations.get(host.id) ?? 0) === generation) {
+          this.status.set(host.id, { value, expiresAt: Date.now() + this.statusTtlMs });
+        }
         return value;
       } finally {
-        this.inflight.delete(host.id);
+        if ((this.generations.get(host.id) ?? 0) === generation) {
+          this.inflight.delete(host.id);
+        }
       }
     })();
     this.inflight.set(host.id, probe);

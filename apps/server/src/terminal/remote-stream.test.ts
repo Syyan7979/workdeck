@@ -33,6 +33,20 @@ describe('real SSH terminal stream', () => {
   let previousSecret: string | undefined;
   let previousDbPath: string | undefined;
 
+  async function closeControlMasters(): Promise<void> {
+    const cmDir = path.join(harness.dataDir, 'cm');
+    if (!fs.existsSync(cmDir)) return;
+    for (const entry of fs.readdirSync(cmDir)) {
+      await execFileAsync('ssh', [
+        '-o',
+        `ControlPath=${path.join(cmDir, entry)}`,
+        '-O',
+        'exit',
+        `${harness.username}@${harness.hostname}`,
+      ]).catch(() => undefined);
+    }
+  }
+
   beforeAll(async () => {
     harness = await startSshd({ authorize: ['plain'] });
     restore = harness.activateClientConfig();
@@ -219,4 +233,98 @@ describe('real SSH terminal stream', () => {
       }
     }
   }, 90_000);
+
+  it('reconnects the existing host after control/auth loss and reattaches the retained remote tmux session', async () => {
+    const hostCountBefore = (
+      database.sqlite.prepare('SELECT COUNT(*) AS c FROM hosts').get() as { c: number }
+    ).c;
+    const projectBefore = database.sqlite
+      .prepare('SELECT id, host_id, name, root_path, tmux_namespace FROM projects WHERE id = ?')
+      .get(projectId) as Record<string, unknown>;
+    const terminalBefore = database.sqlite
+      .prepare(
+        'SELECT id, project_id, tmux_session_name, desired_state, lifecycle FROM terminals WHERE id = ?',
+      )
+      .get(terminalId) as Record<string, unknown>;
+
+    // Simulate control + credential loss: close masters and remove the key.
+    await closeControlMasters();
+    harness.setAuthorized([]);
+    const failed = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${hostId}/reconnect`,
+      headers: authHeaders(session),
+    });
+    expect(failed.statusCode, failed.body).toBe(502);
+    expect((failed.json() as { error: { code: string } }).error.code).toBe('SSH_AUTH_FAILED');
+
+    // Restore auth and reconnect the same persisted host row.
+    harness.setAuthorized(['plain']);
+    const reconnected = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${hostId}/reconnect`,
+      headers: authHeaders(session),
+    });
+    expect(reconnected.statusCode, reconnected.body).toBe(200);
+    const body = reconnected.json() as {
+      connectionId: string;
+      state: string;
+      host: { id: string; connection: string };
+    };
+    expect(body.state).toBe('ready');
+    expect(body.host.id).toBe(hostId);
+    expect(body.host.connection).toBe('connected');
+
+    // No duplicate rows; project/terminal associations unchanged.
+    expect(
+      (
+        database.sqlite.prepare('SELECT COUNT(*) AS c FROM hosts').get() as { c: number }
+      ).c,
+    ).toBe(hostCountBefore);
+    expect(
+      database.sqlite
+        .prepare('SELECT id, host_id, name, root_path, tmux_namespace FROM projects WHERE id = ?')
+        .get(projectId) as Record<string, unknown>,
+    ).toEqual(projectBefore);
+    expect(
+      database.sqlite
+        .prepare(
+          'SELECT id, project_id, tmux_session_name, desired_state, lifecycle FROM terminals WHERE id = ?',
+        )
+        .get(terminalId) as Record<string, unknown>,
+    ).toEqual(terminalBefore);
+
+    // The status is immediately truthful after reconnect (no stale cache).
+    const hostsResponse = await test.app.inject({
+      method: 'GET',
+      url: '/api/v1/hosts',
+      headers: { cookie: session.jar.header() },
+    });
+    expect(hostsResponse.statusCode).toBe(200);
+    const listed = hostsResponse.json() as Array<{ id: string; connection: string }>;
+    expect(listed.find((host) => host.id === hostId)?.connection).toBe('connected');
+
+    // The original remote tmux session survived reconnect.
+    const list = await execFileAsync('ssh', [
+      '-p', String(harness.port),
+      '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`,
+      '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'BatchMode=yes',
+      '-i', harness.keys.plain.privatePath,
+      `${harness.username}@${harness.hostname}`,
+      '--',
+      `tmux -L '${tmuxSocketName(projectId)}' -f /dev/null list-sessions -F '#{session_name}'`,
+    ]);
+    expect(list.stdout.trim()).toBe(tmuxSessionName(terminalId));
+
+    // Existing project/terminal rows attach through the normal ticket + WSS flow.
+    const attached = await connect(await ticket('write', true));
+    await attached.until(() => attached.frames.some((frame) => frame.type === 'ready'));
+    attached.socket.send(Buffer.from('printf "after-reconnect-ok\\n"\n'));
+    await attached.until(() =>
+      Buffer.concat(attached.output).includes(Buffer.from('after-reconnect-ok')),
+    );
+    attached.socket.close();
+  }, 90_000);
+
 });

@@ -35,11 +35,14 @@ import {
 } from '../target/fsops.js';
 import { probeGitOnTarget } from '../target/git.js';
 import { targetHostOf } from '../target/runner.js';
+import { HostStatusCache } from '../target/status.js';
 import { requireAuth } from './auth.js';
 
 export interface HostConnectionsPluginOptions extends ServerDatabase {
   /** Shared draft store (also consulted by the project-create flow). */
   drafts: HostConnectionStore;
+  /** Live per-host connection status invalidated on reconnect start. */
+  hostStatus?: HostStatusCache;
   /** Workdeck data dir (managed known_hosts lives there). */
   dataDir: string;
 }
@@ -171,6 +174,25 @@ export const hostConnectionsPlugin: FastifyPluginAsync<HostConnectionsPluginOpti
     const input = parseCreateDraftBody(request.body);
     return draftResponse(await drafts.createDraft(request.user ?? '', input));
   });
+
+  // -------------------------------------------------------------------------
+  // POST /hosts/:id/reconnect — reconnect an EXISTING persisted ssh host
+  // -------------------------------------------------------------------------
+  // No request body: the target identity comes exclusively from the stored
+  // host row (never client-supplied). The draft is bound to the authenticated
+  // user + exact row id and reuses the existing challenge/answer, cancel and
+  // ready-draft browse/probe endpoints.
+
+  fastify.post(
+    `${apiPrefix}/hosts/:id/reconnect`,
+    { preHandler: requireAuth },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      // Reconnect starts: never serve the previous cached status.
+      options.hostStatus?.invalidate(id);
+      return draftResponse(await drafts.createReconnectDraft(request.user ?? '', id));
+    },
+  );
 
   // -------------------------------------------------------------------------
   // POST /host-connections/:id/challenges/:challengeId

@@ -36,6 +36,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDatabase } from '@workdeck/database';
 import { startSshd, type SshdHarness } from './sshd.js';
 import {
+  SESSION_SECRET,
   authHeaders,
   buildApp,
   cleanupTestDir,
@@ -44,6 +45,7 @@ import {
   type AuthedSession,
   type TestApp,
 } from './http.js';
+import { SESSION_COOKIE, createSessionValue } from '../plugins/auth.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -88,7 +90,7 @@ async function inject(
   const response = await app.inject({
     method,
     url,
-    ...(hasBody ? { payload: payload as Record<string, unknown> } : {}),
+    ...(hasBody && payload !== undefined ? { payload: payload as Record<string, unknown> } : {}),
     headers: authHeaders(session, options),
   });
   const raw = response.body;
@@ -103,6 +105,29 @@ function expectError(injected: Injected, status: number, code: string): void {
   const error = (injected.body as { error?: { code?: string; message?: string } }).error;
   expect(error?.code, JSON.stringify(injected.body)).toBe(code);
   expect(error?.message ?? '').not.toBe('');
+}
+
+/** A second authenticated user cookie signed with the test session secret. */
+async function openSignedSession(app: TestApp['app'], userId: string): Promise<AuthedSession> {
+  const expEpoch = Math.floor((Date.now() + 60 * 60 * 1000) / 1000);
+  const cookie = `${SESSION_COOKIE}=${createSessionValue(SESSION_SECRET, userId, expEpoch)}`;
+  const response = await app.inject({
+    method: 'GET',
+    url: '/api/v1/auth/session',
+    headers: { cookie },
+  });
+  expect(response.statusCode).toBe(200);
+  const body = response.json() as { userId: string; csrfToken: string };
+  expect(body.userId).toBe(userId);
+  const cookies = [
+    cookie,
+    ...response.cookies.map((entry) => `${entry.name}=${entry.value}`),
+  ].join('; ');
+  return {
+    jar: { header: () => cookies, absorb: () => undefined } as never,
+    userId,
+    csrfToken: body.csrfToken,
+  };
 }
 
 /** Ask every ControlMaster socket in a data dir to exit (test isolation). */
@@ -729,6 +754,360 @@ describe('G3 host connections against a real sshd', () => {
         'FORBIDDEN',
       );
     });
+
+    it('reconnects a trusted ssh host in place after auth/control loss', async () => {
+      const hostsBefore = (await inject(test.app, session, 'GET', '/api/v1/hosts'))
+        .body as unknown as Array<{ id: string; kind: string }>;
+      const beforeIds = hostsBefore.map((host) => host.id).sort();
+      const projectsBefore = (await inject(test.app, session, 'GET', '/api/v1/projects'))
+        .body as unknown as Array<{ id: string; name: string; host: { id: string } }>;
+      const remoteBefore = projectsBefore.find((project) => project.name === 'Remote Repo');
+      expect(remoteBefore).toBeDefined();
+
+      // Control + auth loss: close the multiplexed master and remove the key.
+      await closeControlMasters(harness.dataDir);
+      harness.setAuthorized([]);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const disconnected = (await inject(test.app, session, 'GET', '/api/v1/hosts'))
+        .body as unknown as Array<{ id: string; connection: string }>;
+      expect(disconnected.find((host) => host.id === sshHostId)?.connection).toBe('disconnected');
+
+      // A failed reconnect is honest and leaves the existing row intact.
+      try {
+        const failed = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
+        expectError(failed, 502, 'SSH_AUTH_FAILED');
+        {
+          const db = createDatabase(test.dbPath);
+          const rows = db.sqlite
+            .prepare(
+              'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts WHERE id = ?',
+            )
+            .all(sshHostId) as Array<Record<string, unknown>>;
+          db.sqlite.close();
+          expect(rows).toHaveLength(1);
+          expect(rows[0]!['hostname']).toBe(harness.hostname);
+          expect(rows[0]!['port']).toBe(harness.port);
+          expect(rows[0]!['credential_ref']).toBeNull();
+          expect(rows[0]!['trusted_host_key_ref']).toBe(hostFingerprint);
+        }
+      } finally {
+        harness.setAuthorized(['plain']);
+      }
+
+      // Retry with a fresh reconnect draft after auth is restored.
+      const reconnect = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/hosts/${sshHostId}/reconnect`,
+      );
+      expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+      const snapshot = reconnect.body as unknown as DraftResponse;
+      expect(snapshot.state).toBe('ready');
+      expect(snapshot.host?.id).toBe(sshHostId);
+      expect(snapshot.host?.kind).toBe('ssh');
+      expect(snapshot.host?.connection).toBe('connected');
+
+      // Same row, no duplicate, identity + project associations preserved.
+      const db = createDatabase(test.dbPath);
+      const rows = db.sqlite
+        .prepare(
+          'SELECT id, label, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts',
+        )
+        .all() as Array<Record<string, unknown>>;
+      const projects = db.sqlite
+        .prepare('SELECT id, host_id, name FROM projects')
+        .all() as Array<Record<string, unknown>>;
+      db.sqlite.close();
+      expect(rows).toHaveLength(hostsBefore.length);
+      expect(rows.map((row) => row['id']).sort()).toEqual(beforeIds);
+      const hostRow = rows.find((row) => row['id'] === sshHostId)!;
+      expect(hostRow['hostname']).toBe(harness.hostname);
+      expect(hostRow['port']).toBe(harness.port);
+      expect(hostRow['username']).toBe(harness.username);
+      expect(hostRow['auth_kind']).toBe('key');
+      expect(hostRow['credential_ref']).toBeNull();
+      expect(hostRow['trusted_host_key_ref']).toBe(hostFingerprint);
+      const remoteAfter = projects.find((project) => project['name'] === 'Remote Repo')!;
+      expect(remoteAfter['id']).toBe(remoteBefore!.id);
+      expect(remoteAfter['host_id']).toBe(sshHostId);
+
+      const hostsAfter = (await inject(test.app, session, 'GET', '/api/v1/hosts'))
+        .body as unknown as Array<{ id: string; connection: string }>;
+      expect(hostsAfter.map((host) => host.id).sort()).toEqual(beforeIds);
+      expect(hostsAfter.find((host) => host.id === sshHostId)?.connection).toBe('connected');
+      expect(harness.knownHosts()).toContain(realHostKeyBlob);
+    });
+
+    it('requires explicit host_key_changed acceptance on reconnect and rejection keeps trust untouched', async () => {
+      const rogueDir = makeTempDir('wd-reconnect-rogue-');
+      const db = createDatabase(test.dbPath);
+      try {
+        const rogueKey = path.join(rogueDir, 'rogue_ed25519');
+        await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', rogueKey, '-q']);
+        const rogueBlob = fs.readFileSync(`${rogueKey}.pub`, 'utf8').trim().split(/\s+/)[1]!;
+        const rogueLine = `[${harness.hostname}]:${harness.port} ssh-ed25519 ${rogueBlob}`;
+        fs.writeFileSync(path.join(harness.dataDir, 'known_hosts'), `${rogueLine}\n`, 'utf8');
+        db.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = ? WHERE id = ?')
+          .run('SHA256:old-trusted-key', sshHostId);
+
+        const first = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
+        expect(first.statusCode, JSON.stringify(first.body)).toBe(200);
+        const firstBody = first.body as unknown as DraftResponse;
+        expect(firstBody.state).toBe('challenges');
+        expect(firstBody.challenges).toHaveLength(1);
+        expect(firstBody.challenges![0]!.kind).toBe('host_key_changed');
+        expect(firstBody.challenges![0]!.fingerprint).toBe(hostFingerprint);
+        // Nothing auto-trusted/connected before explicit acceptance.
+        expect(harness.knownHosts()).toContain(rogueBlob);
+        expect(harness.knownHosts()).not.toContain(realHostKeyBlob);
+        expect(
+          (
+            db.sqlite
+              .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+              .get(sshHostId) as { trusted_host_key_ref: string }
+          ).trusted_host_key_ref,
+        ).toBe('SHA256:old-trusted-key');
+
+        const rejected = await answer(
+          firstBody.connectionId,
+          firstBody.challenges![0]!.challengeId,
+          { accepted: false },
+        );
+        expectError(rejected, 403, 'HOST_KEY_REJECTED');
+        expect(harness.knownHosts()).toContain(rogueBlob);
+        expect(harness.knownHosts()).not.toContain(realHostKeyBlob);
+        expect(
+          (
+            db.sqlite
+              .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+              .get(sshHostId) as { trusted_host_key_ref: string }
+          ).trusted_host_key_ref,
+        ).toBe('SHA256:old-trusted-key');
+
+        // Explicit acceptance replaces the entry and updates the exact row.
+        const second = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
+        expect(second.statusCode).toBe(200);
+        const secondBody = second.body as unknown as DraftResponse;
+        expect(secondBody.challenges![0]!.kind).toBe('host_key_changed');
+        const accepted = await answer(
+          secondBody.connectionId,
+          secondBody.challenges![0]!.challengeId,
+          { accepted: true },
+        );
+        expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+        const ready = accepted.body as unknown as DraftResponse;
+        expect(ready.state).toBe('ready');
+        expect(ready.host?.id).toBe(sshHostId);
+        expect(ready.host?.connection).toBe('connected');
+        expect(harness.knownHosts()).toContain(realHostKeyBlob);
+        expect(harness.knownHosts()).not.toContain(rogueBlob);
+        expect(
+          (
+            db.sqlite
+              .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+              .get(sshHostId) as { trusted_host_key_ref: string }
+          ).trusted_host_key_ref,
+        ).toBe(hostFingerprint);
+      } finally {
+        db.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = ? WHERE id = ?')
+          .run(hostFingerprint, sshHostId);
+        db.sqlite.close();
+        cleanupTestDir(rogueDir);
+      }
+    });
+
+    it('requires an explicit host_key_fingerprint challenge when no managed trust exists', async () => {
+      const db = createDatabase(test.dbPath);
+      try {
+        fs.rmSync(path.join(harness.dataDir, 'known_hosts'), { force: true });
+        db.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = NULL WHERE id = ?')
+          .run(sshHostId);
+
+        const response = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
+        expect(response.statusCode, JSON.stringify(response.body)).toBe(200);
+        const body = response.body as unknown as DraftResponse;
+        expect(body.state).toBe('challenges');
+        expect(body.challenges).toHaveLength(1);
+        expect(body.challenges![0]!.kind).toBe('host_key_fingerprint');
+        expect(body.challenges![0]!.fingerprint).toBe(hostFingerprint);
+        // Nothing auto-trusted before acceptance.
+        expect(harness.knownHosts()).toBe('');
+        expect(
+          (
+            db.sqlite
+              .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+              .get(sshHostId) as { trusted_host_key_ref: string | null }
+          ).trusted_host_key_ref,
+        ).toBeNull();
+
+        const accepted = await answer(body.connectionId, body.challenges![0]!.challengeId, {
+          accepted: true,
+        });
+        expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+        const ready = accepted.body as unknown as DraftResponse;
+        expect(ready.state).toBe('ready');
+        expect(ready.host?.id).toBe(sshHostId);
+        expect(harness.knownHosts()).toContain(realHostKeyBlob);
+        expect(
+          (
+            db.sqlite
+              .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+              .get(sshHostId) as { trusted_host_key_ref: string }
+          ).trusted_host_key_ref,
+        ).toBe(hostFingerprint);
+      } finally {
+        db.sqlite.close();
+      }
+    });
+
+    it('binds reconnect drafts to the authenticated user and keeps challenges one-use', async () => {
+      const rogueDir = makeTempDir('wd-reconnect-own-');
+      const db = createDatabase(test.dbPath);
+      try {
+        const rogueKey = path.join(rogueDir, 'rogue_ed25519');
+        await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', rogueKey, '-q']);
+        const rogueBlob = fs.readFileSync(`${rogueKey}.pub`, 'utf8').trim().split(/\s+/)[1]!;
+        fs.writeFileSync(
+          path.join(harness.dataDir, 'known_hosts'),
+          `[${harness.hostname}]:${harness.port} ssh-ed25519 ${rogueBlob}\n`,
+          'utf8',
+        );
+        db.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = ? WHERE id = ?')
+          .run('SHA256:old-trusted-key', sshHostId);
+
+        const created = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
+        expect(created.statusCode, JSON.stringify(created.body)).toBe(200);
+        const createdBody = created.body as unknown as DraftResponse;
+        const challenge = createdBody.challenges![0]!;
+        expect(challenge.kind).toBe('host_key_changed');
+
+        const other = await openSignedSession(test.app, `other-user-${crypto.randomUUID()}`);
+        expectError(
+          await inject(
+            test.app,
+            other,
+            'POST',
+            `/api/v1/host-connections/${createdBody.connectionId}/challenges/${challenge.challengeId}`,
+            { accepted: true },
+          ),
+          404,
+          'VALIDATION_ERROR',
+        );
+        expectError(
+          await inject(
+            test.app,
+            other,
+            'DELETE',
+            `/api/v1/host-connections/${createdBody.connectionId}`,
+          ),
+          404,
+          'VALIDATION_ERROR',
+        );
+        expectError(
+          await inject(
+            test.app,
+            other,
+            'GET',
+            `/api/v1/host-connections/${createdBody.connectionId}/directories?path=/`,
+          ),
+          404,
+          'VALIDATION_ERROR',
+        );
+
+        const accepted = await answer(
+          createdBody.connectionId,
+          challenge.challengeId,
+          { accepted: true },
+        );
+        expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+        expect((accepted.body as unknown as DraftResponse).state).toBe('ready');
+        const replay = await answer(
+          createdBody.connectionId,
+          challenge.challengeId,
+          { accepted: true },
+        );
+        expectError(replay, 409, 'VALIDATION_ERROR');
+      } finally {
+        db.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = ? WHERE id = ?')
+          .run(hostFingerprint, sshHostId);
+        db.sqlite.close();
+        cleanupTestDir(rogueDir);
+      }
+    });
+
+    it('expires a reconnect draft after its TTL', async () => {
+      const shortApp = await buildApp({ dataDir: harness.dataDir, draftTtlMs: 1500 });
+      try {
+        const shortSession = await openSession(shortApp.app);
+        const db = createDatabase(shortApp.dbPath);
+        const hostId = `short-reconnect-${crypto.randomUUID()}`;
+        const now = new Date().toISOString();
+        db.sqlite
+          .prepare(
+            `INSERT INTO hosts
+               (id, kind, label, hostname, port, username, auth_kind, credential_ref,
+                trusted_host_key_ref, created_at, updated_at)
+             VALUES (?, 'ssh', ?, ?, ?, ?, 'key', NULL, ?, ?, ?)`,
+          )
+          .run(
+            hostId,
+            `${harness.username}@${harness.hostname}:${harness.port}`,
+            harness.hostname,
+            harness.port,
+            harness.username,
+            hostFingerprint,
+            now,
+            now,
+          );
+        db.sqlite.close();
+
+        const reconnect = await inject(
+          shortApp.app,
+          shortSession,
+          'POST',
+          `/api/v1/hosts/${hostId}/reconnect`,
+        );
+        expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+        const snapshot = reconnect.body as unknown as DraftResponse;
+        expect(snapshot.state).toBe('ready');
+        const connectionId = snapshot.connectionId;
+
+        await new Promise((resolve) => setTimeout(resolve, 1900));
+        expectError(
+          await inject(
+            shortApp.app,
+            shortSession,
+            'GET',
+            `/api/v1/host-connections/${connectionId}/directories?path=/`,
+          ),
+          404,
+          'VALIDATION_ERROR',
+        );
+        expectError(
+          await inject(shortApp.app, shortSession, 'POST', '/api/v1/projects', {
+            name: 'ExpiredReconnect',
+            connectionId,
+            rootPath: '/',
+          }),
+          400,
+          'VALIDATION_ERROR',
+        );
+        expectError(
+          await inject(shortApp.app, shortSession, 'DELETE', `/api/v1/host-connections/${connectionId}`),
+          404,
+          'VALIDATION_ERROR',
+        );
+      } finally {
+        await shortApp.app.close();
+        cleanupTestDir(shortApp.dir);
+      }
+    });
   });
 
   describe('passphrase harness: ephemeral key_passphrase challenge', () => {
@@ -737,6 +1116,7 @@ describe('G3 host connections against a real sshd', () => {
     let session: AuthedSession;
     let restoreConfig: () => void;
     let treeRoot: string;
+    let passphraseHostId: string;
 
     async function createDraft(authKind: string): Promise<DraftResponse> {
       const { statusCode, body } = await inject(test.app, session, 'POST', '/api/v1/host-connections', {
@@ -826,6 +1206,7 @@ describe('G3 host connections against a real sshd', () => {
       expect(readyBody.state).toBe('ready');
       expect(readyBody.host?.kind).toBe('ssh');
       expect(readyBody.host?.connection).toBe('connected');
+      passphraseHostId = readyBody.host!.id;
 
       // The credential is NEVER persisted: scan the whole database (and
       // its journal files) for both attempted values.
@@ -850,6 +1231,205 @@ describe('G3 host connections against a real sshd', () => {
       const listingBody = listing.body as unknown as Listing;
       expect(listingBody.canonicalPath).toBe(await fs.promises.realpath(treeRoot));
       expect(listingBody.entries.map((entry) => entry.name)).toEqual(['inner']);
+    });
+
+    it('reconnects the trusted passphrase host via ephemeral challenge without persisting secrets', async () => {
+      await closeControlMasters(harness.dataDir);
+      const dbBefore = createDatabase(test.dbPath);
+      const rowBefore = dbBefore.sqlite
+        .prepare(
+          'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, updated_at FROM hosts WHERE id = ?',
+        )
+        .get(passphraseHostId) as Record<string, unknown>;
+      dbBefore.sqlite.close();
+
+      const first = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/hosts/${passphraseHostId}/reconnect`,
+      );
+      expect(first.statusCode, JSON.stringify(first.body)).toBe(200);
+      const firstBody = first.body as unknown as DraftResponse;
+      expect(firstBody.state).toBe('challenges');
+      expect(firstBody.challenges).toHaveLength(1);
+      expect(firstBody.challenges![0]!.kind).toBe('key_passphrase');
+
+      const wrong = await answer(
+        firstBody.connectionId,
+        firstBody.challenges![0]!.challengeId,
+        { accepted: true, value: 'wrong-reconnect-passphrase-42' },
+      );
+      expect(wrong.statusCode, JSON.stringify(wrong.body)).toBe(200);
+      const wrongBody = wrong.body as unknown as DraftResponse;
+      expect(wrongBody.state).toBe('challenges');
+      expect(wrongBody.challenges).toHaveLength(1);
+      expect(wrongBody.challenges![0]!.kind).toBe('key_passphrase');
+      expect(wrongBody.challenges![0]!.challengeId).not.toBe(firstBody.challenges![0]!.challengeId);
+
+      // Cancel/delete: the host row and trust stay unchanged.
+      const cancelled = await inject(
+        test.app,
+        session,
+        'DELETE',
+        `/api/v1/host-connections/${firstBody.connectionId}`,
+      );
+      expect(cancelled.statusCode).toBe(204);
+      const dbAfterCancel = createDatabase(test.dbPath);
+      const rowAfterCancel = dbAfterCancel.sqlite
+        .prepare(
+          'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, updated_at FROM hosts WHERE id = ?',
+        )
+        .get(passphraseHostId) as Record<string, unknown>;
+      dbAfterCancel.sqlite.close();
+      expect(rowAfterCancel).toEqual(rowBefore);
+
+      // Retry a fresh reconnect draft with the real passphrase.
+      const second = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/hosts/${passphraseHostId}/reconnect`,
+      );
+      expect(second.statusCode, JSON.stringify(second.body)).toBe(200);
+      const secondBody = second.body as unknown as DraftResponse;
+      expect(secondBody.state).toBe('challenges');
+      expect(secondBody.challenges![0]!.kind).toBe('key_passphrase');
+      const ready = await answer(
+        secondBody.connectionId,
+        secondBody.challenges![0]!.challengeId,
+        { accepted: true, value: harness.passphrase },
+      );
+      expect(ready.statusCode, JSON.stringify(ready.body)).toBe(200);
+      const readyBody = ready.body as unknown as DraftResponse;
+      expect(readyBody.state).toBe('ready');
+      expect(readyBody.host?.id).toBe(passphraseHostId);
+      expect(readyBody.host?.connection).toBe('connected');
+
+      const dbAfter = createDatabase(test.dbPath);
+      const rows = dbAfter.sqlite
+        .prepare('SELECT id, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts')
+        .all() as Array<Record<string, unknown>>;
+      dbAfter.sqlite.close();
+      expect(rows.filter((row) => row['id'] === passphraseHostId)).toHaveLength(1);
+      const rowAfter = rows.find((row) => row['id'] === passphraseHostId)!;
+      expect(rowAfter['auth_kind']).toBe('key');
+      expect(rowAfter['credential_ref']).toBeNull();
+      expect(rowAfter['trusted_host_key_ref']).toBe(await harness.hostKeyFingerprint());
+
+      // Neither the wrong nor the real secret ever reached DB/WAL/shm.
+      const dbFiles = [test.dbPath, `${test.dbPath}-wal`, `${test.dbPath}-shm`].filter((file) =>
+        fs.existsSync(file),
+      );
+      for (const file of dbFiles) {
+        const bytes = fs.readFileSync(file).toString('latin1');
+        expect(bytes).not.toContain(harness.passphrase);
+        expect(bytes).not.toContain('wrong-reconnect-passphrase-42');
+      }
+    });
+  });
+
+
+  describe('reconnect invalidates cached host status across lifecycle', () => {
+    let harness: SshdHarness;
+    let test: TestApp;
+    let session: AuthedSession;
+    let restoreConfig: () => void;
+    let hostId: string;
+
+    beforeAll(async () => {
+      harness = await startSshd({ authorize: ['plain'] });
+      restoreConfig = harness.activateClientConfig();
+      test = await buildApp({ dataDir: harness.dataDir, statusTtlMs: 60_000 });
+      session = await openSession(test.app);
+      const draft = await inject(test.app, session, 'POST', '/api/v1/host-connections', {
+        kind: 'ssh',
+        hostname: harness.hostname,
+        port: harness.port,
+        username: harness.username,
+        authKind: 'key',
+      });
+      expect(draft.statusCode, JSON.stringify(draft.body)).toBe(200);
+      const draftBody = draft.body as unknown as DraftResponse;
+      const accepted = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/host-connections/${draftBody.connectionId}/challenges/${draftBody.challenges![0]!.challengeId}`,
+        { accepted: true },
+      );
+      expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+      hostId = (accepted.body as unknown as DraftResponse).host!.id;
+    });
+
+    afterAll(async () => {
+      await closeControlMasters(harness.dataDir).catch(() => undefined);
+      await test.app.close();
+      restoreConfig();
+      await harness.stop();
+      cleanupTestDir(test.dir);
+    });
+
+    async function statusOfHost(): Promise<string> {
+      const response = await inject(test.app, session, 'GET', '/api/v1/hosts');
+      expect(response.statusCode).toBe(200);
+      const hosts = response.body as unknown as Array<{ id: string; connection: string }>;
+      return hosts.find((host) => host.id === hostId)?.connection ?? 'missing';
+    }
+
+    it('clears the 60s cached status on reconnect start, explicit accept/finalize and auth failure', async () => {
+      const fingerprint = await harness.hostKeyFingerprint();
+      expect(await statusOfHost()).toBe('connected');
+      await closeControlMasters(harness.dataDir);
+
+      const rogueDir = makeTempDir('wd-status-rogue-');
+      try {
+        const rogueKey = path.join(rogueDir, 'rogue_ed25519');
+        await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', rogueKey, '-q']);
+        const rogueBlob = fs.readFileSync(`${rogueKey}.pub`, 'utf8').trim().split(/\s+/)[1]!;
+        fs.writeFileSync(
+          path.join(harness.dataDir, 'known_hosts'),
+          `[${harness.hostname}]:${harness.port} ssh-ed25519 ${rogueBlob}\n`,
+          'utf8',
+        );
+
+        // Reconnect START invalidates the cached connected status before any
+        // challenge is answered; the next probe reports the real changed-key state.
+        const changed = await inject(test.app, session, 'POST', `/api/v1/hosts/${hostId}/reconnect`);
+        expect(changed.statusCode, JSON.stringify(changed.body)).toBe(200);
+        const changedBody = changed.body as unknown as DraftResponse;
+        expect(changedBody.challenges![0]!.kind).toBe('host_key_changed');
+        expect(await statusOfHost()).toBe('disconnected');
+
+        // Explicit accept + finalize invalidates the disconnected cache.
+        const accepted = await inject(
+          test.app,
+          session,
+          'POST',
+          `/api/v1/host-connections/${changedBody.connectionId}/challenges/${changedBody.challenges![0]!.challengeId}`,
+          { accepted: true },
+        );
+        expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+        expect((accepted.body as unknown as DraftResponse).state).toBe('ready');
+        expect(await statusOfHost()).toBe('connected');
+
+        // Auth failure invalidates the freshly cached connected status.
+        await closeControlMasters(harness.dataDir);
+        harness.setAuthorized([]);
+        const failed = await inject(test.app, session, 'POST', `/api/v1/hosts/${hostId}/reconnect`);
+        expectError(failed, 502, 'SSH_AUTH_FAILED');
+        expect(await statusOfHost()).toBe('disconnected');
+
+        // Sanity: trusted fingerprint stayed the real one through the cycle.
+        const db = createDatabase(test.dbPath);
+        const row = db.sqlite
+          .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
+          .get(hostId) as { trusted_host_key_ref: string };
+        db.sqlite.close();
+        expect(row.trusted_host_key_ref).toBe(fingerprint);
+      } finally {
+        cleanupTestDir(rogueDir);
+      }
     });
   });
 

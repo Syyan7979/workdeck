@@ -275,12 +275,14 @@ function currentTerm(): FakeTerminal {
   return term;
 }
 
-async function renderPane(): Promise<void> {
+async function renderPane(
+  extra: { onReconnectHost?: () => void; reconnectEpoch?: number } = {},
+): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} />);
+    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} {...extra} />);
   });
 }
 
@@ -634,4 +636,99 @@ it('does not auto-focus or intercept desktop ready', async () => {
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
   expect(currentTerm().focused).toBe(0);
+});
+
+it('shows the reconnect action in the error alert only when supplied and never auto-retries the failed frame', async () => {
+  const onReconnect = vi.fn();
+  await renderPane({ onReconnectHost: onReconnect });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+
+  await act(async () => {
+    ws.message(
+      JSON.stringify({
+        type: 'error',
+        code: 'SSH_AUTH_FAILED',
+        message: 'SSH authentication failed.',
+      }),
+    );
+  });
+  expect(paneStatus()).toBe('error');
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('SSH authentication failed.');
+  const reconnectButton = [...(alert?.querySelectorAll('button') ?? [])].find(
+    (button) => button.textContent === 'Reconnect SSH host',
+  );
+  expect(reconnectButton).toBeDefined();
+  act(() => {
+    reconnectButton?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  expect(onReconnect).toHaveBeenCalledTimes(1);
+
+  // The server error remains terminal for this socket: no blind retry.
+  await act(async () => {
+    ws.abnormalClose();
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(paneStatus()).toBe('error');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(FakeWebSocketClass.instances.length).toBe(1);
+});
+
+it('omits the reconnect action from the error alert without an onReconnectHost callback', async () => {
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  await act(async () => {
+    ws.message(
+      JSON.stringify({
+        type: 'error',
+        code: 'SSH_AUTH_FAILED',
+        message: 'SSH authentication failed.',
+      }),
+    );
+  });
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('SSH authentication failed.');
+  expect(alert?.querySelector('button')).toBeNull();
+});
+
+it('re-attaches with a fresh ticket and clears the error when reconnectEpoch changes', async () => {
+  const onReconnect = vi.fn();
+  await renderPane({ reconnectEpoch: 0, onReconnectHost: onReconnect });
+  const first = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(first);
+  await act(async () => {
+    first.message(
+      JSON.stringify({
+        type: 'error',
+        code: 'SSH_AUTH_FAILED',
+        message: 'SSH authentication failed.',
+      }),
+    );
+  });
+  expect(paneStatus()).toBe('error');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    root?.render(
+      <TerminalPane
+        projectId="p1"
+        terminal={terminalFixture}
+        reconnectEpoch={1}
+        onReconnectHost={onReconnect}
+      />,
+    );
+  });
+
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  const second = FakeWebSocketClass.instances[1] as FakeWebSocket;
+  expect(second).not.toBe(first);
+  expect(paneStatus()).toBe('connecting');
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  await driveReady(second);
+  expect(paneStatus()).toBe('attached');
+  expect(second.controlFrames[0]).toEqual({ type: 'attach', ticket: 'ticket-2' });
 });

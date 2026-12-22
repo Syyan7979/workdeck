@@ -37,7 +37,7 @@ import { buildLoginRedirect } from '../auth/returnTo';
 const API_BASE = '/api/v1';
 
 export type HostChallenge = { challengeId: string; kind: 'host_key_fingerprint' | 'host_key_changed' | 'key_passphrase' | 'password'; fingerprint?: string; keyType?: string; prompt?: string };
-export type HostConnectionDraft = { connectionId: string; kind: 'local' | 'ssh'; state: 'ready' | 'challenges' | 'failed' | 'error'; challenges?: HostChallenge[]; host?: Host };
+export type HostConnectionDraft = { connectionId: string; kind: 'local' | 'ssh'; state: 'ready' | 'challenges' | 'failed' | 'error'; challenges?: HostChallenge[]; host?: Host; message?: string };
 export type WorktreePlan = { planId: string; expiresAt: string; action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string; existingBranch: boolean; warning?: string };
 export type DraftDirectoryListing = { canonicalPath: string; parentPath: string; homePath: string; entries: {name:string;path:string;isDirectory:boolean;accessible:boolean}[]; nextCursor?: string };
 export type DraftDirectoryProbe = { canonicalPath: string; accessible: boolean; git: { available:boolean; isRepo:boolean; currentBranch?:string|null; head?:string|null } };
@@ -49,12 +49,14 @@ export class ApiError extends Error {
   readonly retryable: boolean;
   readonly requestId: string | undefined;
   readonly field: string | undefined;
+  /** Safe server-provided error details (validated by callers before use). */
+  readonly details: unknown;
 
   constructor(
     status: number,
     code: string,
     message: string,
-    details: { retryable?: boolean; requestId?: string | undefined; field?: string | undefined } = {},
+    details: { retryable?: boolean; requestId?: string | undefined; field?: string | undefined; details?: unknown } = {},
   ) {
     super(message);
     this.name = 'ApiError';
@@ -63,6 +65,7 @@ export class ApiError extends Error {
     this.retryable = details.retryable ?? false;
     this.requestId = details.requestId;
     this.field = details.field;
+    this.details = details.details;
   }
 }
 
@@ -107,6 +110,7 @@ async function toApiError(response: Response): Promise<ApiError> {
   let retryable = false;
   let requestId: string | undefined;
   let field: string | undefined;
+  let details: unknown;
   try {
     const body = ErrorBodySchema.parse(await response.json());
     code = body.error.code;
@@ -114,10 +118,11 @@ async function toApiError(response: Response): Promise<ApiError> {
     retryable = body.error.retryable;
     requestId = body.error.requestId;
     field = body.error.field;
+    details = body.error.details;
   } catch {
     // Non-JSON or malformed error body: fall back to the generic message.
   }
-  return new ApiError(response.status, code, message, { retryable, requestId, field });
+  return new ApiError(response.status, code, message, { retryable, requestId, field, details });
 }
 
 function isCsrfFailure(error: ApiError): boolean {
@@ -453,6 +458,10 @@ export function answerHostChallenge(id: string, challengeId: string, body: { acc
 }
 export function deleteHostConnection(id: string): Promise<void> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+/** POST /hosts/:id/reconnect — re-authenticate an existing SSH host via a fresh draft. */
+export function reconnectHost(hostId: string): Promise<HostConnectionDraft> {
+  return apiFetch(`/hosts/${encodeURIComponent(hostId)}/reconnect`, { method: 'POST' });
 }
 export function browseHostDraft(id: string, path: string): Promise<DraftDirectoryListing> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}/directories?path=${encodeURIComponent(path)}`);

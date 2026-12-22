@@ -17,6 +17,12 @@ import type { CardAnchorRect } from './TerminalCard';
 const pane = vi.hoisted(() => ({
   send: vi.fn<(data: string) => void>(),
   focus: vi.fn<() => void>(),
+  mounts: 0,
+  unmounts: 0,
+  props: [] as Array<{
+    onReconnectHost?: (() => void) | undefined;
+    reconnectEpoch?: number | undefined;
+  }>,
 }));
 
 vi.mock('../../terminal/TerminalPane', async () => {
@@ -25,17 +31,25 @@ vi.mock('../../terminal/TerminalPane', async () => {
     projectId: string;
     terminal: { id: string; fontPx: number };
     inputHandle?: { current: { send: (data: string) => void; focus: () => void } | null };
+    onReconnectHost?: (() => void) | undefined;
+    reconnectEpoch?: number | undefined;
   }) => {
+    pane.props.push({
+      onReconnectHost: props.onReconnectHost,
+      reconnectEpoch: props.reconnectEpoch,
+    });
     useEffect(() => {
+      pane.mounts += 1;
       if (props.inputHandle !== undefined) {
         props.inputHandle.current = { send: pane.send, focus: pane.focus };
       }
       return () => {
+        pane.unmounts += 1;
         if (props.inputHandle !== undefined) {
           props.inputHandle.current = null;
         }
       };
-    });
+    }, []);
     return createElement('div', {
       className: 'wd-term-pane',
       'data-wd-status': 'attached',
@@ -69,7 +83,13 @@ let onExitMobileFocus: ReturnType<typeof vi.fn<() => void>>;
 let onMenu: ReturnType<typeof vi.fn<(anchorRect: CardAnchorRect) => void>>;
 let onFontMenu: ReturnType<typeof vi.fn<(anchorRect: CardAnchorRect) => void>>;
 
-function renderSection(): void {
+interface SectionExtraProps {
+  reconnectEpoch?: number;
+  onReconnectHost?: () => void;
+  canReconnectHost?: boolean;
+}
+
+function renderSection(extra: SectionExtraProps = {}): void {
   onExitMobileFocus = vi.fn<() => void>();
   onMenu = vi.fn<(anchorRect: CardAnchorRect) => void>();
   onFontMenu = vi.fn<(anchorRect: CardAnchorRect) => void>();
@@ -84,6 +104,7 @@ function renderSection(): void {
         onExitMobileFocus={onExitMobileFocus}
         onMenu={onMenu}
         onFontMenu={onFontMenu}
+        {...extra}
       />,
     );
   });
@@ -123,6 +144,9 @@ async function settle(): Promise<void> {
 beforeEach(() => {
   pane.send.mockReset();
   pane.focus.mockReset();
+  pane.mounts = 0;
+  pane.unmounts = 0;
+  pane.props.length = 0;
   document.getElementById('toast')?.remove();
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -311,5 +335,39 @@ describe('mobile helper keys', () => {
     await settle();
     expect(pane.send).not.toHaveBeenCalled();
     expect(toastText()).toBe("Use your keyboard's paste action.");
+  });
+});
+
+describe('terminal reconnect affordance wiring', () => {
+  it('forwards the reconnect callback and remounts TerminalPane for a new epoch', () => {
+    const onReconnect = vi.fn();
+    renderSection({ reconnectEpoch: 0, onReconnectHost: onReconnect, canReconnectHost: true });
+    expect(pane.props.at(-1)?.onReconnectHost).toBe(onReconnect);
+    expect(pane.props.at(-1)?.reconnectEpoch).toBe(0);
+    expect(pane.mounts).toBe(1);
+
+    act(() => {
+      root?.render(
+        <TerminalPaneSection
+          projectId="p1"
+          terminal={terminalFixture}
+          onExitMobileFocus={onExitMobileFocus}
+          onMenu={onMenu}
+          onFontMenu={onFontMenu}
+          reconnectEpoch={1}
+          onReconnectHost={onReconnect}
+          canReconnectHost
+        />,
+      );
+    });
+    expect(pane.unmounts).toBe(1);
+    expect(pane.mounts).toBe(2);
+    expect(pane.props.at(-1)?.reconnectEpoch).toBe(1);
+    expect(pane.props.at(-1)?.onReconnectHost).toBe(onReconnect);
+  });
+
+  it('does not forward the reconnect callback when canReconnectHost is false', () => {
+    renderSection({ onReconnectHost: vi.fn(), canReconnectHost: false });
+    expect(pane.props.at(-1)?.onReconnectHost).toBeUndefined();
   });
 });

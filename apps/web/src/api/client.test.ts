@@ -489,6 +489,77 @@ describe('push subscription client helpers', () => {
   });
 });
 
+describe('host reconnect client helper', () => {
+  it('POSTs to /hosts/:id/reconnect with credentials and CSRF and returns the draft', async () => {
+    const draft = {
+      connectionId: 'draft-1',
+      kind: 'ssh',
+      state: 'challenges',
+      challenges: [
+        { challengeId: 'c1', kind: 'host_key_fingerprint', fingerprint: 'SHA256:abc' },
+      ],
+    };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-reconnect' });
+      }
+      if (url === '/api/v1/hosts/h%2Fssh/reconnect' && init?.method === 'POST') {
+        return jsonResponse(200, draft);
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    await expect(api.reconnectHost('h/ssh')).resolves.toEqual(draft);
+
+    const call = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>).find(
+      ([url]) => url === '/api/v1/hosts/h%2Fssh/reconnect',
+    );
+    expect(call).toBeDefined();
+    const init = call![1];
+    expect(init.method).toBe('POST');
+    expect(init.credentials).toBe('same-origin');
+    expect((init.headers as Record<string, string>)['x-csrf-token']).toBe('csrf-reconnect');
+    expect((init.headers as Record<string, string>)['content-type']).toBeUndefined();
+    expect(init.body).toBeNull();
+  });
+
+  it('surfaces a safe reconnect ApiError with status, code, message and details', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(502, {
+        error: {
+          code: 'SSH_HOST_KEY_CHANGED',
+          message: 'The host key changed; accept the new fingerprint explicitly to continue.',
+          retryable: false,
+          requestId: 'req-reconnect',
+          details: {
+            connectionId: 'draft-r',
+            challenge: { challengeId: 'changed', kind: 'host_key_changed', fingerprint: 'SHA256:new' },
+          },
+        },
+      }),
+    );
+
+    let thrown: unknown;
+    try {
+      await api.reconnectHost('h-ssh');
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(api.ApiError);
+    const reconnectError = thrown as ApiErrorInstance;
+    expect(reconnectError.status).toBe(502);
+    expect(reconnectError.code).toBe('SSH_HOST_KEY_CHANGED');
+    expect(reconnectError.message).toBe(
+      'The host key changed; accept the new fingerprint explicitly to continue.',
+    );
+    expect(reconnectError.details).toEqual({
+      connectionId: 'draft-r',
+      challenge: { challengeId: 'changed', kind: 'host_key_changed', fingerprint: 'SHA256:new' },
+    });
+  });
+});
+
 describe('default unauthorized redirect', () => {
   it('redirects to /login preserving the current path and query', async () => {
     vi.resetModules();

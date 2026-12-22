@@ -26,6 +26,10 @@ export interface TerminalPaneProps {
    * detach. Additive: omitted by the G1 harness and pane tests.
    */
   inputHandle?: RefObject<TerminalInputHandle | null>;
+  /** Optional SSH reconnect action shown in the terminal error alert. */
+  onReconnectHost?: (() => void) | undefined;
+  /** Changing this value re-runs attach with a fresh single-use ticket. */
+  reconnectEpoch?: number | undefined;
 }
 
 /**
@@ -71,7 +75,13 @@ const XTERM_THEME = {
  * terminal bytes both ways; JSON control frames carry resize/ping. Abnormal
  * closes reconnect with a fresh single-use ticket and exponential backoff.
  */
-export default function TerminalPane({ projectId, terminal, inputHandle }: TerminalPaneProps) {
+export default function TerminalPane({
+  projectId,
+  terminal,
+  inputHandle,
+  onReconnectHost,
+  reconnectEpoch,
+}: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PaneStatus>('connecting');
   const [revoked, setRevoked] = useState(false);
@@ -82,6 +92,9 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
     if (host === null) {
       return;
     }
+    setStatus('connecting');
+    setRevoked(false);
+    setErrorMessage(null);
     const encoder = new TextEncoder();
 
     const term = new Terminal({
@@ -409,7 +422,7 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
       }
       term.dispose();
     };
-  }, [projectId, terminal.id, terminal.fontPx]);
+  }, [projectId, terminal.id, terminal.fontPx, reconnectEpoch]);
 
   return (
     <div className="terminal-pane wd-term-pane" data-wd-status={status} data-wd-terminal-id={terminal.id}>
@@ -426,7 +439,12 @@ export default function TerminalPane({ projectId, terminal, inputHandle }: Termi
       ) : null}
       {errorMessage !== null ? (
         <div className="error wd-term-error" role="alert">
-          {errorMessage}
+          <span>{errorMessage}</span>
+          {onReconnectHost !== undefined ? (
+            <button type="button" className="ghost" onClick={onReconnectHost}>
+              Reconnect SSH host
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>

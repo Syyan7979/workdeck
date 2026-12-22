@@ -27,6 +27,12 @@ export interface TerminalPaneSectionProps {
   onExitMobileFocus: () => void;
   onMenu: (anchorRect: CardAnchorRect) => void;
   onFontMenu: (anchorRect: CardAnchorRect) => void;
+  /** Incremented after a successful host reconnect to get a fresh attach attempt. */
+  reconnectEpoch?: number | undefined;
+  /** Opens the SSH host reconnect flow from the terminal error alert. */
+  onReconnectHost?: (() => void) | undefined;
+  /** Gates the reconnect action for non-SSH hosts. */
+  canReconnectHost?: boolean | undefined;
 }
 
 /** Reference key set, in the reference's order. */
@@ -53,7 +59,11 @@ export default function TerminalPaneSection({
   onExitMobileFocus,
   onMenu,
   onFontMenu,
+  reconnectEpoch,
+  onReconnectHost,
+  canReconnectHost,
 }: TerminalPaneSectionProps) {
+  const reconnectAction = canReconnectHost === false ? undefined : onReconnectHost;
   const inputHandle = useRef<TerminalInputHandle | null>(null);
   // Ctrl/Alt helper toggles arm the NEXT helper key for arrow sequences.
   const [armed, setArmed] = useState<ModifierState>(NO_MODIFIERS);
@@ -199,7 +209,14 @@ export default function TerminalPaneSection({
           <Icon name="more" />
         </button>
       </div>
-      <TerminalPane projectId={projectId} terminal={terminal} inputHandle={inputHandle} />
+      <TerminalPane
+        key={reconnectEpoch ?? 0}
+        projectId={projectId}
+        terminal={terminal}
+        inputHandle={inputHandle}
+        onReconnectHost={reconnectAction}
+        reconnectEpoch={reconnectEpoch}
+      />
       <div className="kbd-bar" aria-label="Helper keys">
         {KBD_KEYS.map((key) => {
           const modifierKey = key === 'Ctrl' ? 'ctrl' : key === 'Alt' ? 'alt' : null;

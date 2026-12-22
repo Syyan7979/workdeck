@@ -950,6 +950,146 @@ describe('terminal mutations', () => {
   });
 });
 
+describe('host reconnect mutation', () => {
+  it('POSTs reconnect and refetches hosts + active project detail/list once on ready, not on challenges', async () => {
+    let ready = false;
+    let hostFetches = 0;
+    let listFetches = 0;
+    let detailFetches = 0;
+    let artifactFetches = 0;
+    const host = () => ({
+      ...hostFixture,
+      kind: 'ssh',
+      connection: ready ? 'connected' : 'disconnected',
+    });
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/hosts') {
+        hostFetches += 1;
+        return jsonResponse(200, [host()]);
+      }
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [{ ...projectFixture, host: host() }]);
+      }
+      if (url === '/api/v1/projects/p1') {
+        detailFetches += 1;
+        return jsonResponse(200, {
+          project: { ...projectFixture, host: host() },
+          terminals: [terminalFixture],
+        });
+      }
+      if (url === '/api/v1/projects/p1/artifacts') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([]));
+      }
+      if (url === '/api/v1/hosts/h1/reconnect' && init?.method === 'POST') {
+        return jsonResponse(
+          200,
+          ready
+            ? { connectionId: 'draft-r', kind: 'ssh', state: 'ready' }
+            : {
+                connectionId: 'draft-r',
+                kind: 'ssh',
+                state: 'challenges',
+                challenges: [
+                  { challengeId: 'c1', kind: 'host_key_fingerprint', fingerprint: 'SHA256:x' },
+                ],
+              },
+        );
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      hosts: hooks.useHosts(),
+      projects: hooks.useProjects(),
+      detail: hooks.useProject('p1'),
+      artifacts: hooks.useArtifacts('p1'),
+      reconnect: hooks.useReconnectHost(),
+    }));
+    await until(() => {
+      expect(harness.read()?.hosts.data).toHaveLength(1);
+      expect(harness.read()?.projects.data).toHaveLength(1);
+      expect(harness.read()?.detail.data?.project.id).toBe('p1');
+      expect(harness.read()?.artifacts.data?.items).toEqual([]);
+    });
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([1, 1, 1, 1]);
+
+    await act(async () => {
+      const draft = await harness.read()?.reconnect.mutateAsync('h1');
+      expect(draft?.state).toBe('challenges');
+    });
+    await settle();
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([1, 1, 1, 1]);
+
+    ready = true;
+    await act(async () => {
+      const draft = await harness.read()?.reconnect.mutateAsync('h1');
+      expect(draft?.state).toBe('ready');
+    });
+    await until(() => expect(hostFetches).toBe(2));
+    await until(() => expect(listFetches).toBe(2));
+    await until(() => expect(detailFetches).toBe(2));
+    await settle();
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([2, 2, 2, 1]);
+
+    const post = (fetchMock.mock.calls as unknown as Array<[string, RequestInit | undefined]>).find(
+      ([url]) => url === '/api/v1/hosts/h1/reconnect',
+    );
+    expect(post?.[1]?.method).toBe('POST');
+    expect(post?.[1]?.credentials).toBe('same-origin');
+  });
+
+  it('useInvalidateAfterReconnect refreshes hosts and one project detail/list once without touching artifacts', async () => {
+    let hostFetches = 0;
+    let listFetches = 0;
+    let detailFetches = 0;
+    let artifactFetches = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/hosts') {
+        hostFetches += 1;
+        return jsonResponse(200, [hostFixture]);
+      }
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [projectFixture]);
+      }
+      if (url === '/api/v1/projects/p1') {
+        detailFetches += 1;
+        return jsonResponse(200, { project: projectFixture, terminals: [terminalFixture] });
+      }
+      if (url === '/api/v1/projects/p1/artifacts') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([]));
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      hosts: hooks.useHosts(),
+      projects: hooks.useProjects(),
+      detail: hooks.useProject('p1'),
+      artifacts: hooks.useArtifacts('p1'),
+      invalidate: hooks.useInvalidateAfterReconnect(),
+    }));
+    await until(() => {
+      expect(harness.read()?.hosts.data).toHaveLength(1);
+      expect(harness.read()?.projects.data).toHaveLength(1);
+      expect(harness.read()?.detail.data?.project.id).toBe('p1');
+      expect(harness.read()?.artifacts.data?.items).toEqual([]);
+    });
+
+    act(() => {
+      harness.read()?.invalidate('p1');
+    });
+    await until(() => expect(hostFetches).toBe(2));
+    await until(() => expect(listFetches).toBe(2));
+    await until(() => expect(detailFetches).toBe(2));
+    await settle();
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([2, 2, 2, 1]);
+  });
+});
+
 describe('push hooks', () => {
   it('loads the public key and subscriptions and invalidates after create/delete', async () => {
     const record = {

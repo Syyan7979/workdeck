@@ -29,6 +29,16 @@ const api = vi.hoisted(() => {
   const calls: Array<{ name: string; vars: unknown }> = [];
   const sent: string[] = [];
   const clipboardWrites: string[] = [];
+  const invalidateReconnectCalls: string[] = [];
+  const reconnect = {
+    calls: [] as string[],
+    result: {
+      connectionId: 'draft-reconnect',
+      kind: 'ssh',
+      state: 'ready',
+      host: { id: 'h-ssh', kind: 'ssh', label: 'dev@ssh.example.test', connection: 'connected' },
+    } as unknown,
+  };
   const env = { mobile: false };
   const state: {
     project: unknown;
@@ -63,7 +73,8 @@ const api = vi.hoisted(() => {
     activityReadError: unknown;
     detailIsError: boolean;
     detailError: unknown;
-  } = { project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null, detailIsError: false, detailError: null };
+    paneMounts: number;
+  } = { paneMounts: 0, project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null, detailIsError: false, detailError: null };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
@@ -116,7 +127,7 @@ const api = vi.hoisted(() => {
     isPending: false,
   });
 
-  return { calls, sent, clipboardWrites, env, state, mutation, record };
+  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, env, state, mutation, record };
 });
 
 vi.mock('../../api/hooks', async () => {
@@ -159,6 +170,9 @@ vi.mock('../../api/hooks', async () => {
   useStopTerminal: () => api.mutation('stopTerminal'),
   useRestartTerminal: () => api.mutation('restartTerminal'),
   useDeleteTerminal: () => api.mutation('deleteTerminal'),
+  useInvalidateAfterReconnect: () => (projectId: string) => {
+    api.invalidateReconnectCalls.push(projectId);
+  },
   useActivityEvents: () => undefined,
   usePreferences: () => ({
     data: { sounds: true, pushEnabled: false, version: 1 },
@@ -202,6 +216,10 @@ vi.mock('../../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/client')>();
   return {
     ...actual,
+    reconnectHost: async (hostId: string) => {
+      api.reconnect.calls.push(hostId);
+      return api.reconnect.result;
+    },
     fetchBranches: async () => ({ currentBranch: 'feature/current', head: 'abc123', branches: [{ ref: 'refs/heads/feature/current', label: 'feature/current', kind: 'local', commit: 'abc123' },{ref:'refs/remotes/origin/release',label:'origin/release',kind:'remote',commit:'def456'}], worktreeEnabled: true }),
     planWorktree: async (_id: string, body: { branch: string }) => {
       api.state.planId += 1;
@@ -217,7 +235,11 @@ vi.mock('../../terminal/TerminalPane', async () => {
     projectId: string;
     terminal: { id: string; fontPx: number };
     inputHandle?: { current: { send: (data: string) => void } | null };
+    onReconnectHost?: (() => void) | undefined;
   }) => {
+    useEffect(() => {
+      api.state.paneMounts += 1;
+    }, []);
     useEffect(() => {
       if (props.inputHandle !== undefined) {
         props.inputHandle.current = {
@@ -232,11 +254,25 @@ vi.mock('../../terminal/TerminalPane', async () => {
         }
       };
     });
-    return createElement('div', {
-      className: 'wd-term-pane',
-      'data-wd-status': 'attached',
-      'data-wd-terminal-id': props.terminal.id,
-    });
+    return createElement(
+      'div',
+      {
+        className: 'wd-term-pane',
+        'data-wd-status': 'attached',
+        'data-wd-terminal-id': props.terminal.id,
+      },
+      props.onReconnectHost !== undefined
+        ? createElement(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'pane-reconnect',
+              onClick: props.onReconnectHost,
+            },
+            'Reconnect SSH host',
+          )
+        : null,
+    );
   };
   return { default: Stub };
 });
@@ -249,6 +285,16 @@ const host: Host = {
   label: 'Local machine',
   hostname: 'devbox01',
   connection: 'connected',
+};
+
+const sshHost: Host = {
+  id: 'h-ssh',
+  kind: 'ssh',
+  label: 'dev@ssh.example.test',
+  hostname: 'ssh.example.test',
+  port: 22,
+  username: 'dev',
+  connection: 'disconnected',
 };
 
 function makeProject(overrides: Partial<Project> = {}): Project {
@@ -399,6 +445,15 @@ beforeEach(() => {
   api.calls.length = 0;
   api.sent.length = 0;
   api.clipboardWrites.length = 0;
+  api.invalidateReconnectCalls.length = 0;
+  api.reconnect.calls.length = 0;
+  api.reconnect.result = {
+    connectionId: 'draft-reconnect',
+    kind: 'ssh',
+    state: 'ready',
+    host: { id: 'h-ssh', kind: 'ssh', label: 'dev@ssh.example.test', connection: 'connected' },
+  };
+  api.state.paneMounts = 0;
   api.env.mobile = false;
   api.state.project = makeProject();
   api.state.terminals = [
@@ -1253,6 +1308,107 @@ describe('new terminal modal', () => {
 });
 
 // --- mobile flow -------------------------------------------------------------
+
+describe('SSH host reconnect', () => {
+  function hostReconnectButton(): HTMLButtonElement | null {
+    return container?.querySelector<HTMLButtonElement>('.topbar button[aria-label="Reconnect SSH host"]') ?? null;
+  }
+
+  it('shows a topbar reconnect action only for disconnected SSH hosts and opens the dialog', () => {
+    api.state.project = makeProject({ host: sshHost });
+    renderWorkspace();
+    expect(text('.topbar .host')).toContain('SSH · ssh.example.test');
+    const button = hostReconnectButton();
+    expect(button).not.toBeNull();
+    expect(button?.getAttribute('title')).toBe('Reconnect SSH host');
+    click(button);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Reconnect SSH host');
+    expect(dialog?.textContent).toContain('dev@ssh.example.test');
+  });
+
+  it('hides the topbar reconnect action for non-SSH hosts', () => {
+    api.state.project = makeProject({
+      host: { ...host, connection: 'disconnected' },
+    });
+    renderWorkspace();
+    expect(hostReconnectButton()).toBeNull();
+  });
+
+  it('hides the topbar reconnect action for connected SSH hosts', () => {
+    api.state.project = makeProject({
+      host: { ...sshHost, connection: 'connected' },
+    });
+    renderWorkspace();
+    expect(hostReconnectButton()).toBeNull();
+  });
+
+  it('offers Reconnect SSH host from the terminal action menu for SSH hosts only', async () => {
+    api.state.project = makeProject({ host: sshHost });
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card .dots')[0] ?? null);
+    const menu = container?.querySelector('.menu');
+    const reconnectItem = [...(menu?.querySelectorAll('button') ?? [])].find((button) =>
+      button.textContent?.includes('Reconnect SSH host'),
+    );
+    expect(reconnectItem).toBeDefined();
+    click(reconnectItem);
+    await settle();
+    expect(container?.querySelector('.menu')).toBeNull();
+    expect(container?.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe(
+      'Reconnect SSH host',
+    );
+  });
+
+  it('does not offer the SSH reconnect menu item for local hosts', () => {
+    renderWorkspace();
+    click(container?.querySelectorAll('.terminal-card .dots')[0] ?? null);
+    const menuButtons = [...(container?.querySelectorAll('.menu button') ?? [])];
+    expect(menuButtons.some((button) => button.textContent?.includes('Reconnect SSH host'))).toBe(
+      false,
+    );
+  });
+
+  it('remounts the terminal pane, keeps the selected terminal and toasts after reconnect success', async () => {
+    api.state.project = makeProject({ host: sshHost });
+    renderWorkspace();
+    expect(api.state.paneMounts).toBe(1);
+    expect(text('.terminal-header strong')).toBe('Main');
+
+    click(hostReconnectButton());
+    const dialog = container?.querySelector('[role="dialog"]');
+    click(
+      [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === 'Reconnect',
+      ) ?? null,
+    );
+    await settle();
+
+    expect(api.reconnect.calls).toEqual(['h-ssh']);
+    expect(api.invalidateReconnectCalls).toContain('p1');
+    expect(toastText()).toBe('SSH host reconnected');
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+    expect(api.state.paneMounts).toBe(2);
+    expect(text('.terminal-header strong')).toBe('Main');
+    expect(
+      container
+        ?.querySelector('.wd-term-pane')
+        ?.getAttribute('data-wd-terminal-id'),
+    ).toBe('t1');
+  });
+
+  it('opens the reconnect dialog from the terminal pane error affordance', async () => {
+    api.state.project = makeProject({ host: sshHost });
+    renderWorkspace();
+    const paneReconnect = container?.querySelector('[data-testid="pane-reconnect"]');
+    expect(paneReconnect).not.toBeNull();
+    click(paneReconnect);
+    await settle();
+    expect(container?.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe(
+      'Reconnect SSH host',
+    );
+  });
+});
 
 describe('mobile flow', () => {
   it('focuses the selected terminal, lists via back, then returns to sessions', () => {

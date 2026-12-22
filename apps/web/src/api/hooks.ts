@@ -61,7 +61,7 @@ import {
   saveBlobFile,
   type SessionResponse,
 } from './client';
-import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree } from './client';
+import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree, reconnectHost } from './client';
 import {
   installNotificationSoundUnlock,
   playNotificationSound,
@@ -152,6 +152,57 @@ export const projectKeys = {
   list: (query?: string) => [...projectKeys.all, 'list', query ?? ''] as const,
   detail: (projectId: string) => [...projectKeys.all, 'detail', projectId] as const,
 };
+
+/**
+ * After an SSH host reconnects, refresh the authoritative host list and the
+ * affected project detail/list once. Never invalidate every project-scoped
+ * query (artifact/directory hooks) — that caused the earlier refetch storm.
+ */
+function invalidateHostReconnectQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  projectId?: string,
+): void {
+  void queryClient.invalidateQueries({ queryKey: hostKeys.all });
+  if (projectId === undefined) {
+    // Only detail queries, never the whole ['projects'] prefix: artifact
+    // queries are keyed under ['projects', id, 'artifacts'].
+    void queryClient.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === projectKeys.all[0] && query.queryKey[1] === 'detail',
+    });
+  } else {
+    void queryClient.invalidateQueries({ queryKey: projectKeys.detail(projectId) });
+  }
+  void queryClient.invalidateQueries({ queryKey: projectKeys.list() });
+}
+
+/**
+ * POST /hosts/:id/reconnect. A reconnect draft is only a host-status change
+ * once it reaches `ready`; challenge states do not invalidate anything.
+ */
+export function useReconnectHost() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (variables: string | { hostId: string }) =>
+      reconnectHost(typeof variables === 'string' ? variables : variables.hostId),
+    onSuccess: (draft) => {
+      if (draft.state === 'ready') {
+        invalidateHostReconnectQueries(queryClient);
+      }
+    },
+  });
+}
+
+/** Refresh hosts + one project's detail/list after an explicit reconnect. */
+export function useInvalidateAfterReconnect() {
+  const queryClient = useQueryClient();
+  return React.useCallback(
+    (projectId: string) => {
+      invalidateHostReconnectQueries(queryClient, projectId);
+    },
+    [queryClient],
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Artifacts (G4A fixed backend contract)

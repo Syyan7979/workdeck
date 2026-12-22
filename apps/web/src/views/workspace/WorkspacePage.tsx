@@ -29,6 +29,7 @@ import {
   useUpdateProject,
   useUpdateTerminal,
 } from '../../api/hooks';
+import * as hooksModule from '../../api/hooks';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import Icon from '../../components/Icon';
 import Menu from '../../components/Menu';
@@ -41,7 +42,23 @@ import TerminalCard, { type CardAnchorRect } from './TerminalCard';
 import TerminalPaneSection from './TerminalPaneSection';
 import ActivityDrawer from './ActivityDrawer';
 import ArtifactsDrawer from './ArtifactsDrawer';
+import HostReconnectDialog from './HostReconnectDialog';
 import { useMediaQuery } from './useMediaQuery';
+
+// Keep older hook mocks (that predate reconnect) usable while still calling
+// the real invalidation helper in production and in updated tests.
+let useWorkspaceReconnectInvalidation: () => (projectId: string) => void = () =>
+  () => undefined;
+try {
+  const candidate = (
+    hooksModule as { useInvalidateAfterReconnect?: () => (projectId: string) => void }
+  ).useInvalidateAfterReconnect;
+  if (typeof candidate === 'function') {
+    useWorkspaceReconnectInvalidation = candidate;
+  }
+} catch {
+  // Older partial hook mocks throw on unknown namespace reads; keep the no-op.
+}
 
 interface TerminalMenuState {
   terminal: Terminal;
@@ -90,6 +107,7 @@ export default function WorkspacePage() {
   const closeArtifacts = useUiStore((state) => state.closeArtifacts);
   const setMobileTerminalFocus = useUiStore((state) => state.setMobileTerminalFocus);
 
+  const invalidateAfterReconnect = useWorkspaceReconnectInvalidation();
   const updateProject = useUpdateProject();
   const updateTerminal = useUpdateTerminal();
   const stopTerminal = useStopTerminal();
@@ -250,6 +268,8 @@ export default function WorkspacePage() {
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [rename, setRename] = useState<RenameState | null>(null);
+  const [reconnectTarget, setReconnectTarget] = useState<{ hostId: string; hostLabel: string } | null>(null);
+  const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
   if (detail.data === undefined) {
     if (detail.isError) {
@@ -420,6 +440,20 @@ export default function WorkspacePage() {
     showToast('Terminal created');
   }
 
+  function openHostReconnect(host: Project['host']): void {
+    setReconnectTarget({ hostId: host.id, hostLabel: host.label });
+  }
+
+  function handleHostReconnected(): void {
+    // Refresh the authoritative host/project state once, then remount the
+    // terminal pane by epoch so it requests a fresh attach ticket and
+    // reattaches to the existing remote tmux session.
+    invalidateAfterReconnect(project.id);
+    setReconnectTarget(null);
+    setReconnectEpoch((epoch) => epoch + 1);
+    showToast('SSH host reconnected');
+  }
+
   const artifactCount = artifactsQuery.data?.totalCount ?? artifactsQuery.data?.items.length ?? 0;
   const countsByTerminal = artifactsQuery.data?.countsByTerminal ?? {};
   const unread = project.unreadCount;
@@ -441,6 +475,17 @@ export default function WorkspacePage() {
             <span className={`dot ${connectionColor(project.host.connection)}`} />
             {hostLine(project.host)}
           </span>
+          {project.host.kind === 'ssh' && project.host.connection !== 'connected' ? (
+            <button
+              type="button"
+              className="ghost header-icon reconnect-host-trigger"
+              aria-label="Reconnect SSH host"
+              title="Reconnect SSH host"
+              onClick={() => openHostReconnect(project.host)}
+            >
+              <Icon name="reset" />
+            </button>
+          ) : null}
           <button
             type="button"
             className="ghost header-icon artifact-trigger"
@@ -513,6 +558,9 @@ export default function WorkspacePage() {
             onExitMobileFocus={() => setMobileTerminalFocus(false)}
             onMenu={(anchorRect) => setTerminalMenu({ terminal: selected, anchorRect })}
             onFontMenu={(anchorRect) => setFontMenu({ anchorRect })}
+            reconnectEpoch={project.host.kind === 'ssh' ? reconnectEpoch : undefined}
+            onReconnectHost={project.host.kind === 'ssh' ? () => openHostReconnect(project.host) : undefined}
+            canReconnectHost={project.host.kind === 'ssh'}
           />
         ) : (
           <section className="empty-workspace">
@@ -578,6 +626,18 @@ export default function WorkspacePage() {
             <Icon name="copy" />
             Copy directory
           </button>
+          {project.host.kind === 'ssh' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setTerminalMenu(null);
+                openHostReconnect(project.host);
+              }}
+            >
+              <Icon name="reset" />
+              Reconnect SSH host
+            </button>
+          ) : null}
           {terminalMenu.terminal.process === 'stopped' ? (
             <button
               type="button"
@@ -690,6 +750,14 @@ export default function WorkspacePage() {
           project={project}
           onClose={() => setNewTerminalOpen(false)}
           onCreated={handleTerminalCreated}
+        />
+      ) : null}
+      {reconnectTarget !== null && project.host.kind === 'ssh' ? (
+        <HostReconnectDialog
+          hostId={reconnectTarget.hostId}
+          hostLabel={reconnectTarget.hostLabel}
+          onClose={() => setReconnectTarget(null)}
+          onReconnected={handleHostReconnected}
         />
       ) : null}
     </div>

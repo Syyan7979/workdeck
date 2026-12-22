@@ -34,7 +34,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { and, eq } from 'drizzle-orm';
 import type { Host } from '@workdeck/shared';
-import { ERROR_CODES } from '@workdeck/shared';
+import {
+  ERROR_CODES,
+  HOST_AUTH_KINDS,
+  SSH_HOSTNAME_PATTERN,
+  SSH_USERNAME_PATTERN,
+  type HostAuthKind,
+} from '@workdeck/shared';
 import { hosts as hostsTable, type Host as HostRow } from '@workdeck/database';
 import { AppError } from '../errors.js';
 import { toHostDTO } from '../serialize.js';
@@ -50,8 +56,6 @@ import {
   classifySshFailure,
   knownHostsPath,
   runTarget,
-  SSH_HOSTNAME_PATTERN,
-  SSH_USERNAME_PATTERN,
   targetHostOf,
   type SshFailureKind,
   type TargetHost,
@@ -62,8 +66,8 @@ import { resolveTargetHome } from './fsops.js';
 
 export const DEFAULT_DRAFT_TTL_MS = 10 * 60 * 1000;
 
-export type HostAuthKind = 'config' | 'key' | 'agent' | 'password';
-export const HOST_AUTH_KINDS: readonly HostAuthKind[] = ['config', 'key', 'agent', 'password'];
+export { HOST_AUTH_KINDS };
+export type { HostAuthKind };
 
 export type DraftChallengeKind = 'host_key_fingerprint' | 'host_key_changed' | 'key_passphrase' | 'password';
 
@@ -195,6 +199,7 @@ function sshTargetOf(draft: DraftRecord): TargetHost {
     hostname: draft.hostname ?? null,
     port: draft.port ?? null,
     username: draft.username ?? null,
+    authKind: draft.authKind ?? null,
   };
 }
 
@@ -242,6 +247,22 @@ export class HostConnectionStore {
       draft.interactive = undefined;
       draft.secret = undefined;
     }
+  }
+
+  /**
+   * Cancel every reconnect draft bound to a persisted host (its target was
+   * edited). Dropping them from the store ensures an old-target draft can
+   * neither answer challenges/browse nor finalize over the edited row.
+   */
+  cancelReconnectDraftsForHost(hostId: string): number {
+    let cancelled = 0;
+    for (const draft of [...this.drafts.values()]) {
+      if (draft.reconnectHostId === hostId) {
+        this.destroy(draft);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
   }
 
   private requireDraft(userId: string, connectionId: string): DraftRecord {
@@ -693,6 +714,13 @@ export class HostConnectionStore {
   // -------------------------------------------------------------------------
 
   private finalizeReady(draft: DraftRecord): HostDraftSnapshot {
+    if (this.drafts.get(draft.id) !== draft) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Host connection draft is no longer valid; start a new one.',
+        { status: 409, field: 'connectionId' },
+      );
+    }
     draft.interactive?.cancel();
     draft.interactive = undefined;
     draft.pendingChallenge = undefined;
@@ -719,6 +747,21 @@ export class HostConnectionStore {
         .where(eq(hostsTable.id, draft.reconnectHostId))
         .get();
       if (existing === undefined || existing.kind !== 'ssh') throw reconnectHostNotFound();
+      // A reconnect draft may only finalize against the exact stored target
+      // it was created for: a PATCH in between must not be overwritten by
+      // old-target credentials/host-key trust.
+      if (
+        existing.hostname !== draft.hostname ||
+        existing.port !== draft.port ||
+        existing.username !== draft.username ||
+        existing.authKind !== draft.authKind
+      ) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          'Host target changed; start a new reconnect draft.',
+          { status: 409, field: 'connectionId' },
+        );
+      }
       this.database.db
         .update(hostsTable)
         .set({

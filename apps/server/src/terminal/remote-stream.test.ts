@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
@@ -15,6 +16,19 @@ import { runTarget, type TargetHost } from '../target/runner.js';
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function unusedPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
 
 describe('real SSH terminal stream', () => {
   let harness: SshdHarness;
@@ -106,9 +120,13 @@ describe('real SSH terminal stream', () => {
     cleanupTestDir(test.dir);
   });
 
-  async function ticket(mode: 'write' | 'observe' = 'write', takeover = false): Promise<string> {
+  async function ticket(
+    mode: 'write' | 'observe' = 'write',
+    takeover = false,
+    targetTerminalId = terminalId,
+  ): Promise<string> {
     const response = await test.app.inject({
-      method: 'POST', url: `/api/v1/projects/${projectId}/terminals/${terminalId}/attach-ticket`,
+      method: 'POST', url: `/api/v1/projects/${projectId}/terminals/${targetTerminalId}/attach-ticket`,
       headers: authHeaders(session), payload: { cols: 80, rows: 24, mode, takeover },
     });
     expect(response.statusCode, response.body).toBe(200);
@@ -325,6 +343,118 @@ describe('real SSH terminal stream', () => {
       Buffer.concat(attached.output).includes(Buffer.from('after-reconnect-ok')),
     );
     attached.socket.close();
+  }, 90_000);
+
+  it('recovers an unreachable SSH target via PATCH + challenge and attaches a new terminal over WSS', async () => {
+    const closedPort = await unusedPort();
+    const patchWrong = await test.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hosts/${hostId}`,
+      headers: authHeaders(session),
+      payload: { port: closedPort },
+    });
+    expect(patchWrong.statusCode, patchWrong.body).toBe(200);
+    expect((patchWrong.json() as { connection: string }).connection).toBe('unknown');
+
+    const patchRight = await test.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hosts/${hostId}`,
+      headers: authHeaders(session),
+      payload: {
+        hostname: harness.hostname,
+        port: harness.port,
+        username: harness.username,
+        authKind: 'key',
+      },
+    });
+    expect(patchRight.statusCode, patchRight.body).toBe(200);
+    const patchedHost = patchRight.json() as {
+      id: string;
+      connection: string;
+      authKind?: string;
+      label: string;
+    };
+    expect(patchedHost.id).toBe(hostId);
+    expect(patchedHost.connection).toBe('unknown');
+    expect(patchedHost.authKind).toBe('key');
+    expect(patchedHost.label).toBe(
+      `${harness.username}@${harness.hostname}:${String(harness.port)}`,
+    );
+
+    // Trust was reset by PATCH: reconnect must present an explicit challenge
+    // even for the same host key already present in known_hosts.
+    const reconnect = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/hosts/${hostId}/reconnect`,
+      headers: authHeaders(session),
+    });
+    expect(reconnect.statusCode, reconnect.body).toBe(200);
+    const reconnectBody = reconnect.json() as {
+      connectionId: string;
+      state: string;
+      challenges?: Array<{ challengeId: string; kind: string; fingerprint?: string }>;
+    };
+    expect(reconnectBody.state).toBe('challenges');
+    expect(reconnectBody.challenges?.[0]?.kind).toBe('host_key_fingerprint');
+    expect(reconnectBody.challenges?.[0]?.fingerprint).toBe(await harness.hostKeyFingerprint());
+    const accepted = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/host-connections/${reconnectBody.connectionId}/challenges/${reconnectBody.challenges![0]!.challengeId}`,
+      headers: authHeaders(session),
+      payload: { accepted: true },
+    });
+    expect(accepted.statusCode, accepted.body).toBe(200);
+    expect((accepted.json() as { state: string }).state).toBe('ready');
+
+    const projectResponse = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}`,
+      headers: { cookie: session.jar.header() },
+    });
+    expect(projectResponse.statusCode, projectResponse.body).toBe(200);
+    const project = projectResponse.json() as {
+      project: { id: string; host: { id: string; connection: string; authKind?: string } };
+    };
+    expect(project.project.id).toBe(projectId);
+    expect(project.project.host.id).toBe(hostId);
+    expect(project.project.host.connection).toBe('connected');
+    expect(project.project.host.authKind).toBe('key');
+
+    const created = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/terminals`,
+      headers: authHeaders(session),
+      payload: { name: 'Recovered shell', directory: { mode: 'root' }, launch: { runtime: 'shell' } },
+    });
+    expect(created.statusCode, created.body).toBe(202);
+    const operation = created.json() as { state: string; result?: { id: string } };
+    expect(operation.state).toBe('succeeded');
+    const newTerminalId = operation.result!.id;
+
+    const attached = await connect(await ticket('write', false, newTerminalId));
+    try {
+      await attached.until(() => attached.frames.some((frame) => frame.type === 'ready'));
+      attached.socket.send(Buffer.from('printf "recovered-attach-ok\\n"\n'));
+      await attached.until(() =>
+        Buffer.concat(attached.output).includes(Buffer.from('recovered-attach-ok')),
+      );
+    } finally {
+      attached.socket.close();
+      await new Promise<void>((resolve) => {
+        if (attached.socket.readyState === WebSocket.CLOSED) resolve();
+        else attached.socket.once('close', () => resolve());
+      });
+      await execFileAsync('ssh', [
+        '-p', String(harness.port),
+        '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`,
+        '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'BatchMode=yes',
+        '-i', harness.keys.plain.privatePath,
+        `${harness.username}@${harness.hostname}`,
+        '--',
+        `tmux -L '${tmuxSocketName(projectId)}' -f /dev/null kill-session -t '${tmuxSessionName(newTerminalId)}'`,
+      ]).catch(() => undefined);
+    }
   }, 90_000);
 
 });

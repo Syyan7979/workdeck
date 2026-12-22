@@ -5,19 +5,7 @@
  * `unknown` where not yet observed, never fabricated.
  */
 import os from 'node:os';
-import type {
-  ConnectionState,
-  DirectoryMode,
-  ErrorObject,
-  FontPxValue,
-  GitInfo,
-  Host,
-  Operation,
-  OperationState,
-  Project,
-  Runtime,
-  Terminal,
-} from '@workdeck/shared';
+import { HOST_AUTH_KINDS, type ConnectionState, type DirectoryMode, type ErrorObject, type FontPxValue, type GitInfo, type Host, type HostAuthKind, type Operation, type OperationState, type Project, type Runtime, type Terminal } from '@workdeck/shared';
 import type {
   Host as HostRow,
   Operation as OperationRow,
@@ -39,13 +27,22 @@ export interface ProjectCounts {
  * backend observation, not a stored copy.
  */
 export function toHostDTO(row: HostRow, connection: ConnectionState = 'connected'): Host {
-  return {
+  const isLocal = row.kind === 'local';
+  const dto: Host = {
     id: row.id,
-    kind: row.kind === 'local' ? 'local' : 'ssh',
+    kind: isLocal ? 'local' : 'ssh',
     label: row.label,
-    hostname: os.hostname(),
+    hostname: isLocal ? os.hostname() : (row.hostname ?? os.hostname()),
     connection,
   };
+  if (!isLocal) {
+    if (row.port !== null) dto.port = row.port;
+    if (row.username !== null) dto.username = row.username;
+    if (row.authKind !== null && HOST_AUTH_KINDS.includes(row.authKind as HostAuthKind)) {
+      dto.authKind = row.authKind as HostAuthKind;
+    }
+  }
+  return dto;
 }
 
 /**

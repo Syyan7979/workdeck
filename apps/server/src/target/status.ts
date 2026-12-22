@@ -9,7 +9,7 @@
  * Also caches each ssh host's `$HOME` (probed once per host, refreshed
  * every few minutes) for `~` expansion on browse/probe endpoints.
  */
-import type { ConnectionState, Host } from '@workdeck/shared';
+import { HOST_AUTH_KINDS, type ConnectionState, type Host, type HostAuthKind } from '@workdeck/shared';
 import type { Host as HostRow } from '@workdeck/database';
 import { classifySshFailure, runTarget, targetHostOf } from './runner.js';
 import { resolveTargetHome } from './fsops.js';
@@ -41,17 +41,16 @@ export class HostStatusCache {
   }
 
   /**
-   * Drop cached status + inflight probe for a host (explicit reconnect
-   * start/finish/failure must never serve the previous 10s-TTL answer).
+   * Drop cached status + home + inflight probe for a host. Any host target
+   * edit or reconnect lifecycle change invalidates both caches and bumps the
+   * generation so an in-flight probe for the old target cannot repopulate the
+   * cache with stale connected/disconnected/home values.
    */
   invalidate(hostId: string): void {
     this.status.delete(hostId);
-    const hadInflight = this.inflight.delete(hostId);
-    // Only an in-flight probe can later repopulate stale state; bump the
-    // generation so its result is discarded instead of cached.
-    if (hadInflight) {
-      this.generations.set(hostId, (this.generations.get(hostId) ?? 0) + 1);
-    }
+    this.homes.delete(hostId);
+    this.inflight.delete(hostId);
+    this.generations.set(hostId, (this.generations.get(hostId) ?? 0) + 1);
   }
 
   /** Live status of a persisted host row (probed, briefly cached). */
@@ -96,8 +95,11 @@ export class HostStatusCache {
   async homeOf(host: HostRow, dataDir: string): Promise<string> {
     const cached = this.homes.get(host.id);
     if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
+    const generation = this.generations.get(host.id) ?? 0;
     const value = await resolveTargetHome(targetHostOf(host), dataDir);
-    this.homes.set(host.id, { value, expiresAt: Date.now() + HOME_TTL_MS });
+    if ((this.generations.get(host.id) ?? 0) === generation) {
+      this.homes.set(host.id, { value, expiresAt: Date.now() + HOME_TTL_MS });
+    }
     return value;
   }
 }
@@ -123,5 +125,8 @@ export function toSshHostDTO(row: HostRow, connection: ConnectionState): Host {
   if (row.hostname !== null) dto.hostname = row.hostname;
   if (row.port !== null) dto.port = row.port;
   if (row.username !== null) dto.username = row.username;
+  if (row.authKind !== null && HOST_AUTH_KINDS.includes(row.authKind as HostAuthKind)) {
+    dto.authKind = row.authKind as HostAuthKind;
+  }
   return dto;
 }

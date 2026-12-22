@@ -26,9 +26,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { ERROR_CODES } from '@workdeck/shared';
+import { ERROR_CODES, SSH_HOSTNAME_PATTERN, SSH_USERNAME_PATTERN } from '@workdeck/shared';
 import { AppError } from '../errors.js';
 import { resolveDataDir } from '../terminal/manager.js';
+
+export { SSH_HOSTNAME_PATTERN, SSH_USERNAME_PATTERN };
 
 const execFileAsync = promisify(execFile);
 
@@ -42,6 +44,8 @@ export interface TargetHost {
   hostname: string | null;
   port: number | null;
   username: string | null;
+  /** Credential source of an ssh target (part of the control-master identity). */
+  authKind?: string | null;
 }
 
 /**
@@ -54,11 +58,18 @@ export function targetHostOf(row: {
   hostname: string | null;
   port: number | null;
   username: string | null;
+  authKind?: string | null;
 }): TargetHost {
   if (row.kind !== 'local' && row.kind !== 'ssh') {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Unknown host kind.');
   }
-  return { kind: row.kind, hostname: row.hostname, port: row.port, username: row.username };
+  return {
+    kind: row.kind,
+    hostname: row.hostname,
+    port: row.port,
+    username: row.username,
+    authKind: row.authKind ?? null,
+  };
 }
 
 export interface RunTargetOptions {
@@ -124,11 +135,41 @@ export function controlDir(dataDir: string): string {
   return path.join(dataDir, 'cm');
 }
 
-/** Deterministic control socket path for one (user,host,port) identity. */
+/**
+ * Deterministic control socket path for one ssh target identity. The
+ * credential source (authKind) is part of the identity so changing how a
+ * host authenticates can never reconnect through an old ControlMaster.
+ */
 export function controlPathFor(dataDir: string, host: TargetHost): string {
-  const identity = `${host.username ?? ''}@${host.hostname ?? ''}:${host.port ?? 22}`;
+  const identity = `${host.username ?? ''}@${host.hostname ?? ''}:${host.port ?? 22}|${host.authKind ?? ''}`;
   const digest = createHash('sha256').update(identity).digest('hex').slice(0, 16);
   return path.join(controlDir(dataDir), `cm-${digest}`);
+}
+
+/**
+ * Safely ask a live ControlMaster for `host` to exit, then remove its socket
+ * so the old authenticated transport can never be reused after a target edit.
+ * A missing/stale socket is a no-op; failures never become API errors.
+ */
+export async function closeControlMaster(dataDir: string, host: TargetHost): Promise<void> {
+  if (host.kind !== 'ssh') return;
+  const socket = controlPathFor(dataDir, host);
+  if (fs.existsSync(socket)) {
+    try {
+      await execFileAsync(
+        'ssh',
+        ['-o', `ControlPath=${socket}`, '-O', 'exit', 'workdeck@127.0.0.1'],
+        { timeout: 3_000, windowsHide: true },
+      );
+    } catch {
+      // No live master (or it already exited): the socket is unusable either way.
+    }
+    try {
+      fs.rmSync(socket, { force: true });
+    } catch {
+      // Best effort: the identity/generation path change still prevents reuse.
+    }
+  }
 }
 
 /**
@@ -141,10 +182,6 @@ export function sshConfigFileOverride(): string | null {
   const value = process.env['WORKDECK_SSH_CONFIG'];
   return value !== undefined && value.trim() !== '' ? value : null;
 }
-
-/** Hostname accepted for ssh targets (no shell-relevant metacharacters). */
-export const SSH_HOSTNAME_PATTERN = /^[A-Za-z0-9._:-]+$/;
-export const SSH_USERNAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 /**
  * The exact ssh argument vector for a remote command. Exposed so the

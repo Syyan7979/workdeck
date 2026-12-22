@@ -18,6 +18,7 @@ import {
   DownloadZipBodySchema,
   ErrorBodySchema,
   FontPx,
+  HostPatchBodySchema,
   HostSchema,
   OperationSchema,
   PatchProjectBodySchema,
@@ -78,6 +79,45 @@ describe('HostSchema', () => {
     expect(HostSchema.safeParse({ ...host, kind: 'wsl' }).success).toBe(false);
     expect(HostSchema.safeParse({ ...host, port: 0 }).success).toBe(false);
     expect(HostSchema.safeParse({ ...host, port: 1.5 }).success).toBe(false);
+  });
+
+  it('accepts an optional ssh authKind and omits it on local hosts', () => {
+    for (const authKind of ['config', 'key', 'agent', 'password']) {
+      expect(HostSchema.parse({ ...host, authKind }).authKind).toBe(authKind);
+    }
+    expect(HostSchema.safeParse({ ...host, authKind: 'token' }).success).toBe(false);
+    const local = { id: 'host-local', kind: 'local', label: 'This machine', connection: 'connected' };
+    expect(HostSchema.parse(local).authKind).toBeUndefined();
+  });
+});
+
+describe('HostPatchBodySchema', () => {
+  it('accepts each editable field alone and combined', () => {
+    expect(HostPatchBodySchema.parse({ hostname: 'devbox.example' })).toEqual({
+      hostname: 'devbox.example',
+    });
+    expect(HostPatchBodySchema.parse({ port: 2222 })).toEqual({ port: 2222 });
+    expect(HostPatchBodySchema.parse({ username: 'deploy_user' })).toEqual({
+      username: 'deploy_user',
+    });
+    for (const authKind of ['config', 'key', 'agent', 'password']) {
+      expect(HostPatchBodySchema.parse({ authKind }).authKind).toBe(authKind);
+    }
+    const full = { hostname: 'box.internal', port: 2200, username: 'yan', authKind: 'key' };
+    expect(HostPatchBodySchema.parse(full)).toEqual(full);
+  });
+
+  it('rejects empty, unknown-key, invalid identity and secret-bearing bodies', () => {
+    expect(HostPatchBodySchema.safeParse({}).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ hostname: 'box', password: 'secret' }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ hostname: '' }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ hostname: 'bad host' }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ username: 'bad user' }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ port: 0 }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ port: 65536 }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ port: 22.5 }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse({ authKind: 'token' }).success).toBe(false);
+    expect(HostPatchBodySchema.safeParse(undefined).success).toBe(false);
   });
 });
 

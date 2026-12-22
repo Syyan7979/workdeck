@@ -185,7 +185,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     ...(options.artifactLimits !== undefined ? { limits: options.artifactLimits } : {}),
   });
   manager.setArtifactRegistration(app.artifactRegistration, app.artifactRegistry);
-  await app.register(hostsPlugin, { ...database, hostStatus, dataDir });
+  await app.register(hostsPlugin, { ...database, hostStatus, dataDir, drafts: hostDrafts });
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(terminalsPlugin, { ...database, manager });

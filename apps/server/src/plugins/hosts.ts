@@ -23,10 +23,19 @@
  * state of the directory, probed on the target.
  */
 import path from 'node:path';
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
 import { hosts as hostsTable, type Host as HostRow } from '@workdeck/database';
-import { ERROR_CODES, WORKDECK_API_VERSION } from '@workdeck/shared';
+import {
+  ERROR_CODES,
+  HOST_AUTH_KINDS,
+  HostPatchBodySchema,
+  SSH_HOSTNAME_PATTERN,
+  SSH_USERNAME_PATTERN,
+  WORKDECK_API_VERSION,
+  type HostAuthKind,
+  type HostPatchBody,
+} from '@workdeck/shared';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
 import { toHostDTO } from '../serialize.js';
@@ -37,7 +46,8 @@ import {
   probeTargetDirectory,
 } from '../target/fsops.js';
 import { probeGitOnTarget } from '../target/git.js';
-import { targetHostOf } from '../target/runner.js';
+import { closeControlMaster, targetHostOf, type TargetHost } from '../target/runner.js';
+import type { HostConnectionStore } from '../target/connection-drafts.js';
 import { requireAuth } from './auth.js';
 
 export interface HostsPluginOptions extends ServerDatabase {
@@ -45,6 +55,23 @@ export interface HostsPluginOptions extends ServerDatabase {
   hostStatus: HostStatusCache;
   /** Workdeck data dir (managed known_hosts lives there). */
   dataDir: string;
+  /** Draft store consulted to cancel reconnect drafts on target edits. */
+  drafts?: HostConnectionStore;
+}
+
+function parseHostPatchBody(body: unknown): HostPatchBody {
+  const parsed = HostPatchBodySchema.safeParse(body);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const firstPath = issue?.path[0];
+    const field = typeof firstPath === 'string' ? firstPath : undefined;
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      issue !== undefined && issue.message !== '' ? issue.message : 'Invalid host update body.',
+      field === undefined ? {} : { field },
+    );
+  }
+  return parsed.data;
 }
 
 export const hostsPlugin: FastifyPluginAsync<HostsPluginOptions> = async (fastify, options) => {
@@ -73,6 +100,126 @@ export const hostsPlugin: FastifyPluginAsync<HostsPluginOptions> = async (fastif
             ),
       ),
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // PATCH /hosts/:id — edit a persisted SSH target in place
+  // -------------------------------------------------------------------------
+  // Identity fields are merged and the exact row is updated: id, kind,
+  // project/terminal/artifact/worktree references stay untouched, trust and
+  // any cached credential reference are reset (next reconnect must run the
+  // explicit host-key challenge), and no known_hosts/file is modified.
+
+  fastify.patch(`${apiPrefix}/hosts/:id`, { preHandler: requireAuth }, async (request) => {
+    const { id } = request.params as { id: string };
+    const row = requireBrowsableHost(id);
+    if (row.kind !== 'ssh') {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Only SSH hosts can be edited.', {
+        status: 422,
+        field: 'id',
+      });
+    }
+
+    const patch = parseHostPatchBody(request.body);
+    const hostname = patch.hostname ?? row.hostname;
+    const port = patch.port ?? row.port;
+    const username = patch.username ?? row.username;
+    const authKind =
+      patch.authKind ?? (row.authKind as HostAuthKind | null | undefined) ?? null;
+
+    if (hostname === null || !SSH_HOSTNAME_PATTERN.test(hostname)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'A valid ssh hostname is required.', {
+        status: 422,
+        field: 'hostname',
+      });
+    }
+    if (port === null || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'port must be an integer between 1 and 65535.',
+        { status: 422, field: 'port' },
+      );
+    }
+    if (username === null || !SSH_USERNAME_PATTERN.test(username)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'A valid ssh username is required.', {
+        status: 422,
+        field: 'username',
+      });
+    }
+    if (
+      authKind !== null &&
+      !HOST_AUTH_KINDS.includes(authKind as HostAuthKind)
+    ) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'authKind must be one of config, key, agent or password.',
+        { status: 422, field: 'authKind' },
+      );
+    }
+
+    const duplicate = options.db
+      .select()
+      .from(hostsTable)
+      .where(
+        and(
+          eq(hostsTable.kind, 'ssh'),
+          eq(hostsTable.hostname, hostname),
+          eq(hostsTable.port, port),
+        ),
+      )
+      .all()
+      .find((candidate) => candidate.id !== row.id);
+    if (duplicate !== undefined) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Another SSH host already uses this hostname and port.',
+        { status: 409, field: patch.hostname !== undefined ? 'hostname' : 'port' },
+      );
+    }
+
+    const label =
+      port === 22 ? `${username}@${hostname}` : `${username}@${hostname}:${String(port)}`;
+    const oldTarget = targetHostOf(row);
+    const nextTarget: TargetHost = {
+      kind: 'ssh',
+      hostname,
+      port,
+      username,
+      authKind,
+    };
+    const now = new Date().toISOString();
+    options.db
+      .update(hostsTable)
+      .set({
+        hostname,
+        port,
+        username,
+        authKind,
+        label,
+        credentialRef: null,
+        trustedHostKeyRef: null,
+        updatedAt: now,
+      })
+      .where(eq(hostsTable.id, row.id))
+      .run();
+
+    // Old-target drafts must not complete/browse after the edit; cached
+    // status/home for the previous identity are no longer valid.
+    options.drafts?.cancelReconnectDraftsForHost(row.id);
+    options.hostStatus.invalidate(row.id);
+
+    // Close the ControlMaster(s) of both the old and new identity and drop
+    // the socket so old authenticated transport can never be reused.
+    await closeControlMaster(options.dataDir, oldTarget);
+    await closeControlMaster(options.dataDir, nextTarget);
+
+    const updated = options.db
+      .select()
+      .from(hostsTable)
+      .where(eq(hostsTable.id, row.id))
+      .get()!;
+    // Never probed in the PATCH response: report the honest unknown state.
+    return toSshHostDTO(updated, 'unknown');
   });
 
   // -------------------------------------------------------------------------

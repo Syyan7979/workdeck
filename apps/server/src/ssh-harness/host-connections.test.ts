@@ -29,6 +29,7 @@
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -46,6 +47,7 @@ import {
   type TestApp,
 } from './http.js';
 import { SESSION_COOKIE, createSessionValue } from '../plugins/auth.js';
+import { controlPathFor } from '../target/runner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -62,7 +64,16 @@ interface DraftResponse {
   kind: string;
   state: string;
   challenges?: Challenge[];
-  host?: { id: string; kind: string; label: string; connection: string };
+  host?: {
+    id: string;
+    kind: string;
+    label: string;
+    connection: string;
+    hostname?: string;
+    port?: number;
+    username?: string;
+    authKind?: string;
+  };
 }
 
 interface Listing {
@@ -143,6 +154,20 @@ async function closeControlMasters(dataDir: string): Promise<void> {
       `${os.userInfo().username}@127.0.0.1`,
     ]).catch(() => undefined);
   }
+}
+
+/** A localhost port that is currently closed (connection refused). */
+function unusedPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
 }
 
 async function makeRepo(dir: string): Promise<void> {
@@ -1431,6 +1456,569 @@ describe('G3 host connections against a real sshd', () => {
         cleanupTestDir(rogueDir);
       }
     });
+  });
+
+  describe('PATCH target edits, stale reconnect drafts and real-sshd recovery', () => {
+    let harness: SshdHarness;
+    let test: TestApp;
+    let session: AuthedSession;
+    let restoreConfig: () => void;
+    let hostFingerprint: string;
+    let realHostKeyBlob: string;
+    let repoDir: string;
+
+    beforeAll(async () => {
+      harness = await startSshd({ authorize: ['plain'] });
+      restoreConfig = harness.activateClientConfig();
+      test = await buildApp({ dataDir: harness.dataDir, statusTtlMs: 60_000 });
+      session = await openSession(test.app);
+      hostFingerprint = await harness.hostKeyFingerprint();
+      realHostKeyBlob = fs.readFileSync(`${harness.hostKeyPath}.pub`, 'utf8').trim().split(/\s+/)[1]!;
+      repoDir = makeTempDir('wd-patch-repo-');
+      await makeRepo(repoDir);
+    });
+
+    afterAll(async () => {
+      await closeControlMasters(harness.dataDir).catch(() => undefined);
+      await test.app.close();
+      restoreConfig();
+      await harness.stop();
+      cleanupTestDir(repoDir);
+      cleanupTestDir(test.dir);
+    });
+
+    async function createTrustedHost(): Promise<{ hostId: string; connectionId: string }> {
+      const draft = await inject(test.app, session, 'POST', '/api/v1/host-connections', {
+        kind: 'ssh',
+        hostname: harness.hostname,
+        port: harness.port,
+        username: harness.username,
+        authKind: 'key',
+      });
+      expect(draft.statusCode, JSON.stringify(draft.body)).toBe(200);
+      const draftBody = draft.body as unknown as DraftResponse;
+      const accepted = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/host-connections/${draftBody.connectionId}/challenges/${draftBody.challenges![0]!.challengeId}`,
+        { accepted: true },
+      );
+      expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+      const ready = accepted.body as unknown as DraftResponse;
+      expect(ready.state).toBe('ready');
+      return { hostId: ready.host!.id, connectionId: draftBody.connectionId };
+    }
+
+    it('updates the exact row in place, resets trust, cancels stale drafts and invalidates cached status', async () => {
+      const { hostId, connectionId } = await createTrustedHost();
+
+      // A real project derived through the ready draft + a bound terminal row.
+      const createdProject = await inject(test.app, session, 'POST', '/api/v1/projects', {
+        name: 'Target edit project',
+        connectionId,
+        rootPath: repoDir,
+      });
+      expect(createdProject.statusCode, JSON.stringify(createdProject.body)).toBe(201);
+      const projectId = (createdProject.body as unknown as { id: string }).id;
+      const terminalId = `patch-bound-terminal-${crypto.randomUUID()}`;
+      const now = new Date().toISOString();
+      const dbBefore = createDatabase(test.dbPath);
+      try {
+        dbBefore.sqlite
+          .prepare(
+            `INSERT INTO terminals
+               (id, project_id, name, directory_mode, cwd, runtime, tmux_session_name,
+                desired_state, lifecycle, created_at, updated_at)
+             VALUES (?, ?, 'Bound remote terminal', 'root', ?, 'shell', ?, 'running', 'active', ?, ?)`,
+          )
+          .run(terminalId, projectId, repoDir, `wd-t-${terminalId}`, now, now);
+      } finally {
+        dbBefore.sqlite.close();
+      }
+
+      // Warm the 60s status + home caches.
+      const connected = await inject(test.app, session, 'GET', '/api/v1/hosts');
+      const hostsBefore = connected.body as unknown as Array<{ id: string; connection: string; authKind?: string }>;
+      expect(hostsBefore.find((host) => host.id === hostId)?.connection).toBe('connected');
+      expect(hostsBefore.find((host) => host.id === hostId)?.authKind).toBe('key');
+      const homeListing = await inject(
+        test.app,
+        session,
+        'GET',
+        `/api/v1/hosts/${hostId}/directories?path=${encodeURIComponent('~')}`,
+      );
+      expect(homeListing.statusCode, JSON.stringify(homeListing.body)).toBe(200);
+
+      // One ready draft + one explicit fingerprint-challenge draft bound to
+      // this host, both must become unusable after PATCH.
+      const oldReady = await inject(test.app, session, 'POST', `/api/v1/hosts/${hostId}/reconnect`);
+      expect(oldReady.statusCode, JSON.stringify(oldReady.body)).toBe(200);
+      const oldReadyBody = oldReady.body as unknown as DraftResponse;
+      expect(oldReadyBody.state).toBe('ready');
+
+      const dbChallenge = createDatabase(test.dbPath);
+      try {
+        dbChallenge.sqlite
+          .prepare('UPDATE hosts SET trusted_host_key_ref = NULL WHERE id = ?')
+          .run(hostId);
+      } finally {
+        dbChallenge.sqlite.close();
+      }
+      const oldChallenge = await inject(test.app, session, 'POST', `/api/v1/hosts/${hostId}/reconnect`);
+      expect(oldChallenge.statusCode, JSON.stringify(oldChallenge.body)).toBe(200);
+      const oldChallengeBody = oldChallenge.body as unknown as DraftResponse;
+      expect(oldChallengeBody.state).toBe('challenges');
+      const challenge = oldChallengeBody.challenges![0]!;
+      expect(challenge.kind).toBe('host_key_fingerprint');
+
+      const knownHostsBefore = harness.knownHosts();
+      expect(knownHostsBefore).toContain(realHostKeyBlob);
+      const markerFile = path.join(harness.dataDir, 'host-file-marker.txt');
+      fs.writeFileSync(markerFile, 'do not touch\n', 'utf8');
+
+      const closedPort = await unusedPort();
+      const patched = await inject(test.app, session, 'PATCH', `/api/v1/hosts/${hostId}`, {
+        port: closedPort,
+      });
+      expect(patched.statusCode, JSON.stringify(patched.body)).toBe(200);
+      const dto = patched.body as unknown as Record<string, unknown>;
+      expect(dto['id']).toBe(hostId);
+      expect(dto['port']).toBe(closedPort);
+      expect(dto['hostname']).toBe(harness.hostname);
+      expect(dto['username']).toBe(harness.username);
+      expect(dto['authKind']).toBe('key');
+      expect(dto['label']).toBe(`${harness.username}@${harness.hostname}:${closedPort}`);
+      expect(dto['connection']).toBe('unknown');
+
+      // Exact row updated; trust + credential refs reset; references intact.
+      const dbAfter = createDatabase(test.dbPath);
+      try {
+        const row = dbAfter.sqlite
+          .prepare(
+            `SELECT id, kind, hostname, port, username, auth_kind, label,
+                    credential_ref, trusted_host_key_ref
+             FROM hosts WHERE id = ?`,
+          )
+          .get(hostId) as Record<string, unknown>;
+        expect(row['id']).toBe(hostId);
+        expect(row['kind']).toBe('ssh');
+        expect(row['hostname']).toBe(harness.hostname);
+        expect(row['port']).toBe(closedPort);
+        expect(row['username']).toBe(harness.username);
+        expect(row['auth_kind']).toBe('key');
+        expect(row['label']).toBe(`${harness.username}@${harness.hostname}:${closedPort}`);
+        expect(row['credential_ref']).toBeNull();
+        expect(row['trusted_host_key_ref']).toBeNull();
+        expect(
+          dbAfter.sqlite.prepare('SELECT host_id FROM projects WHERE id = ?').get(projectId),
+        ).toEqual({ host_id: hostId });
+        expect(
+          dbAfter.sqlite
+            .prepare('SELECT project_id, desired_state FROM terminals WHERE id = ?')
+            .get(terminalId),
+        ).toEqual({ project_id: projectId, desired_state: 'running' });
+      } finally {
+        dbAfter.sqlite.close();
+      }
+
+      // Managed known_hosts + unrelated host files untouched.
+      expect(harness.knownHosts()).toBe(knownHostsBefore);
+      expect(fs.readFileSync(markerFile, 'utf8')).toBe('do not touch\n');
+
+      // Both old drafts are cancelled: browse/project-create/challenge answer
+      // cannot use the old target.
+      expectError(
+        await inject(
+          test.app,
+          session,
+          'GET',
+          `/api/v1/host-connections/${oldReadyBody.connectionId}/directories?path=/`,
+        ),
+        404,
+        'VALIDATION_ERROR',
+      );
+      expectError(
+        await inject(test.app, session, 'POST', '/api/v1/projects', {
+          name: 'Stale draft project',
+          connectionId: oldReadyBody.connectionId,
+          rootPath: repoDir,
+        }),
+        400,
+        'VALIDATION_ERROR',
+      );
+      expectError(
+        await inject(
+          test.app,
+          session,
+          'POST',
+          `/api/v1/host-connections/${oldChallengeBody.connectionId}/challenges/${challenge.challengeId}`,
+          { accepted: true },
+        ),
+        404,
+        'VALIDATION_ERROR',
+      );
+
+      // The 60s connected status cache was invalidated: the next GET probes
+      // the edited (closed) port and never serves the previous connected.
+      const afterPatchHosts = await inject(test.app, session, 'GET', '/api/v1/hosts');
+      const afterPatchList = afterPatchHosts.body as unknown as Array<{
+        id: string;
+        connection: string;
+      }>;
+      expect(afterPatchList.find((host) => host.id === hostId)?.connection).not.toBe('connected');
+
+      // PATCH back to the real reachable sshd: reconnect must show an explicit
+      // fingerprint challenge even though the same key is in known_hosts.
+      const restored = await inject(test.app, session, 'PATCH', `/api/v1/hosts/${hostId}`, {
+        port: harness.port,
+      });
+      expect(restored.statusCode, JSON.stringify(restored.body)).toBe(200);
+      expect((restored.body as { connection: string }).connection).toBe('unknown');
+      const knownHostsAfterPatch = harness.knownHosts();
+
+      const reconnect = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/hosts/${hostId}/reconnect`,
+      );
+      expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+      const reconnectBody = reconnect.body as unknown as DraftResponse;
+      expect(reconnectBody.state).toBe('challenges');
+      expect(reconnectBody.challenges![0]!.kind).toBe('host_key_fingerprint');
+      expect(reconnectBody.challenges![0]!.fingerprint).toBe(hostFingerprint);
+      // Nothing auto-trusted before explicit acceptance.
+      expect(harness.knownHosts()).toBe(knownHostsAfterPatch);
+
+      const accepted = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/host-connections/${reconnectBody.connectionId}/challenges/${reconnectBody.challenges![0]!.challengeId}`,
+        { accepted: true },
+      );
+      expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+      const ready = accepted.body as unknown as DraftResponse;
+      expect(ready.state).toBe('ready');
+      expect(ready.host?.id).toBe(hostId);
+      expect(ready.host?.connection).toBe('connected');
+      expect(ready.host?.authKind).toBe('key');
+
+      const dbFinal = createDatabase(test.dbPath);
+      try {
+        const row = dbFinal.sqlite
+          .prepare(
+            'SELECT hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts WHERE id = ?',
+          )
+          .get(hostId) as Record<string, unknown>;
+        expect(row).toEqual({
+          hostname: harness.hostname,
+          port: harness.port,
+          username: harness.username,
+          auth_kind: 'key',
+          credential_ref: null,
+          trusted_host_key_ref: hostFingerprint,
+        });
+        expect(
+          dbFinal.sqlite.prepare('SELECT host_id FROM projects WHERE id = ?').get(projectId),
+        ).toEqual({ host_id: hostId });
+        expect(
+          dbFinal.sqlite
+            .prepare('SELECT project_id, tmux_session_name FROM terminals WHERE id = ?')
+            .get(terminalId),
+        ).toEqual({ project_id: projectId, tmux_session_name: `wd-t-${terminalId}` });
+      } finally {
+        dbFinal.sqlite.close();
+      }
+
+      const projectsAfter = await inject(test.app, session, 'GET', `/api/v1/projects/${projectId}`);
+      expect(projectsAfter.statusCode, JSON.stringify(projectsAfter.body)).toBe(200);
+      const projectDto = (projectsAfter.body as unknown as {
+        project: {
+          host: { id: string; kind: string; connection: string; authKind?: string };
+        };
+      }).project;
+      expect(projectDto.host.id).toBe(hostId);
+      expect(projectDto.host.kind).toBe('ssh');
+      expect(projectDto.host.connection).toBe('connected');
+      expect(projectDto.host.authKind).toBe('key');
+    });
+
+    it('cannot reuse an old authenticated ControlMaster after PATCH changes authKind', async () => {
+      const { hostId } = await createTrustedHost();
+      const oldTarget = {
+        kind: 'ssh' as const,
+        hostname: harness.hostname,
+        port: harness.port,
+        username: harness.username,
+        authKind: 'key',
+      };
+      const oldPath = controlPathFor(harness.dataDir, oldTarget);
+
+      // Warm/probe through the real key-authenticated master.
+      const connected = await inject(test.app, session, 'GET', '/api/v1/hosts');
+      expect(
+        (connected.body as unknown as Array<{ id: string; connection: string }>).find(
+          (host) => host.id === hostId,
+        )?.connection,
+      ).toBe('connected');
+      expect(fs.existsSync(oldPath)).toBe(true);
+
+      const patched = await inject(test.app, session, 'PATCH', `/api/v1/hosts/${hostId}`, {
+        authKind: 'password',
+      });
+      expect(patched.statusCode, JSON.stringify(patched.body)).toBe(200);
+      expect((patched.body as { authKind: string }).authKind).toBe('password');
+      expect((patched.body as { connection: string }).connection).toBe('unknown');
+
+      const newTarget = { ...oldTarget, authKind: 'password' };
+      const newPath = controlPathFor(harness.dataDir, newTarget);
+      expect(newPath).not.toBe(oldPath);
+      // Old master socket was closed/removed and can no longer be used.
+      expect(fs.existsSync(oldPath)).toBe(false);
+
+      try {
+        // Existing authenticated master (if it were reused) would still work
+        // after authorized_keys is emptied; fresh auth cannot.
+        harness.setAuthorized([]);
+        const reconnect = await inject(
+          test.app,
+          session,
+          'POST',
+          `/api/v1/hosts/${hostId}/reconnect`,
+        );
+        expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+        const body = reconnect.body as unknown as DraftResponse;
+        expect(body.state).toBe('challenges');
+        expect(body.challenges![0]!.kind).toBe('host_key_fingerprint');
+        const accepted = await inject(
+          test.app,
+          session,
+          'POST',
+          `/api/v1/host-connections/${body.connectionId}/challenges/${body.challenges![0]!.challengeId}`,
+          { accepted: true },
+        );
+        // Password-auth interactive session cannot reuse the old key master;
+        // the harness offers no password auth, so auth fails honestly.
+        expectError(accepted, 502, 'SSH_AUTH_FAILED');
+      } finally {
+        harness.setAuthorized(['plain']);
+      }
+    });
+
+    it('recovers a project bound to an unreachable target via PATCH + explicit challenge and attaches a new terminal', async () => {
+      // Fresh app/DB/data dir: no other SSH row already uses the harness
+      // hostname+port (which PATCH correctly rejects as a duplicate) and no
+      // pre-existing managed known_hosts trust entry.
+      const recoveryDataDir = path.join(test.dir, 'recovery-data');
+      fs.mkdirSync(recoveryDataDir, { recursive: true });
+      const previousSecret = process.env['WORKDECK_SESSION_SECRET'];
+      const previousDbPath = process.env['WORKDECK_DB_PATH'];
+      process.env['WORKDECK_SESSION_SECRET'] = SESSION_SECRET;
+      const recoveryApp = await buildApp({ dataDir: recoveryDataDir, statusTtlMs: 60_000 });
+      process.env['WORKDECK_DB_PATH'] = recoveryApp.dbPath;
+      try {
+        const recoverySession = await openSession(recoveryApp.app);
+        const closedPort = await unusedPort();
+        const hostId = `recover-host-${crypto.randomUUID()}`;
+        const projectId = `recover-project-${crypto.randomUUID()}`;
+        const staleTerminalId = `recover-stale-terminal-${crypto.randomUUID()}`;
+        const now = new Date().toISOString();
+        const db = createDatabase(recoveryApp.dbPath);
+        try {
+          db.sqlite
+            .prepare(
+              `INSERT INTO hosts
+                 (id, kind, label, hostname, port, username, auth_kind,
+                  credential_ref, trusted_host_key_ref, created_at, updated_at)
+               VALUES (?, 'ssh', ?, '127.0.0.1', ?, ?, 'key', 'old-cred', 'SHA256:old-key', ?, ?)`,
+            )
+            .run(
+              hostId,
+              `${harness.username}@127.0.0.1:${closedPort}`,
+              closedPort,
+              harness.username,
+              now,
+              now,
+            );
+          db.sqlite
+            .prepare(
+              `INSERT INTO projects
+                 (id, host_id, name, root_path, canonical_repo_id, tmux_namespace,
+                  selected_terminal_id, lifecycle, created_at, updated_at, last_opened_at)
+               VALUES (?, ?, 'Recovered remote project', ?, NULL, ?, NULL, 'active', ?, ?, NULL)`,
+            )
+            .run(projectId, hostId, repoDir, `wd-${projectId}`, now, now);
+          db.sqlite
+            .prepare(
+              `INSERT INTO terminals
+                 (id, project_id, name, directory_mode, cwd, runtime, tmux_session_name,
+                  desired_state, lifecycle, created_at, updated_at)
+               VALUES (?, ?, 'Old remote session', 'root', ?, 'shell', ?, 'running', 'active', ?, ?)`,
+            )
+            .run(
+              staleTerminalId,
+              projectId,
+              repoDir,
+              `wd-t-${staleTerminalId}`,
+              now,
+              now,
+            );
+        } finally {
+          db.sqlite.close();
+        }
+
+        const knownHostsPath = path.join(recoveryDataDir, 'known_hosts');
+
+        // Warm status cache against the unreachable target.
+        const before = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'GET',
+          '/api/v1/hosts',
+        );
+        const beforeHost = (before.body as unknown as Array<{ id: string; connection: string }>).find(
+          (host) => host.id === hostId,
+        );
+        expect(beforeHost).toBeDefined();
+        expect(beforeHost!.connection).not.toBe('connected');
+
+        const patched = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'PATCH',
+          `/api/v1/hosts/${hostId}`,
+          {
+            hostname: harness.hostname,
+            port: harness.port,
+            username: harness.username,
+            authKind: 'key',
+          },
+        );
+        expect(patched.statusCode, JSON.stringify(patched.body)).toBe(200);
+        const dto = patched.body as unknown as Record<string, unknown>;
+        expect(dto['id']).toBe(hostId);
+        expect(dto['hostname']).toBe(harness.hostname);
+        expect(dto['port']).toBe(harness.port);
+        expect(dto['authKind']).toBe('key');
+        expect(dto['connection']).toBe('unknown');
+        expect(dto['label']).toBe(
+          `${harness.username}@${harness.hostname}:${String(harness.port)}`,
+        );
+        // Editing never touches the managed known_hosts file.
+        expect(fs.existsSync(knownHostsPath)).toBe(false);
+
+        // Reconnect still requires an explicit fingerprint challenge: no
+        // implicit trust from the stored row or previous target.
+        const reconnect = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'POST',
+          `/api/v1/hosts/${hostId}/reconnect`,
+        );
+        expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+        const body = reconnect.body as unknown as DraftResponse;
+        expect(body.state).toBe('challenges');
+        expect(body.challenges![0]!.kind).toBe('host_key_fingerprint');
+        expect(body.challenges![0]!.fingerprint).toBe(hostFingerprint);
+        expect(fs.existsSync(knownHostsPath)).toBe(false);
+
+        const accepted = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'POST',
+          `/api/v1/host-connections/${body.connectionId}/challenges/${body.challenges![0]!.challengeId}`,
+          { accepted: true },
+        );
+        expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+        const ready = accepted.body as unknown as DraftResponse;
+        expect(ready.state).toBe('ready');
+        expect(ready.host?.id).toBe(hostId);
+        expect(ready.host?.connection).toBe('connected');
+        expect(fs.readFileSync(knownHostsPath, 'utf8')).toContain(realHostKeyBlob);
+
+        // Project keeps its host id and now reaches the recovered target.
+        const projectResponse = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'GET',
+          `/api/v1/projects/${projectId}`,
+        );
+        expect(projectResponse.statusCode, JSON.stringify(projectResponse.body)).toBe(200);
+        const project = (projectResponse.body as unknown as {
+          project: {
+            name: string;
+            rootPath: string;
+            host: { id: string; kind: string; connection: string; authKind?: string };
+          };
+        }).project;
+        expect(project.name).toBe('Recovered remote project');
+        expect(project.rootPath).toBe(repoDir);
+        expect(project.host.id).toBe(hostId);
+        expect(project.host.kind).toBe('ssh');
+        expect(project.host.connection).toBe('connected');
+        expect(project.host.authKind).toBe('key');
+
+        const hostsResponse = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'GET',
+          '/api/v1/hosts',
+        );
+        const listed = (hostsResponse.body as unknown as Array<{
+          id: string;
+          connection: string;
+          authKind?: string;
+        }>).find((host) => host.id === hostId);
+        expect(listed?.connection).toBe('connected');
+        expect(listed?.authKind).toBe('key');
+
+        // The old/unknown tmux session is not claimed as running.
+        const staleTerminal = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'GET',
+          `/api/v1/projects/${projectId}/terminals/${staleTerminalId}`,
+        );
+        expect(staleTerminal.statusCode, JSON.stringify(staleTerminal.body)).toBe(200);
+        expect((staleTerminal.body as { process: string }).process).not.toBe('running');
+
+        // A new terminal on the recovered target can be created and attached.
+        const createdTerminal = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'POST',
+          `/api/v1/projects/${projectId}/terminals`,
+          { name: 'Recovered shell', directory: { mode: 'root' }, launch: { runtime: 'shell' } },
+        );
+        expect(createdTerminal.statusCode, JSON.stringify(createdTerminal.body)).toBe(202);
+        const operation = createdTerminal.body as unknown as {
+          state: string;
+          result?: { id: string };
+        };
+        expect(operation.state).toBe('succeeded');
+        const newTerminalId = operation.result!.id;
+
+        const ticket = await inject(
+          recoveryApp.app,
+          recoverySession,
+          'POST',
+          `/api/v1/projects/${projectId}/terminals/${newTerminalId}/attach-ticket`,
+          { cols: 80, rows: 24, mode: 'write', takeover: true },
+        );
+        expect(ticket.statusCode, JSON.stringify(ticket.body)).toBe(200);
+        expect((ticket.body as { ticket: string }).ticket).toBeTypeOf('string');
+      } finally {
+        await recoveryApp.app.close();
+        if (previousSecret === undefined) delete process.env['WORKDECK_SESSION_SECRET'];
+        else process.env['WORKDECK_SESSION_SECRET'] = previousSecret;
+        if (previousDbPath === undefined) delete process.env['WORKDECK_DB_PATH'];
+        else process.env['WORKDECK_DB_PATH'] = previousDbPath;
+        cleanupTestDir(recoveryApp.dir);
+        cleanupTestDir(recoveryDataDir);
+      }
+    }, 90_000);
   });
 
   describe('no-credential harness: password-kind draft, honest failure', () => {

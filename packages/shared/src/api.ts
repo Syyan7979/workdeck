@@ -46,6 +46,14 @@ export type FontPxValue = z.infer<typeof FontPx>;
 // Resource shapes
 // ---------------------------------------------------------------------------
 
+/** Supported SSH authentication sources (a source, never a stored secret). */
+export const HOST_AUTH_KINDS = ['config', 'key', 'agent', 'password'] as const;
+export type HostAuthKind = (typeof HOST_AUTH_KINDS)[number];
+
+/** Safe ssh target identity patterns shared by drafts, reconnect and edits. */
+export const SSH_HOSTNAME_PATTERN = /^[A-Za-z0-9._:-]+$/;
+export const SSH_USERNAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+
 export const HostSchema = z.object({
   id: Id,
   kind: z.enum(HOST_KINDS),
@@ -53,6 +61,7 @@ export const HostSchema = z.object({
   hostname: z.string().min(1).optional(),
   port: z.number().int().positive().optional(),
   username: z.string().min(1).optional(),
+  authKind: z.enum(HOST_AUTH_KINDS).optional(),
   connection: z.enum(CONNECTION_STATES),
 });
 export type Host = z.infer<typeof HostSchema>;
@@ -204,6 +213,24 @@ export const CreateProjectBodySchema = z.object({
   rootPath: z.string().min(1),
 });
 export type CreateProjectBody = z.infer<typeof CreateProjectBodySchema>;
+
+/**
+ * PATCH /hosts/:id — edit the persisted SSH target in place. Strict: unknown
+ * keys are rejected and at least one editable field is required. Secrets are
+ * never accepted (authKind is only the selected credential source).
+ */
+export const HostPatchBodySchema = z
+  .object({
+    hostname: z.string().min(1).regex(SSH_HOSTNAME_PATTERN).optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    username: z.string().min(1).regex(SSH_USERNAME_PATTERN).optional(),
+    authKind: z.enum(HOST_AUTH_KINDS).optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, {
+    message: 'At least one host field is required.',
+  });
+export type HostPatchBody = z.infer<typeof HostPatchBodySchema>;
 
 /** Directory selection half of POST /projects/:id/terminals. */
 export const CreateTerminalDirectorySchema = z.discriminatedUnion('mode', [

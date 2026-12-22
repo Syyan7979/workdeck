@@ -61,7 +61,8 @@ import {
   saveBlobFile,
   type SessionResponse,
 } from './client';
-import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree, reconnectHost } from './client';
+import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree, reconnectHost, updateHost } from './client';
+import type { HostTargetPatch } from './client';
 import {
   installNotificationSoundUnlock,
   playNotificationSound,
@@ -189,6 +190,22 @@ export function useReconnectHost() {
       if (draft.state === 'ready') {
         invalidateHostReconnectQueries(queryClient);
       }
+    },
+  });
+}
+
+/**
+ * PATCH /hosts/:id — edit an SSH target. On success refresh the authoritative
+ * host list and affected project detail/list once, without touching artifact
+ * or directory queries (same targeted invalidation as reconnect).
+ */
+export function useUpdateHostTarget() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ hostId, patch }: { hostId: string; patch: HostTargetPatch }) =>
+      updateHost(hostId, patch),
+    onSuccess: () => {
+      invalidateHostReconnectQueries(queryClient);
     },
   });
 }

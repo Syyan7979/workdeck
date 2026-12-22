@@ -5,6 +5,11 @@
  * existing /host-connections/:id/challenges/:challengeId endpoint and
  * cancellation deletes the draft best-effort. Secrets stay in component
  * state only and are cleared immediately after submit or close.
+ *
+ * When the stored target is unreachable for the host-key scan (or the user
+ * explicitly chooses Edit SSH target), the safe target details (hostname,
+ * port, username, auth method — never credentials) can be corrected in place
+ * via PATCH /hosts/:id before starting a fresh reconnect.
  */
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -12,8 +17,12 @@ import {
   answerHostChallenge,
   deleteHostConnection,
   reconnectHost,
+  updateHost,
+  type HostAuthKind,
   type HostChallenge,
   type HostConnectionDraft,
+  type HostTargetPatch,
+  type HostWithTarget,
 } from '../../api/client';
 import Icon from '../../components/Icon';
 import ModalShell from '../../components/ModalShell';
@@ -22,9 +31,29 @@ import { showToast } from '../../components/toast';
 export interface HostReconnectDialogProps {
   hostId: string;
   hostLabel: string;
+  hostname?: string | undefined;
+  port?: number | undefined;
+  username?: string | undefined;
+  authKind?: HostAuthKind | undefined;
   onClose(): void;
   onReconnected(): void;
+  /** Called after the target PATCH succeeds and before reconnect starts. */
+  onTargetUpdated?(): void;
 }
+
+const AUTH_OPTIONS: readonly { value: HostAuthKind; label: string }[] = [
+  { value: 'config', label: 'Existing SSH config' },
+  { value: 'key', label: 'Key' },
+  { value: 'agent', label: 'Agent' },
+  { value: 'password', label: 'Password' },
+];
+
+const AUTH_LABELS: Record<HostAuthKind, string> = {
+  config: 'Existing SSH config',
+  key: 'Key',
+  agent: 'Agent',
+  password: 'Password',
+};
 
 const CHALLENGE_KINDS: readonly string[] = [
   'host_key_fingerprint',
@@ -32,6 +61,27 @@ const CHALLENGE_KINDS: readonly string[] = [
   'key_passphrase',
   'password',
 ];
+
+interface TargetState {
+  hostname?: string | undefined;
+  port?: number | undefined;
+  username?: string | undefined;
+  authKind?: HostAuthKind | undefined;
+}
+
+interface TargetFormState {
+  hostname: string;
+  port: string;
+  username: string;
+  authKind: HostAuthKind;
+}
+
+interface TargetFieldErrors {
+  hostname?: string;
+  port?: string;
+  username?: string;
+  authKind?: string;
+}
 
 function safeMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
@@ -123,6 +173,31 @@ function draftFailureMessage(draft: HostConnectionDraft): string {
   return 'SSH connection failed. Check that the host is reachable, then retry.';
 }
 
+function isScanUnreachableMessage(message: string): boolean {
+  return /could not scan the host key/i.test(message);
+}
+
+function isScanUnreachableError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    if (error.code === 'HOST_UNREACHABLE') {
+      return true;
+    }
+    return isScanUnreachableMessage(error.message);
+  }
+  if (error instanceof Error) {
+    return isScanUnreachableMessage(error.message);
+  }
+  return false;
+}
+
+function scanUnreachableMessage(error: unknown): string {
+  const base = safeMessage(
+    error,
+    'Could not scan the host key of the target; it is unreachable or refuses ssh.',
+  );
+  return `The target could not be reached for host-key scan. ${base} Check and correct the SSH target details below, then save and reconnect.`;
+}
+
 function markDraftError(draft: HostConnectionDraft): HostConnectionDraft {
   const next = { ...draft };
   delete next.challenges;
@@ -142,12 +217,100 @@ function challengeHeading(kind: HostChallenge['kind']): string {
   }
 }
 
+function targetAddress(target: TargetState, hostLabel: string): string {
+  const hostname = target.hostname?.trim() ?? '';
+  if (hostname.length === 0) {
+    return hostLabel;
+  }
+  const username = target.username?.trim() ?? '';
+  const authority =
+    username.length > 0 ? `${username}@${hostname}` : hostname;
+  return `${authority}:${target.port ?? 22}`;
+}
+
+function initialForm(target: TargetState): TargetFormState {
+  return {
+    hostname: target.hostname ?? '',
+    port: String(target.port ?? 22),
+    username: target.username ?? '',
+    authKind: target.authKind ?? 'config',
+  };
+}
+
+function validateTargetForm(form: TargetFormState):
+  | { ok: true; value: { hostname: string; port: number; username: string; authKind: HostAuthKind } }
+  | { ok: false; errors: TargetFieldErrors; message: string } {
+  const errors: TargetFieldErrors = {};
+  const hostname = form.hostname.trim();
+  const username = form.username.trim();
+  const portText = form.port.trim();
+  if (hostname.length === 0) {
+    errors.hostname = 'Enter a hostname.';
+  }
+  if (username.length === 0) {
+    errors.username = 'Enter a username.';
+  }
+  let port: number | null = null;
+  if (!/^\d+$/.test(portText)) {
+    errors.port = 'Enter a port number between 1 and 65535.';
+  } else {
+    port = Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errors.port = 'Enter a port number between 1 and 65535.';
+    }
+  }
+  if (!AUTH_OPTIONS.some((option) => option.value === form.authKind)) {
+    errors.authKind = 'Choose an authentication method.';
+  }
+  const firstError =
+    errors.hostname ?? errors.username ?? errors.port ?? errors.authKind;
+  if (firstError !== undefined || port === null) {
+    return {
+      ok: false,
+      errors,
+      message: firstError ?? 'Check the SSH target details.',
+    };
+  }
+  return {
+    ok: true,
+    value: { hostname, port, username, authKind: form.authKind },
+  };
+}
+
+function targetFromUpdated(
+  host: HostWithTarget,
+  fields: { hostname: string; port: number; username: string; authKind: HostAuthKind },
+): TargetState {
+  return {
+    hostname: host.hostname ?? fields.hostname,
+    port: host.port ?? fields.port,
+    username: host.username ?? fields.username,
+    authKind: host.authKind ?? fields.authKind,
+  };
+}
+
 export default function HostReconnectDialog({
   hostId,
   hostLabel,
+  hostname,
+  port,
+  username,
+  authKind,
   onClose,
   onReconnected,
+  onTargetUpdated,
 }: HostReconnectDialogProps) {
+  const [target, setTarget] = useState<TargetState>(() => ({
+    hostname,
+    port,
+    username,
+    authKind,
+  }));
+  const [formOpen, setFormOpen] = useState(false);
+  const [form, setForm] = useState<TargetFormState>(() =>
+    initialForm({ hostname, port, username, authKind }),
+  );
+  const [formErrors, setFormErrors] = useState<TargetFieldErrors>({});
   const [draft, setDraft] = useState<HostConnectionDraft | null>(null);
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
@@ -205,7 +368,42 @@ export default function HostReconnectDialog({
       return;
     }
     adoptDraft(result);
-    setError(draftFailureMessage(result));
+    const message = draftFailureMessage(result);
+    setError(message);
+    if (isScanUnreachableMessage(message)) {
+      setFormOpen(true);
+    }
+  }
+
+  function handleReconnectFailure(caught: unknown): void {
+    setBusy(false);
+    setSecret('');
+    if (caught instanceof ApiError) {
+      const changed = extractChangedKeyChallenge(caught);
+      if (changed !== null) {
+        adoptDraft({
+          connectionId: changed.connectionId,
+          kind: 'ssh',
+          state: 'challenges',
+          challenges: [changed.challenge],
+        });
+        setError(caught.message.length > 0 ? caught.message : 'The host key changed. Verify the new fingerprint explicitly.');
+        return;
+      }
+      if (isScanUnreachableError(caught)) {
+        setError(scanUnreachableMessage(caught));
+        setFormOpen(true);
+        return;
+      }
+      setError(safeMessage(caught, 'SSH reconnect failed. Check that the host is reachable and try again.'));
+      return;
+    }
+    if (isScanUnreachableError(caught)) {
+      setError(scanUnreachableMessage(caught));
+      setFormOpen(true);
+      return;
+    }
+    setError(safeMessage(caught, 'SSH reconnect failed. Check that the host is reachable and try again.'));
   }
 
   function startReconnect(): void {
@@ -216,10 +414,16 @@ export default function HostReconnectDialog({
     generationRef.current = generation;
     setBusy(true);
     setError(null);
+    setFormErrors({});
+    setFormOpen(false);
     setSecret('');
     // A fresh reconnect draft replaces any previous local draft; the server
     // expires superseded drafts on its own.
+    const previousDraft = draftIdRef.current;
     draftIdRef.current = null;
+    if (previousDraft !== null) {
+      cleanupDraft(previousDraft);
+    }
     setDraft(null);
     void reconnectHost(hostId)
       .then((result) => {
@@ -236,25 +440,84 @@ export default function HostReconnectDialog({
         if (!mountedRef.current || generationRef.current !== generation) {
           return;
         }
-        setBusy(false);
-        setSecret('');
-        if (caught instanceof ApiError) {
-          const changed = extractChangedKeyChallenge(caught);
-          if (changed !== null) {
-            adoptDraft({
-              connectionId: changed.connectionId,
-              kind: 'ssh',
-              state: 'challenges',
-              challenges: [changed.challenge],
-            });
-            setError(caught.message.length > 0 ? caught.message : 'The host key changed. Verify the new fingerprint explicitly.');
-            return;
-          }
-          setError(safeMessage(caught, 'SSH reconnect failed. Check that the host is reachable and try again.'));
+        handleReconnectFailure(caught);
+      });
+  }
+
+  function openTargetForm(): void {
+    setForm(initialForm(target));
+    setFormErrors({});
+    setFormOpen(true);
+  }
+
+  function saveAndReconnect(): void {
+    if (busy) {
+      return;
+    }
+    const validation = validateTargetForm(form);
+    if (!validation.ok) {
+      setFormErrors(validation.errors);
+      setError(validation.message);
+      return;
+    }
+    const fields = validation.value;
+    const patch: HostTargetPatch = {
+      hostname: fields.hostname,
+      port: fields.port,
+      username: fields.username,
+      authKind: fields.authKind,
+    };
+    setFormErrors({});
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    setBusy(true);
+    setError(null);
+    setSecret('');
+    // Editing the target replaces any active reconnect draft.
+    const previousDraft = draftIdRef.current;
+    draftIdRef.current = null;
+    if (previousDraft !== null) {
+      cleanupDraft(previousDraft);
+    }
+    setDraft(null);
+    void (async () => {
+      let updated: HostWithTarget;
+      try {
+        updated = await updateHost(hostId, patch);
+      } catch (caught: unknown) {
+        if (!mountedRef.current || generationRef.current !== generation) {
           return;
         }
-        setError(safeMessage(caught, 'SSH reconnect failed. Check that the host is reachable and try again.'));
-      });
+        setBusy(false);
+        // Keep the form and entered values for correction.
+        setError(safeMessage(caught, 'Could not update the SSH target.'));
+        return;
+      }
+      if (!mountedRef.current || generationRef.current !== generation) {
+        return;
+      }
+      setTarget(targetFromUpdated(updated, fields));
+      setFormOpen(false);
+      onTargetUpdated?.();
+      let result: HostConnectionDraft;
+      try {
+        result = await reconnectHost(hostId);
+      } catch (caught: unknown) {
+        if (!mountedRef.current || generationRef.current !== generation) {
+          return;
+        }
+        handleReconnectFailure(caught);
+        return;
+      }
+      if (!mountedRef.current || generationRef.current !== generation) {
+        if (result.state !== 'ready') {
+          cleanupDraft(result.connectionId);
+        }
+        return;
+      }
+      setBusy(false);
+      handleDraftResult(result);
+    })();
   }
 
   function respondChallenge(accepted: boolean): void {
@@ -362,6 +625,7 @@ export default function HostReconnectDialog({
     setDraft(null);
     setSecret('');
     setError(null);
+    setFormErrors({});
     setBusy(false);
     if (active !== null) {
       cleanupDraft(active);
@@ -381,6 +645,7 @@ export default function HostReconnectDialog({
     : error !== null || failedDraft
       ? 'Retry'
       : 'Reconnect';
+  const address = targetAddress(target, hostLabel);
 
   return (
     <ModalShell
@@ -392,14 +657,25 @@ export default function HostReconnectDialog({
             Cancel
           </button>
           {activeChallenge === null ? (
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={startReconnect}
-            >
-              {primaryLabel}
-            </button>
+            formOpen ? (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={saveAndReconnect}
+              >
+                {busy ? 'Connecting…' : 'Save and reconnect'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={startReconnect}
+              >
+                {primaryLabel}
+              </button>
+            )
           ) : null}
         </>
       }
@@ -413,7 +689,28 @@ export default function HostReconnectDialog({
           <div className="small">SSH host</div>
         </div>
       </div>
-      {draft === null && !busy && error === null ? (
+      {!formOpen ? (
+        <div className="field" role="group" aria-label="Current SSH target">
+          <div className="label">Current SSH target</div>
+          <div className="mono">{address}</div>
+          {target.authKind !== undefined ? (
+            <div className="small">Authentication: {AUTH_LABELS[target.authKind]}</div>
+          ) : null}
+          {activeChallenge === null ? (
+            <div className="row">
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={openTargetForm}
+              >
+                Edit SSH target
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {draft === null && !busy && error === null && !formOpen ? (
         <p className="hint">
           Re-authenticate this SSH host. Existing tmux sessions are preserved and
           will reattach after the connection is ready.
@@ -427,6 +724,98 @@ export default function HostReconnectDialog({
       {error !== null ? (
         <div className="error" role="alert">
           {error}
+        </div>
+      ) : null}
+      {formOpen && activeChallenge === null ? (
+        <div className="stack" role="group" aria-label="Edit SSH target">
+          <div className="field">
+            <label htmlFor="wd-reconnect-hostname">Hostname</label>
+            <input
+              id="wd-reconnect-hostname"
+              value={form.hostname}
+              autoComplete="off"
+              disabled={busy}
+              aria-invalid={formErrors.hostname !== undefined}
+              aria-describedby={formErrors.hostname !== undefined ? 'wd-reconnect-hostname-error' : undefined}
+              onChange={(event) => {
+                const next = event.target.value;
+                setForm((previous) => ({ ...previous, hostname: next }));
+              }}
+            />
+            {formErrors.hostname !== undefined ? (
+              <div className="error" id="wd-reconnect-hostname-error" role="alert">
+                {formErrors.hostname}
+              </div>
+            ) : null}
+          </div>
+          <div className="field">
+            <label htmlFor="wd-reconnect-port">Port</label>
+            <input
+              id="wd-reconnect-port"
+              inputMode="numeric"
+              value={form.port}
+              autoComplete="off"
+              disabled={busy}
+              aria-invalid={formErrors.port !== undefined}
+              aria-describedby={formErrors.port !== undefined ? 'wd-reconnect-port-error' : undefined}
+              onChange={(event) => {
+                const next = event.target.value;
+                setForm((previous) => ({ ...previous, port: next }));
+              }}
+            />
+            {formErrors.port !== undefined ? (
+              <div className="error" id="wd-reconnect-port-error" role="alert">
+                {formErrors.port}
+              </div>
+            ) : null}
+          </div>
+          <div className="field">
+            <label htmlFor="wd-reconnect-username">Username</label>
+            <input
+              id="wd-reconnect-username"
+              value={form.username}
+              autoComplete="off"
+              disabled={busy}
+              aria-invalid={formErrors.username !== undefined}
+              aria-describedby={formErrors.username !== undefined ? 'wd-reconnect-username-error' : undefined}
+              onChange={(event) => {
+                const next = event.target.value;
+                setForm((previous) => ({ ...previous, username: next }));
+              }}
+            />
+            {formErrors.username !== undefined ? (
+              <div className="error" id="wd-reconnect-username-error" role="alert">
+                {formErrors.username}
+              </div>
+            ) : null}
+          </div>
+          <div className="field">
+            <label htmlFor="wd-reconnect-auth">Authentication method</label>
+            <select
+              id="wd-reconnect-auth"
+              value={form.authKind}
+              disabled={busy}
+              onChange={(event) => {
+                const next = event.target.value as HostAuthKind;
+                setForm((previous) => ({ ...previous, authKind: next }));
+              }}
+            >
+              {AUTH_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            {formErrors.authKind !== undefined ? (
+              <div className="error" id="wd-reconnect-auth-error" role="alert">
+                {formErrors.authKind}
+              </div>
+            ) : null}
+          </div>
+          <div className="hint">
+            Credentials are requested securely after the host key is verified;
+            they are never stored here.
+          </div>
         </div>
       ) : null}
       {activeChallenge !== null ? (

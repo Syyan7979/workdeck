@@ -16,7 +16,7 @@ import {
   type Project,
   type Terminal,
 } from '@workdeck/shared';
-import { ApiError } from '../../api/client';
+import { ApiError, type HostAuthKind } from '../../api/client';
 import {
   useActivityEvents,
   useArtifacts,
@@ -268,7 +268,14 @@ export default function WorkspacePage() {
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [rename, setRename] = useState<RenameState | null>(null);
-  const [reconnectTarget, setReconnectTarget] = useState<{ hostId: string; hostLabel: string } | null>(null);
+  const [reconnectTarget, setReconnectTarget] = useState<{
+    hostId: string;
+    hostLabel: string;
+    hostname: string | undefined;
+    port: number | undefined;
+    username: string | undefined;
+    authKind: HostAuthKind | undefined;
+  } | null>(null);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
   if (detail.data === undefined) {
@@ -441,7 +448,15 @@ export default function WorkspacePage() {
   }
 
   function openHostReconnect(host: Project['host']): void {
-    setReconnectTarget({ hostId: host.id, hostLabel: host.label });
+    const sshHost = host as Project['host'] & { authKind?: HostAuthKind | undefined };
+    setReconnectTarget({
+      hostId: sshHost.id,
+      hostLabel: sshHost.label,
+      hostname: sshHost.hostname,
+      port: sshHost.port,
+      username: sshHost.username,
+      authKind: sshHost.authKind,
+    });
   }
 
   function handleHostReconnected(): void {
@@ -756,6 +771,11 @@ export default function WorkspacePage() {
         <HostReconnectDialog
           hostId={reconnectTarget.hostId}
           hostLabel={reconnectTarget.hostLabel}
+          hostname={reconnectTarget.hostname}
+          port={reconnectTarget.port}
+          username={reconnectTarget.username}
+          authKind={reconnectTarget.authKind}
+          onTargetUpdated={() => invalidateAfterReconnect(project.id)}
           onClose={() => setReconnectTarget(null)}
           onReconnected={handleHostReconnected}
         />

@@ -39,6 +39,20 @@ const api = vi.hoisted(() => {
       host: { id: 'h-ssh', kind: 'ssh', label: 'dev@ssh.example.test', connection: 'connected' },
     } as unknown,
   };
+  const updateHost = {
+    calls: [] as Array<{ hostId: string; patch: unknown }>,
+    result: {
+      id: 'h-ssh',
+      kind: 'ssh',
+      label: 'dev@ssh.example.test',
+      hostname: 'ssh.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+      connection: 'disconnected',
+    } as unknown,
+    error: null as unknown,
+  };
   const env = { mobile: false };
   const state: {
     project: unknown;
@@ -127,7 +141,7 @@ const api = vi.hoisted(() => {
     isPending: false,
   });
 
-  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, env, state, mutation, record };
+  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, updateHost, env, state, mutation, record };
 });
 
 vi.mock('../../api/hooks', async () => {
@@ -219,6 +233,13 @@ vi.mock('../../api/client', async (importOriginal) => {
     reconnectHost: async (hostId: string) => {
       api.reconnect.calls.push(hostId);
       return api.reconnect.result;
+    },
+    updateHost: async (hostId: string, patch: Record<string, unknown>) => {
+      api.updateHost.calls.push({ hostId, patch });
+      if (api.updateHost.error !== null) {
+        throw api.updateHost.error;
+      }
+      return api.updateHost.result;
     },
     fetchBranches: async () => ({ currentBranch: 'feature/current', head: 'abc123', branches: [{ ref: 'refs/heads/feature/current', label: 'feature/current', kind: 'local', commit: 'abc123' },{ref:'refs/remotes/origin/release',label:'origin/release',kind:'remote',commit:'def456'}], worktreeEnabled: true }),
     planWorktree: async (_id: string, body: { branch: string }) => {
@@ -452,6 +473,18 @@ beforeEach(() => {
     kind: 'ssh',
     state: 'ready',
     host: { id: 'h-ssh', kind: 'ssh', label: 'dev@ssh.example.test', connection: 'connected' },
+  };
+  api.updateHost.calls.length = 0;
+  api.updateHost.error = null;
+  api.updateHost.result = {
+    id: 'h-ssh',
+    kind: 'ssh',
+    label: 'dev@ssh.example.test',
+    hostname: 'ssh.example.test',
+    port: 22,
+    username: 'dev',
+    authKind: 'config',
+    connection: 'disconnected',
   };
   api.state.paneMounts = 0;
   api.env.mobile = false;
@@ -1395,6 +1428,80 @@ describe('SSH host reconnect', () => {
         ?.querySelector('.wd-term-pane')
         ?.getAttribute('data-wd-terminal-id'),
     ).toBe('t1');
+  });
+
+  it('passes the current SSH target and authKind to the dialog and edit+reconnect remounts', async () => {
+    const sshHostWithAuth = {
+      ...sshHost,
+      authKind: 'key',
+    } as unknown as Host;
+    api.state.project = makeProject({ host: sshHostWithAuth });
+    api.updateHost.result = {
+      id: 'h-ssh',
+      kind: 'ssh',
+      label: 'ops@new.example.test',
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+      connection: 'disconnected',
+    };
+    renderWorkspace();
+
+    click(hostReconnectButton());
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('dev@ssh.example.test:22');
+    expect(dialog?.textContent).toContain('Authentication: Key');
+
+    click(
+      [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === 'Edit SSH target',
+      ) ?? null,
+    );
+    type(dialog?.querySelector('#wd-reconnect-hostname'), 'new.example.test');
+    type(dialog?.querySelector('#wd-reconnect-port'), '2222');
+    type(dialog?.querySelector('#wd-reconnect-username'), 'ops');
+    const authSelect = dialog?.querySelector<HTMLSelectElement>('#wd-reconnect-auth');
+    act(() => {
+      if (authSelect !== null && authSelect !== undefined) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        setter?.call(authSelect, 'agent');
+        authSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+    click(
+      [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === 'Save and reconnect',
+      ) ?? null,
+    );
+    await settle();
+    await settle();
+
+    expect(api.updateHost.calls).toEqual([
+      {
+        hostId: 'h-ssh',
+        patch: {
+          hostname: 'new.example.test',
+          port: 2222,
+          username: 'ops',
+          authKind: 'agent',
+        },
+      },
+    ]);
+    expect(api.reconnect.calls).toEqual(['h-ssh']);
+    expect(api.invalidateReconnectCalls).toContain('p1');
+    expect(api.state.paneMounts).toBe(2);
+    expect(toastText()).toBe('SSH host reconnected');
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('omits authKind gracefully when the project host does not include it', () => {
+    api.state.project = makeProject({ host: sshHost });
+    renderWorkspace();
+    click(hostReconnectButton());
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('dev@ssh.example.test:22');
+    expect(dialog?.textContent).not.toContain('Authentication:');
   });
 
   it('opens the reconnect dialog from the terminal pane error affordance', async () => {

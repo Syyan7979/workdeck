@@ -14,6 +14,7 @@ import HostReconnectDialog from './HostReconnectDialog';
 
 const api = vi.hoisted(() => ({
   reconnectHost: vi.fn(),
+  updateHost: vi.fn(),
   answerHostChallenge: vi.fn(),
   deleteHostConnection: vi.fn(),
 }));
@@ -23,6 +24,7 @@ vi.mock('../../api/client', async (importOriginal) => {
   return {
     ...actual,
     reconnectHost: api.reconnectHost,
+    updateHost: api.updateHost,
     answerHostChallenge: api.answerHostChallenge,
     deleteHostConnection: api.deleteHostConnection,
   };
@@ -32,10 +34,19 @@ let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 let onClose: ReturnType<typeof vi.fn<() => void>>;
 let onReconnected: ReturnType<typeof vi.fn<() => void>>;
+let onTargetUpdated: ReturnType<typeof vi.fn<() => void>>;
 
-function renderDialog(): void {
+interface DialogTargetProps {
+  hostname?: string | undefined;
+  port?: number | undefined;
+  username?: string | undefined;
+  authKind?: 'config' | 'key' | 'agent' | 'password' | undefined;
+}
+
+function renderDialog(target: DialogTargetProps = {}): void {
   onClose = vi.fn<() => void>();
   onReconnected = vi.fn<() => void>();
+  onTargetUpdated = vi.fn<() => void>();
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -44,6 +55,11 @@ function renderDialog(): void {
       <HostReconnectDialog
         hostId="h-ssh"
         hostLabel="dev@ssh.example.test"
+        hostname={target.hostname}
+        port={target.port}
+        username={target.username}
+        authKind={target.authKind}
+        onTargetUpdated={onTargetUpdated}
         onClose={onClose}
         onReconnected={onReconnected}
       />,
@@ -83,8 +99,20 @@ function typeInto(input: Element | null | undefined, value: string): void {
   });
 }
 
+function selectOption(select: Element | null | undefined, value: string): void {
+  if (select === null || select === undefined) {
+    throw new Error('select not found');
+  }
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    setter?.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 beforeEach(() => {
   api.reconnectHost.mockReset();
+  api.updateHost.mockReset();
   api.answerHostChallenge.mockReset();
   api.deleteHostConnection.mockReset();
   api.deleteHostConnection.mockResolvedValue(undefined);
@@ -355,6 +383,251 @@ describe('HostReconnectDialog', () => {
     expect(container?.querySelector('input[aria-label="SSH secret"]')).toBeNull();
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('summarizes the current target, prefills Edit SSH target, and offers no secret field', () => {
+    renderDialog({
+      hostname: 'ssh.example.test',
+      port: 2222,
+      username: 'dev',
+      authKind: 'key',
+    });
+
+    expect(container?.textContent).toContain('dev@ssh.example.test:2222');
+    expect(container?.textContent).toContain('Authentication: Key');
+    expect(buttonWithText('Edit SSH target')).toBeDefined();
+    expect(container?.querySelector('#wd-reconnect-hostname')).toBeNull();
+
+    click(buttonWithText('Edit SSH target'));
+
+    const hostname = container?.querySelector<HTMLInputElement>('#wd-reconnect-hostname');
+    const port = container?.querySelector<HTMLInputElement>('#wd-reconnect-port');
+    const username = container?.querySelector<HTMLInputElement>('#wd-reconnect-username');
+    const auth = container?.querySelector<HTMLSelectElement>('#wd-reconnect-auth');
+    expect(hostname?.value).toBe('ssh.example.test');
+    expect(port?.value).toBe('2222');
+    expect(username?.value).toBe('dev');
+    expect(auth?.value).toBe('key');
+    expect([...(auth?.options ?? [])].map((option) => option.textContent)).toEqual([
+      'Existing SSH config',
+      'Key',
+      'Agent',
+      'Password',
+    ]);
+    expect(container?.querySelector('input[type="password"]')).toBeNull();
+    expect(container?.textContent).not.toContain('Passphrase');
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('auto-opens the editable target form with a safe message when the host-key scan is unreachable', async () => {
+    api.reconnectHost.mockRejectedValue(
+      new ApiError(
+        503,
+        'HOST_UNREACHABLE',
+        'Could not scan the host key of the target; it is unreachable or refuses ssh.',
+      ),
+    );
+    renderDialog({
+      hostname: 'old.example.test',
+      port: 2200,
+      username: 'dev',
+      authKind: 'config',
+    });
+
+    click(buttonWithText('Reconnect'));
+    await settle();
+
+    expect(container?.querySelector('.error')?.textContent).toContain(
+      'Could not scan the host key',
+    );
+    expect(container?.textContent).toContain('correct the SSH target details');
+    const hostname = container?.querySelector<HTMLInputElement>('#wd-reconnect-hostname');
+    expect(hostname?.value).toBe('old.example.test');
+    expect(container?.querySelector<HTMLInputElement>('#wd-reconnect-port')?.value).toBe('2200');
+    expect(buttonWithText('Save and reconnect')).toBeDefined();
+    expect(api.updateHost).not.toHaveBeenCalled();
+  });
+
+  it('validates hostname, username and integer port locally before saving', async () => {
+    renderDialog({
+      hostname: 'ssh.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+    });
+    click(buttonWithText('Edit SSH target'));
+
+    typeInto(container?.querySelector('#wd-reconnect-hostname'), '');
+    typeInto(container?.querySelector('#wd-reconnect-username'), '');
+    typeInto(container?.querySelector('#wd-reconnect-port'), '70000');
+    click(buttonWithText('Save and reconnect'));
+
+    expect(container?.textContent).toContain('Enter a hostname.');
+    expect(container?.textContent).toContain('Enter a username.');
+    expect(container?.textContent).toContain('Enter a port number between 1 and 65535.');
+    expect(api.updateHost).not.toHaveBeenCalled();
+
+    typeInto(container?.querySelector('#wd-reconnect-hostname'), 'new.example.test');
+    typeInto(container?.querySelector('#wd-reconnect-username'), 'ops');
+    typeInto(container?.querySelector('#wd-reconnect-port'), '2.5');
+    click(buttonWithText('Save and reconnect'));
+    expect(container?.textContent).toContain('Enter a port number between 1 and 65535.');
+    expect(api.updateHost).not.toHaveBeenCalled();
+  });
+
+  it('saves the target, invalidates, reconnects and requires explicit fingerprint acceptance', async () => {
+    const order: string[] = [];
+    api.updateHost.mockImplementation(async () => {
+      order.push('update');
+      return {
+        id: 'h-ssh',
+        kind: 'ssh',
+        label: 'ops@new.example.test',
+        hostname: 'new.example.test',
+        port: 2222,
+        username: 'ops',
+        authKind: 'agent',
+        connection: 'disconnected',
+      };
+    });
+    api.reconnectHost.mockImplementation(async () => {
+      order.push('reconnect');
+      return {
+        connectionId: 'draft-new',
+        kind: 'ssh',
+        state: 'challenges',
+        challenges: [
+          {
+            challengeId: 'fp-new',
+            kind: 'host_key_fingerprint',
+            fingerprint: 'SHA256:new-target',
+            keyType: 'ssh-ed25519',
+          },
+        ],
+      };
+    });
+    api.answerHostChallenge.mockResolvedValue({
+      connectionId: 'draft-new',
+      kind: 'ssh',
+      state: 'ready',
+    });
+    renderDialog({
+      hostname: 'old.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+    });
+
+    click(buttonWithText('Edit SSH target'));
+    typeInto(container?.querySelector('#wd-reconnect-hostname'), 'new.example.test');
+    typeInto(container?.querySelector('#wd-reconnect-port'), '2222');
+    typeInto(container?.querySelector('#wd-reconnect-username'), 'ops');
+    selectOption(container?.querySelector('#wd-reconnect-auth'), 'agent');
+    act(() => {
+      onTargetUpdated.mockImplementation(() => {
+        order.push('invalidate');
+      });
+    });
+
+    click(buttonWithText('Save and reconnect'));
+    await settle();
+    await settle();
+
+    expect(api.updateHost).toHaveBeenCalledWith('h-ssh', {
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+    });
+    expect(order).toEqual(['update', 'invalidate', 'reconnect']);
+    expect(api.reconnectHost).toHaveBeenCalledWith('h-ssh');
+    expect(container?.textContent).toContain('Verify host fingerprint');
+    expect(container?.textContent).toContain('SHA256:new-target');
+    expect(container?.textContent).toContain('ops@new.example.test:2222');
+    expect(api.answerHostChallenge).not.toHaveBeenCalled();
+    expect(onReconnected).not.toHaveBeenCalled();
+
+    click(buttonWithText('Accept fingerprint'));
+    await settle();
+    expect(api.answerHostChallenge).toHaveBeenCalledWith('draft-new', 'fp-new', { accepted: true });
+    expect(onReconnected).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('keeps the form and entered values for correction when PATCH fails', async () => {
+    api.updateHost.mockRejectedValue(
+      new ApiError(400, 'VALIDATION_ERROR', 'Hostname is invalid.'),
+    );
+    renderDialog({
+      hostname: 'old.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+    });
+
+    click(buttonWithText('Edit SSH target'));
+    typeInto(container?.querySelector('#wd-reconnect-hostname'), 'bad host');
+    click(buttonWithText('Save and reconnect'));
+    await settle();
+
+    expect(container?.querySelector('.error')?.textContent).toContain('Hostname is invalid.');
+    const hostname = container?.querySelector<HTMLInputElement>('#wd-reconnect-hostname');
+    expect(hostname?.value).toBe('bad host');
+    expect(container?.querySelector('#wd-reconnect-port')).not.toBeNull();
+    expect(api.reconnectHost).not.toHaveBeenCalled();
+    expect(onTargetUpdated).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('deletes an existing reconnect draft before PATCHing an edited target', async () => {
+    api.reconnectHost.mockResolvedValueOnce({
+      connectionId: 'draft-stale',
+      kind: 'ssh',
+      state: 'failed',
+      message: 'SSH authentication failed; check your credentials.',
+    });
+    api.updateHost.mockResolvedValue({
+      id: 'h-ssh',
+      kind: 'ssh',
+      label: 'dev@new.example.test',
+      hostname: 'new.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+      connection: 'disconnected',
+    });
+    api.reconnectHost.mockResolvedValueOnce({
+      connectionId: 'draft-fresh',
+      kind: 'ssh',
+      state: 'ready',
+      host: { id: 'h-ssh', kind: 'ssh', label: 'dev@new.example.test', connection: 'connected' },
+    });
+    renderDialog({
+      hostname: 'old.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+    });
+
+    click(buttonWithText('Reconnect'));
+    await settle();
+    click(buttonWithText('Edit SSH target'));
+    typeInto(container?.querySelector('#wd-reconnect-hostname'), 'new.example.test');
+    click(buttonWithText('Save and reconnect'));
+    await settle();
+    await settle();
+
+    expect(api.deleteHostConnection).toHaveBeenCalledWith('draft-stale');
+    expect(api.updateHost).toHaveBeenCalledWith('h-ssh', {
+      hostname: 'new.example.test',
+      port: 22,
+      username: 'dev',
+      authKind: 'config',
+    });
+    expect(onReconnected).toHaveBeenCalledTimes(1);
   });
 
   it('deletes an active draft when closed with the dialog X', async () => {

@@ -36,6 +36,27 @@ import { buildLoginRedirect } from '../auth/returnTo';
 
 const API_BASE = '/api/v1';
 
+export type HostAuthKind = 'config' | 'key' | 'agent' | 'password';
+export type HostTargetPatch = {
+  hostname?: string;
+  port?: number;
+  username?: string;
+  authKind?: HostAuthKind;
+};
+export type HostWithTarget = Host & { authKind?: HostAuthKind | undefined };
+
+const HostTargetPatchSchema = z
+  .object({
+    hostname: z.string().trim().min(1).optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    username: z.string().trim().min(1).optional(),
+    authKind: z.enum(['config', 'key', 'agent', 'password']).optional(),
+  })
+  .strict();
+const HostWithTargetSchema = HostSchema.extend({
+  authKind: z.enum(['config', 'key', 'agent', 'password']).optional(),
+});
+
 export type HostChallenge = { challengeId: string; kind: 'host_key_fingerprint' | 'host_key_changed' | 'key_passphrase' | 'password'; fingerprint?: string; keyType?: string; prompt?: string };
 export type HostConnectionDraft = { connectionId: string; kind: 'local' | 'ssh'; state: 'ready' | 'challenges' | 'failed' | 'error'; challenges?: HostChallenge[]; host?: Host; message?: string };
 export type WorktreePlan = { planId: string; expiresAt: string; action: 'create' | 'reuse'; canonicalPath: string; branch: string; baseCommit: string; existingBranch: boolean; warning?: string };
@@ -462,6 +483,43 @@ export function deleteHostConnection(id: string): Promise<void> {
 /** POST /hosts/:id/reconnect — re-authenticate an existing SSH host via a fresh draft. */
 export function reconnectHost(hostId: string): Promise<HostConnectionDraft> {
   return apiFetch(`/hosts/${encodeURIComponent(hostId)}/reconnect`, { method: 'POST' });
+}
+/**
+ * PATCH /hosts/:id — edit an SSH host target (never credentials). Only the
+ * allowed target fields are forwarded; secrets are rejected/omitted and the
+ * server resets trust so the next reconnect must verify a fresh fingerprint.
+ */
+export async function updateHost(hostId: string, patch: HostTargetPatch): Promise<HostWithTarget> {
+  if (hostId.trim().length === 0) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'A host id is required.');
+  }
+  let parsed: z.infer<typeof HostTargetPatchSchema>;
+  try {
+    parsed = HostTargetPatchSchema.parse(patch);
+  } catch {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Enter a valid SSH target: hostname, username, port 1-65535 and authentication method only.',
+    );
+  }
+  const body: HostTargetPatch = {};
+  if (parsed.hostname !== undefined) body.hostname = parsed.hostname;
+  if (parsed.port !== undefined) body.port = parsed.port;
+  if (parsed.username !== undefined) body.username = parsed.username;
+  if (parsed.authKind !== undefined) body.authKind = parsed.authKind;
+  if (Object.keys(body).length === 0) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'Provide at least one SSH target field to update.');
+  }
+  const response = await apiFetch<unknown>(`/hosts/${encodeURIComponent(hostId)}`, {
+    method: 'PATCH',
+    body,
+  });
+  const result = HostWithTargetSchema.safeParse(response);
+  if (!result.success) {
+    throw new ApiError(502, 'INVALID_RESPONSE', 'The server returned an invalid host target.');
+  }
+  return result.data;
 }
 export function browseHostDraft(id: string, path: string): Promise<DraftDirectoryListing> {
   return apiFetch(`/host-connections/${encodeURIComponent(id)}/directories?path=${encodeURIComponent(path)}`);

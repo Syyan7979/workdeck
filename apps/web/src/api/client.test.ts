@@ -560,6 +560,109 @@ describe('host reconnect client helper', () => {
   });
 });
 
+describe('host target update client helper', () => {
+  it('PATCHes /hosts/:id with only target fields, CSRF and returns the parsed host', async () => {
+    const updated = {
+      id: 'h/ssh',
+      kind: 'ssh',
+      label: 'ops@new.example.test',
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+      connection: 'disconnected',
+    };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-host' });
+      }
+      if (url === '/api/v1/hosts/h%2Fssh' && init?.method === 'PATCH') {
+        return jsonResponse(200, updated);
+      }
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+
+    await expect(
+      api.updateHost('h/ssh', {
+        hostname: 'new.example.test',
+        port: 2222,
+        username: 'ops',
+        authKind: 'agent',
+      }),
+    ).resolves.toEqual(updated);
+
+    const call = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>).find(
+      ([url]) => url === '/api/v1/hosts/h%2Fssh',
+    );
+    expect(call).toBeDefined();
+    const init = call![1];
+    expect(init.method).toBe('PATCH');
+    expect(init.credentials).toBe('same-origin');
+    expect((init.headers as Record<string, string>)['x-csrf-token']).toBe('csrf-host');
+    expect((init.headers as Record<string, string>)['content-type']).toBe('application/json');
+    expect(JSON.parse(String(init.body))).toEqual({
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+    });
+  });
+
+  it('rejects secret fields and invalid target values before any PATCH request', async () => {
+    const patchWithSecret = {
+      hostname: 'ssh.example.test',
+      password: 'never-send-me',
+    } as unknown as Parameters<typeof api.updateHost>[1];
+    await expect(api.updateHost('h-ssh', patchWithSecret)).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+    await expect(
+      api.updateHost('h-ssh', { hostname: 'ssh.example.test', port: 70000 }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_ERROR' });
+    await expect(api.updateHost('h-ssh', {})).rejects.toMatchObject({
+      status: 400,
+      code: 'VALIDATION_ERROR',
+    });
+    expect(
+      (fetchMock.mock.calls as unknown as Array<[string]>).some(
+        ([url]) => url === '/api/v1/hosts/h-ssh',
+      ),
+    ).toBe(false);
+  });
+
+  it('accepts a partial PATCH and surfaces safe server errors', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/hosts/h-ssh' && init?.method === 'PATCH') {
+        return jsonResponse(400, {
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Port must be between 1 and 65535.',
+            retryable: false,
+            requestId: 'req-host',
+            field: 'port',
+          },
+        });
+      }
+      return jsonResponse(404, {});
+    });
+
+    await expect(api.updateHost('h-ssh', { port: 2222 })).rejects.toMatchObject({
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      message: 'Port must be between 1 and 65535.',
+      field: 'port',
+    });
+    const call = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>).find(
+      ([url]) => url === '/api/v1/hosts/h-ssh',
+    );
+    expect(call).toBeDefined();
+    expect(JSON.parse(String(call![1].body))).toEqual({ port: 2222 });
+  });
+});
+
 describe('default unauthorized redirect', () => {
   it('redirects to /login preserving the current path and query', async () => {
     vi.resetModules();

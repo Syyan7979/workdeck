@@ -1090,6 +1090,137 @@ describe('host reconnect mutation', () => {
   });
 });
 
+describe('host target update mutation', () => {
+  it('PATCHes the target and refetches hosts + project detail/list once without artifact refetch', async () => {
+    let hostFetches = 0;
+    let listFetches = 0;
+    let detailFetches = 0;
+    let artifactFetches = 0;
+    const updatedHost = {
+      ...hostFixture,
+      kind: 'ssh',
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+    };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/hosts') {
+        hostFetches += 1;
+        return jsonResponse(200, [updatedHost]);
+      }
+      if (url === '/api/v1/projects') {
+        listFetches += 1;
+        return jsonResponse(200, [{ ...projectFixture, host: updatedHost }]);
+      }
+      if (url === '/api/v1/projects/p1') {
+        detailFetches += 1;
+        return jsonResponse(200, {
+          project: { ...projectFixture, host: updatedHost },
+          terminals: [terminalFixture],
+        });
+      }
+      if (url === '/api/v1/projects/p1/artifacts') {
+        artifactFetches += 1;
+        return jsonResponse(200, artifactPage([]));
+      }
+      if (url === '/api/v1/hosts/h1' && init?.method === 'PATCH') {
+        return jsonResponse(200, updatedHost);
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      hosts: hooks.useHosts(),
+      projects: hooks.useProjects(),
+      detail: hooks.useProject('p1'),
+      artifacts: hooks.useArtifacts('p1'),
+      updateTarget: hooks.useUpdateHostTarget(),
+    }));
+    await until(() => {
+      expect(harness.read()?.hosts.data).toHaveLength(1);
+      expect(harness.read()?.projects.data).toHaveLength(1);
+      expect(harness.read()?.detail.data?.project.id).toBe('p1');
+      expect(harness.read()?.artifacts.data?.items).toEqual([]);
+    });
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([1, 1, 1, 1]);
+
+    await act(async () => {
+      const updated = await harness.read()?.updateTarget.mutateAsync({
+        hostId: 'h1',
+        patch: {
+          hostname: 'new.example.test',
+          port: 2222,
+          username: 'ops',
+          authKind: 'agent',
+        },
+      });
+      expect(updated).toMatchObject({
+        hostname: 'new.example.test',
+        port: 2222,
+        username: 'ops',
+        authKind: 'agent',
+      });
+    });
+    await until(() => expect(hostFetches).toBe(2));
+    await until(() => expect(listFetches).toBe(2));
+    await until(() => expect(detailFetches).toBe(2));
+    await settle();
+    expect([hostFetches, listFetches, detailFetches, artifactFetches]).toEqual([2, 2, 2, 1]);
+
+    const patch = (fetchMock.mock.calls as unknown as Array<[string, RequestInit | undefined]>).find(
+      ([url]) => url === '/api/v1/hosts/h1',
+    );
+    expect(patch?.[1]?.method).toBe('PATCH');
+    expect(patch?.[1]?.credentials).toBe('same-origin');
+    expect(JSON.parse(String(patch?.[1]?.body))).toEqual({
+      hostname: 'new.example.test',
+      port: 2222,
+      username: 'ops',
+      authKind: 'agent',
+    });
+  });
+
+  it('does not invalidate hosts or projects when the PATCH fails', async () => {
+    let hostFetches = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/hosts') {
+        hostFetches += 1;
+        return jsonResponse(200, [hostFixture]);
+      }
+      if (url === '/api/v1/hosts/h1' && init?.method === 'PATCH') {
+        return jsonResponse(400, {
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Hostname is invalid.',
+            retryable: false,
+            requestId: 'req-host-update',
+          },
+        });
+      }
+      return jsonResponse(404, {});
+    });
+
+    const harness = await renderHook(() => ({
+      hosts: hooks.useHosts(),
+      updateTarget: hooks.useUpdateHostTarget(),
+    }));
+    await until(() => expect(harness.read()?.hosts.data).toHaveLength(1));
+    expect(hostFetches).toBe(1);
+
+    await act(async () => {
+      await expect(
+        harness.read()?.updateTarget.mutateAsync({
+          hostId: 'h1',
+          patch: { hostname: 'bad' },
+        }),
+      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: 'Hostname is invalid.' });
+    });
+    await settle();
+    expect(hostFetches).toBe(1);
+  });
+});
+
 describe('push hooks', () => {
   it('loads the public key and subscriptions and invalidates after create/delete', async () => {
     const record = {

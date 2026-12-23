@@ -474,3 +474,46 @@ Explicit reconnect for an existing persisted SSH host, with authenticated/CSRF `
 - Reconnect tests use a real local sshd harness; a physical external remote host/public deployment remains untested.
 - Remote CLI Node requirement and other prior limitations remain as before.
 - G6 devbox deployment/failure matrix remains intentionally paused.
+
+---
+
+## 2026-12-24 — runtime feature: SSH host target re-setup
+
+Re-setup of a persisted SSH host's target (hostname/port/username/auth method) from the reconnect dialog when the stored target is unreachable or rejects ssh. Commits `0543e71` (backend) and `b97031306bd3be51e2144b13efc31c3f0ae02f2b` (web); base `7b82ba6e8ee6`; integration apply `7b82ba6..b970313`: **2 commits**, **21 files changed**, **+2710/-79**. Main HEAD `b970313` (clean, ahead of origin).
+
+**Root cause**
+
+- The user reported that reconnect only retried the same stored hostname/port/username and hit “Could not scan the host key of the target; it is unreachable or refuses ssh.”
+- There was no host edit/re-setup path. The reconnect backend threw at keyscan before creating a draft, so the dialog only showed the error and Retry against the same identity.
+
+**Backend — commit `0543e71` ("Add persisted SSH host target re-setup backend")**
+
+- Shared `HostSchema` gains an optional safe `authKind` (`config|key|agent|password`), a strict `HostPatchBodySchema`, and shared validation constants.
+- Authenticated/CSRF `PATCH /api/v1/hosts/:id` validates fields, rejects local/missing/invalid/duplicate `(hostname,port)` targets (`409`), and updates the exact persisted SSH row in place preserving host ID, projects and terminals.
+- Recomputes label, resets `trustedHostKeyRef`/`credentialRef`, never modifies managed `known_hosts` or host files, never persists secrets, and returns a truthful unknown/unprobed connection state.
+- Invalidates `HostStatusCache` status/home/inflight with a generation guard; cancels/rejects old-target reconnect drafts.
+- ControlMaster identity includes `authKind`; old/new masters are closed safely.
+- The next reconnect scans the new stored target and requires explicit host-key fingerprint / changed-key acceptance (no auto-trust).
+- Real-sshd tests cover recovery to a reachable target, terminal attach/WSS, changed auth/target with no stale master, no secrets, and DB/`known_hosts` untouched.
+
+**Web — commit `b97031306bd3be51e2144b13efc31c3f0ae02f2b` (`b970313`, "Add web SSH target re-setup flow")**
+
+- Strict `updateHost` PATCH helper rejecting secret/unknown fields, with targeted invalidation (hosts + project detail/list; no artifact/refetch storm).
+- `HostReconnectDialog` displays the current target, provides a manual Edit SSH target action, and automatically opens the edit form when reconnect fails pre-draft host-key scan (e.g. unreachable or refuses ssh).
+- Editable Hostname/Port/Username/Auth method fields prefilled and validated; no password/passphrase in the target form. Save calls `updateHost` then reconnect; PATCH errors keep entered values and show a safe message.
+- The resulting trust challenge remains explicit and rejectable; cancel/close cleans the draft; secrets remain memory-only.
+- Workspace passes `project.host` target/authKind and preserves reconnect epoch/invalidation, prior modal/refetch/login fixes. Existing host ID and project associations remain stable.
+
+**Verification (all passed)**
+
+- Focused/full backend reports: shared **84**; server focused host **9**, host-connections **23**, remote-stream **4**; full server **229**.
+- Web focused **141**; full web **312**.
+- Typecheck, lint, build: PASS.
+- Combined helper verification: **PASS** (152s; install/typecheck/lint/build/unit/e2e/visual; 4 e2e, desktop/mobile visual compare expected).
+- Combined final review found no gaps. No docs/design/`original.css` edits in the code rounds.
+
+**Limitations and honest notes**
+
+- The real-sshd harness covers recovery; external/public devbox deployment and the failure matrix remain paused per G6 status.
+- Changing the target to a different host/port cannot preserve the existing tmux session because it lives on the old target; this is reported truthfully rather than faked.
+- Remote CLI Node requirement and other prior limitations remain unchanged.

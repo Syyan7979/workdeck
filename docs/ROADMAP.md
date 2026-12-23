@@ -100,6 +100,7 @@ named as limitations in docs/WORKLOG.md.
 - `75ae548` — workspace refetch storm and modal stability fix (recorded in `f1c9e9b`).
 - `7c74488` — login CSRF dead-end from transient session probe failures.
 - `6d8b451`/`eda4a6d` — explicit SSH host reconnect backend and web flow.
+- `0543e71`/`b970313` — SSH target re-setup: persisted `PATCH /api/v1/hosts/:id` and reconnect dialog edit flow with explicit re-trust.
 
 These are runtime fixes/features on top of the G6 code-ready baseline. G6 remains
 **CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** (not COMPLETE), and all paused

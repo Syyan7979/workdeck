@@ -25,7 +25,13 @@ vi.mock('../notifications/sound', () => ({
 
 // --- fixtures: full valid shapes for the shared Zod schemas -------------
 
-const hostFixture = { id: 'h1', kind: 'local', label: 'Workdeck host', connection: 'connected' };
+const hostFixture = {
+  id: 'h1',
+  kind: 'local',
+  label: 'Workdeck host',
+  connection: 'connected',
+  workdeckAccessEnabled: true,
+};
 
 const projectFixture = {
   id: 'p1',

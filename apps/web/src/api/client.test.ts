@@ -571,6 +571,7 @@ describe('host target update client helper', () => {
       username: 'ops',
       authKind: 'agent',
       connection: 'disconnected',
+      workdeckAccessEnabled: true,
     };
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === '/api/v1/auth/session') {

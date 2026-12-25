@@ -61,7 +61,7 @@ import {
   saveBlobFile,
   type SessionResponse,
 } from './client';
-import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree, reconnectHost, updateHost } from './client';
+import { createHostConnection, answerHostChallenge, deleteHostConnection, browseHostDraft, probeHostDraft, fetchBranches, planWorktree, reconnectHost, disconnectHost, updateHost } from './client';
 import type { HostTargetPatch } from './client';
 import {
   installNotificationSoundUnlock,
@@ -191,6 +191,15 @@ export function useReconnectHost() {
         invalidateHostReconnectQueries(queryClient);
       }
     },
+  });
+}
+
+/** Disconnect Workdeck access and refresh authoritative host/project state. */
+export function useDisconnectHost() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ hostId }: { hostId: string }) => disconnectHost(hostId),
+    onSuccess: () => invalidateHostReconnectQueries(queryClient),
   });
 }
 

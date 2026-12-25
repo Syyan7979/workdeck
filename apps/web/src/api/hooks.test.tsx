@@ -957,6 +957,35 @@ describe('terminal mutations', () => {
 });
 
 describe('host reconnect mutation', () => {
+  it('disconnects and refreshes hosts and project caches', async () => {
+    let hostFetches = 0;
+    let listFetches = 0;
+    let detailFetches = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/hosts') { hostFetches += 1; return jsonResponse(200, [hostFixture]); }
+      if (url === '/api/v1/projects') { listFetches += 1; return jsonResponse(200, [projectFixture]); }
+      if (url === '/api/v1/projects/p1') { detailFetches += 1; return jsonResponse(200, { project: projectFixture, terminals: [terminalFixture] }); }
+      if (url === '/api/v1/hosts/h1/disconnect' && init?.method === 'POST') return new Response(null, { status: 204 });
+      return jsonResponse(404, {});
+    });
+    const harness = await renderHook(() => ({
+      hosts: hooks.useHosts(),
+      projects: hooks.useProjects(),
+      detail: hooks.useProject('p1'),
+      disconnect: hooks.useDisconnectHost(),
+    }));
+    await until(() => expect([hostFetches, listFetches, detailFetches]).toEqual([1, 1, 1]));
+    await act(async () => {
+      await harness.read()?.disconnect.mutateAsync({ hostId: 'h1' });
+    });
+    await until(() => expect([hostFetches, listFetches, detailFetches]).toEqual([2, 2, 2]));
+    const post = (fetchMock.mock.calls as unknown as Array<[string, RequestInit | undefined]>).find(
+      ([url]) => url === '/api/v1/hosts/h1/disconnect',
+    );
+    expect(post?.[1]?.method).toBe('POST');
+    expect(post?.[1]?.body).toBeNull();
+  });
+
   it('POSTs reconnect and refetches hosts + active project detail/list once on ready, not on challenges', async () => {
     let ready = false;
     let hostFetches = 0;

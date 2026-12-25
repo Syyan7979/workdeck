@@ -560,6 +560,23 @@ describe('host reconnect client helper', () => {
   });
 });
 
+describe('host disconnect client helper', () => {
+  it('POSTs without a body and accepts the 204 response', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/v1/auth/session') return jsonResponse(200, { userId: 'u1', csrfToken: 'csrf-disconnect' });
+      if (url === '/api/v1/hosts/h%2Fssh/disconnect' && init?.method === 'POST') return new Response(null, { status: 204 });
+      return jsonResponse(404, {});
+    });
+    await api.fetchSession();
+    await expect(api.disconnectHost('h/ssh')).resolves.toBeUndefined();
+    const call = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>).find(
+      ([url]) => url === '/api/v1/hosts/h%2Fssh/disconnect',
+    );
+    expect(call?.[1].method).toBe('POST');
+    expect(call?.[1].body).toBeNull();
+  });
+});
+
 describe('host target update client helper', () => {
   it('PATCHes /hosts/:id with only target fields, CSRF and returns the parsed host', async () => {
     const updated = {

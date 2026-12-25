@@ -20,6 +20,7 @@ import { hostSummary, shortPath } from './status';
 
 export interface NewTerminalModalProps {
   project: Project;
+  workdeckAccessEnabled?: boolean;
   onClose: () => void;
   /** The terminal was really created (and selected) — close and toast. */
   onCreated: (terminal: Terminal) => void;
@@ -32,7 +33,8 @@ function parentPath(path: string): string {
   return index <= 0 ? '/' : trimmed.substring(0, index);
 }
 
-export default function NewTerminalModal({ project, onClose, onCreated }: NewTerminalModalProps) {
+export default function NewTerminalModal({ project, onClose, onCreated, workdeckAccessEnabled = true }: NewTerminalModalProps) {
+  const hostAccessAllowed = project.host.kind === 'local' || workdeckAccessEnabled;
   const [name, setName] = useState('');
   const [mode, setMode] = useState<'root' | 'auto' | 'custom'>('root');
   const [customPath, setCustomPath] = useState('');
@@ -50,7 +52,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
 
   const createTerminal = useCreateTerminal();
   const updateProject = useUpdateProject();
-  const directories = useDirectories(project.host.id, browseFolder, browseOpen);
+  const directories = useDirectories(project.host.id, browseFolder, browseOpen && hostAccessAllowed);
   const listing = directories.data;
   const directoriesListed: DirectoryEntry[] = listing?.entries.filter((entry) => entry.isDirectory) ?? [];
 
@@ -58,9 +60,10 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   const generatedBranch = `workdeck/${(name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'terminal')}`;
   const branchValue = branchTouched ? branch : generatedBranch;
   const [branches, setBranches] = useState<{ref:string;label:string}[]>([]);
-  useEffect(() => { let active = true; void fetchBranches(project.id, branchSearch).then((result) => { if (active) { setBranches(result.branches); if (result.currentBranch && baseRef === '') setBaseRef(result.branches.find(ref => ref.label === result.currentBranch)?.ref ?? result.currentBranch); } }).catch(() => undefined); return () => { active = false; }; }, [project.id, branchSearch]);
+  useEffect(() => { if (!hostAccessAllowed) return; let active = true; void fetchBranches(project.id, branchSearch).then((result) => { if (active) { setBranches(result.branches); if (result.currentBranch && baseRef === '') setBaseRef(result.branches.find(ref => ref.label === result.currentBranch)?.ref ?? result.currentBranch); } }).catch(() => undefined); return () => { active = false; }; }, [project.id, branchSearch, hostAccessAllowed]);
 
   function openBrowse(): void {
+    if (!hostAccessAllowed) return;
     setBrowseFolder(customPath.trim().length > 0 ? customPath.trim() : project.rootPath);
     setBrowseOpen(true);
   }
@@ -71,6 +74,10 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
   }
 
   async function submit(): Promise<void> {
+    if (!hostAccessAllowed) {
+      setError('Connect the SSH host from the header before creating a terminal.');
+      return;
+    }
     const trimmed = name.trim();
     if (trimmed.length === 0) {
       setError('Enter a terminal name.');
@@ -203,7 +210,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
           <label htmlFor="wd-worktree-branch">Branch</label><input id="wd-worktree-branch" value={branchValue} onChange={e => { setBranch(e.target.value); setBranchTouched(true); setPlan(null); setConfirmedPlan(null); }} />
           <button type="button" className="ghost" onClick={() => { setBranchTouched(false); setPlan(null); setConfirmedPlan(null); }}>Reset generated branch</button>
           <label htmlFor="wd-worktree-base">Base branch</label><input id="wd-worktree-search" aria-label="Search branches" placeholder="Search branches" value={branchSearch} onChange={e => setBranchSearch(e.target.value)} /><select id="wd-worktree-base" value={baseRef} onChange={e => { setBaseRef(e.target.value); setPlan(null); setConfirmedPlan(null); }}><option value="">Select base</option>{branches.filter(b => `${b.label} ${b.ref}`.toLowerCase().includes(branchSearch.toLowerCase())).map(b => <option key={b.ref} value={b.ref}>{b.label}</option>)}</select>
-          <button type="button" onClick={() => void planWorktree(project.id, {name: name.trim(), branch: branchValue, ...(baseRef ? {baseRef} : {})}).then(p => { setPlan(p); setConfirmedPlan(null); setError(null); }).catch(e => setError(e instanceof Error ? e.message : 'Could not plan worktree.'))}>Preview worktree</button>
+          <button type="button" disabled={!hostAccessAllowed} onClick={() => { if (!hostAccessAllowed) return; void planWorktree(project.id, {name: name.trim(), branch: branchValue, ...(baseRef ? {baseRef} : {})}).then(p => { setPlan(p); setConfirmedPlan(null); setError(null); }).catch(e => setError(e instanceof Error ? e.message : 'Could not plan worktree.')); }}>Preview worktree</button>
           {plan && <div className="hint">Will {plan.action} {plan.branch} at {plan.canonicalPath}{plan.warning ? ` · ${plan.warning}` : ''} <button type="button" onClick={() => setConfirmedPlan(plan.planId)}>Confirm this plan</button></div>}
         </div>}
         <button
@@ -234,7 +241,7 @@ export default function NewTerminalModal({ project, onClose, onCreated }: NewTer
                   }
                 }}
               />
-              <button type="button" onClick={openBrowse}>
+              <button type="button" disabled={!hostAccessAllowed} onClick={openBrowse}>
                 <Icon name="folder" />
                 Browse
               </button>

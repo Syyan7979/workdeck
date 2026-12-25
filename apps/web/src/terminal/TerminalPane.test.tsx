@@ -276,7 +276,7 @@ function currentTerm(): FakeTerminal {
 }
 
 async function renderPane(
-  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; reconnectEpoch?: number; process?: TerminalModel['process'] } = {},
+  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process'] } = {},
 ): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -286,6 +286,14 @@ async function renderPane(
     root?.render(<TerminalPane projectId="p1" terminal={{ ...terminalFixture, process }} {...props} />);
   });
 }
+
+it('does not request an attach ticket when Workdeck host access is disabled', async () => {
+  await renderPane({ workdeckAccessEnabled: false });
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(FakeWebSocketClass.instances).toHaveLength(0);
+  expect(container.textContent).toContain('remote tmux session is still running');
+  expect(container.textContent).toContain('Connect the SSH host from the header');
+});
 
 async function driveReady(ws: FakeWebSocket, writer = true): Promise<void> {
   await act(async () => {

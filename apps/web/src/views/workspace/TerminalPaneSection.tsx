@@ -33,6 +33,7 @@ export interface TerminalPaneSectionProps {
   onRestartTerminal?: (() => void) | undefined;
   /** True for local hosts and SSH hosts exactly in `connected` state. */
   hostConnected?: boolean | undefined;
+  workdeckAccessEnabled?: boolean | undefined;
 }
 
 /** Reference key set, in the reference's order. */
@@ -62,6 +63,7 @@ export default function TerminalPaneSection({
   reconnectEpoch,
   onRestartTerminal,
   hostConnected,
+  workdeckAccessEnabled,
 }: TerminalPaneSectionProps) {
   const inputHandle = useRef<TerminalInputHandle | null>(null);
   // Ctrl/Alt helper toggles arm the NEXT helper key for arrow sequences.
@@ -215,6 +217,7 @@ export default function TerminalPaneSection({
         inputHandle={inputHandle}
         onRestartTerminal={onRestartTerminal}
         hostConnected={hostConnected}
+        workdeckAccessEnabled={workdeckAccessEnabled}
         reconnectEpoch={reconnectEpoch}
       />
       <div className="kbd-bar" aria-label="Helper keys">

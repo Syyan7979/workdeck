@@ -30,6 +30,8 @@ export interface TerminalPaneProps {
   onRestartTerminal?: (() => void) | undefined;
   /** False for SSH hosts whose connection state is anything but `connected`. */
   hostConnected?: boolean | undefined;
+  /** False when Workdeck access is explicitly disabled for this SSH host. */
+  workdeckAccessEnabled?: boolean | undefined;
   /** Changing this value re-runs attach with a fresh single-use ticket. */
   reconnectEpoch?: number | undefined;
 }
@@ -83,6 +85,7 @@ export default function TerminalPane({
   inputHandle,
   onRestartTerminal,
   hostConnected = true,
+  workdeckAccessEnabled = true,
   reconnectEpoch,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -98,6 +101,11 @@ export default function TerminalPane({
     setStatus('connecting');
     setRevoked(false);
     setErrorMessage(null);
+    if (!workdeckAccessEnabled) {
+      setStatus('error');
+      setErrorMessage('Workdeck access is disabled. The remote tmux session is still running; Connect the SSH host from the header to reattach.');
+      return;
+    }
     if (terminal.process === 'stopped') {
       setStatus('stopped');
       setErrorMessage('Terminal is stopped.');
@@ -430,7 +438,7 @@ export default function TerminalPane({
       }
       term.dispose();
     };
-  }, [projectId, terminal.id, terminal.fontPx, terminal.process, reconnectEpoch]);
+  }, [projectId, terminal.id, terminal.fontPx, terminal.process, reconnectEpoch, workdeckAccessEnabled]);
 
   return (
     <div className="terminal-pane wd-term-pane" data-wd-status={status} data-wd-terminal-id={terminal.id}>

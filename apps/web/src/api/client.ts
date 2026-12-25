@@ -484,6 +484,10 @@ export function deleteHostConnection(id: string): Promise<void> {
 export function reconnectHost(hostId: string): Promise<HostConnectionDraft> {
   return apiFetch(`/hosts/${encodeURIComponent(hostId)}/reconnect`, { method: 'POST' });
 }
+/** POST /hosts/:id/disconnect — closes Workdeck attachments without stopping remote tmux. */
+export function disconnectHost(hostId: string): Promise<void> {
+  return apiFetch(`/hosts/${encodeURIComponent(hostId)}/disconnect`, { method: 'POST' });
+}
 /**
  * PATCH /hosts/:id — edit an SSH host target (never credentials). Only the
  * allowed target fields are forwarded; secrets are rejected/omitted and the

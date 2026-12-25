@@ -21,6 +21,7 @@ import {
   useActivityEvents,
   useArtifacts,
   useDeleteTerminal,
+  useDisconnectHost,
   useMarkActivityRead,
   usePreferences,
   useProject,
@@ -113,6 +114,7 @@ export default function WorkspacePage() {
   const stopTerminal = useStopTerminal();
   const restartTerminal = useRestartTerminal();
   const deleteTerminal = useDeleteTerminal();
+  const disconnectHost = useDisconnectHost();
   const artifactsQuery = useArtifacts(projectId);
   const markActivityRead = useMarkActivityRead();
   useActivityEvents(projectId, true, preferencesQuery.data?.sounds === true);
@@ -277,6 +279,8 @@ export default function WorkspacePage() {
     authKind: HostAuthKind | undefined;
   } | null>(null);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const [disconnectConfirm, setDisconnectConfirm] = useState(false);
+  const disconnectInFlight = useRef(false);
 
   if (detail.data === undefined) {
     if (detail.isError) {
@@ -469,6 +473,25 @@ export default function WorkspacePage() {
     showToast('SSH host reconnected');
   }
 
+  function handleHostDisconnect(): void {
+    if (project.host.kind !== 'ssh' || disconnectHost.isPending || disconnectInFlight.current) return;
+    disconnectInFlight.current = true;
+    disconnectHost.mutate(
+      { hostId: project.host.id },
+      {
+        onSuccess: () => {
+          disconnectInFlight.current = false;
+          setDisconnectConfirm(false);
+          showToast('Workdeck SSH access disconnected');
+        },
+        onError: (error) => {
+          disconnectInFlight.current = false;
+          failureToast('Disconnect', error);
+        },
+      },
+    );
+  }
+
   const artifactCount = artifactsQuery.data?.totalCount ?? artifactsQuery.data?.items.length ?? 0;
   const countsByTerminal = artifactsQuery.data?.countsByTerminal ?? {};
   const unread = project.unreadCount;
@@ -490,7 +513,28 @@ export default function WorkspacePage() {
             <span className={`dot ${connectionColor(project.host.connection)}`} />
             {hostLine(project.host)}
           </span>
-          {project.host.kind === 'ssh' && project.host.connection !== 'connected' ? (
+          {project.host.kind === 'ssh' && !project.host.workdeckAccessEnabled ? (
+            <button
+              type="button"
+              className="ghost header-icon reconnect-host-trigger"
+              aria-label="Connect SSH host"
+              title="Connect SSH host"
+              onClick={() => openHostReconnect(project.host)}
+            >
+              <Icon name="reset" />
+            </button>
+          ) : project.host.kind === 'ssh' && project.host.connection === 'connected' ? (
+            <button
+              type="button"
+              className="ghost header-icon reconnect-host-trigger"
+              aria-label="Disconnect SSH host"
+              title="Disconnect SSH host"
+              disabled={disconnectHost.isPending}
+              onClick={() => setDisconnectConfirm(true)}
+            >
+              <Icon name="reset" />
+            </button>
+          ) : project.host.kind === 'ssh' ? (
             <button
               type="button"
               className="ghost header-icon reconnect-host-trigger"
@@ -576,6 +620,7 @@ export default function WorkspacePage() {
             reconnectEpoch={project.host.kind === 'ssh' ? reconnectEpoch : undefined}
             onRestartTerminal={() => setConfirm({ kind: 'restart', terminal: selected })}
             hostConnected={project.host.kind === 'local' || project.host.connection === 'connected'}
+            workdeckAccessEnabled={project.host.kind === 'local' || project.host.workdeckAccessEnabled}
           />
         ) : (
           <section className="empty-workspace">
@@ -763,6 +808,7 @@ export default function WorkspacePage() {
       {newTerminalOpen ? (
         <NewTerminalModal
           project={project}
+          workdeckAccessEnabled={project.host.kind === 'local' || project.host.workdeckAccessEnabled}
           onClose={() => setNewTerminalOpen(false)}
           onCreated={handleTerminalCreated}
         />
@@ -778,6 +824,17 @@ export default function WorkspacePage() {
           onTargetUpdated={() => invalidateAfterReconnect(project.id)}
           onClose={() => setReconnectTarget(null)}
           onReconnected={handleHostReconnected}
+        />
+      ) : null}
+      {disconnectConfirm ? (
+        <ConfirmDialog
+          title="Disconnect SSH host?"
+          detail="All active Workdeck terminal attachments will close. Remote tmux sessions keep running and can be reattached after you Connect the host."
+          confirmLabel={disconnectHost.isPending ? 'Disconnecting…' : 'Disconnect'}
+          onConfirm={handleHostDisconnect}
+          onClose={() => {
+            if (!disconnectHost.isPending && !disconnectInFlight.current) setDisconnectConfirm(false);
+          }}
         />
       ) : null}
     </div>

@@ -39,6 +39,7 @@ const api = vi.hoisted(() => {
       host: { id: 'h-ssh', kind: 'ssh', label: 'dev@ssh.example.test', connection: 'connected' },
     } as unknown,
   };
+  const disconnect = { calls: [] as string[], pending: false };
   const updateHost = {
     calls: [] as Array<{ hostId: string; patch: unknown }>,
     result: {
@@ -141,7 +142,7 @@ const api = vi.hoisted(() => {
     isPending: false,
   });
 
-  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, updateHost, env, state, mutation, record };
+  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, disconnect, updateHost, env, state, mutation, record };
 });
 
 vi.mock('../../api/hooks', async () => {
@@ -184,6 +185,13 @@ vi.mock('../../api/hooks', async () => {
   useStopTerminal: () => api.mutation('stopTerminal'),
   useRestartTerminal: () => api.mutation('restartTerminal'),
   useDeleteTerminal: () => api.mutation('deleteTerminal'),
+  useDisconnectHost: () => ({
+    isPending: api.disconnect.pending,
+    mutate: (variables: { hostId: string }, options?: { onSuccess?: () => void }) => {
+      api.disconnect.calls.push(variables.hostId);
+      options?.onSuccess?.();
+    },
+  }),
   useInvalidateAfterReconnect: () => (projectId: string) => {
     api.invalidateReconnectCalls.push(projectId);
   },
@@ -1364,6 +1372,9 @@ describe('SSH host reconnect', () => {
   function hostReconnectButton(): HTMLButtonElement | null {
     return container?.querySelector<HTMLButtonElement>('.topbar button[aria-label="Reconnect SSH host"]') ?? null;
   }
+  function hostAccessButton(label: string): HTMLButtonElement | null {
+    return container?.querySelector<HTMLButtonElement>(`.topbar button[aria-label="${label}"]`) ?? null;
+  }
 
   it('shows a topbar reconnect action only for disconnected SSH hosts and opens the dialog', () => {
     api.state.project = makeProject({ host: sshHost });
@@ -1386,12 +1397,33 @@ describe('SSH host reconnect', () => {
     expect(hostReconnectButton()).toBeNull();
   });
 
-  it('hides the topbar reconnect action for connected SSH hosts', () => {
+  it('offers Disconnect for connected enabled SSH hosts and explains tmux survival', () => {
     api.state.project = makeProject({
       host: { ...sshHost, connection: 'connected' },
     });
     renderWorkspace();
     expect(hostReconnectButton()).toBeNull();
+    click(hostAccessButton('Disconnect SSH host'));
+    expect(container?.textContent).toContain('All active Workdeck terminal attachments will close');
+    expect(container?.textContent).toContain('Remote tmux sessions keep running');
+    click([...((container?.querySelector('[role="dialog"]'))?.querySelectorAll('button') ?? [])].find((button) => button.textContent === 'Disconnect') ?? null);
+    expect(api.disconnect.calls).toEqual(['h-ssh']);
+  });
+
+  it('offers Connect when Workdeck access is disabled and prevents terminal creation', async () => {
+    api.state.project = makeProject({ host: { ...sshHost, connection: 'connected', workdeckAccessEnabled: false } });
+    renderWorkspace();
+    click(hostAccessButton('Connect SSH host'));
+    expect(container?.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe('Reconnect SSH host');
+    click(container?.querySelector('[role="dialog"] button[aria-label="Close"]') ?? null);
+    useUiStore.getState().setNewTerminalOpen(true);
+    await settle();
+    const dialog = container?.querySelector('[role="dialog"]');
+    type(dialog?.querySelector('#wd-new-terminal-name'), 'Blocked');
+    click([...((dialog)?.querySelectorAll('button') ?? [])].find((button) => button.textContent === 'Create terminal') ?? null);
+    await settle();
+    expect(api.calls.some((call) => call.name === 'createTerminal')).toBe(false);
+    expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
   });
 
   it('offers Reconnect SSH host from the terminal action menu for SSH hosts only', async () => {

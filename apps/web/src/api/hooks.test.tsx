@@ -951,8 +951,8 @@ describe('terminal mutations', () => {
       await harness.read()?.remove.mutateAsync({ projectId: 'p1', terminalId: 't1' });
     });
 
-    expect(harness.read()?.restart.data?.state).toBe('succeeded');
-    expect(harness.read()?.remove.data?.state).toBe('succeeded');
+    await until(() => expect(harness.read()?.restart.data?.state).toBe('succeeded'));
+    await until(() => expect(harness.read()?.remove.data?.state).toBe('succeeded'));
   });
 });
 

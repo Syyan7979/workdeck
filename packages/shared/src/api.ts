@@ -63,6 +63,7 @@ export const HostSchema = z.object({
   username: z.string().min(1).optional(),
   authKind: z.enum(HOST_AUTH_KINDS).optional(),
   connection: z.enum(CONNECTION_STATES),
+  workdeckAccessEnabled: z.boolean(),
 });
 export type Host = z.infer<typeof HostSchema>;
 

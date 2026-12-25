@@ -34,6 +34,7 @@ export function toHostDTO(row: HostRow, connection: ConnectionState = 'connected
     label: row.label,
     hostname: isLocal ? os.hostname() : (row.hostname ?? os.hostname()),
     connection,
+    workdeckAccessEnabled: isLocal || row.workdeckAccessEnabled,
   };
   if (!isLocal) {
     if (row.port !== null) dto.port = row.port;

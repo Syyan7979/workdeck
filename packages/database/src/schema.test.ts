@@ -181,6 +181,10 @@ describe('schema migration', () => {
       .prepare(`SELECT lifecycle FROM projects WHERE id = 'project-1'`)
       .get() as { lifecycle: string };
     expect(project.lifecycle).toBe('active');
+    const host = sqlite
+      .prepare(`SELECT workdeck_access_enabled, workdeck_access_generation FROM hosts WHERE id = 'host-1'`)
+      .get() as { workdeck_access_enabled: number; workdeck_access_generation: number };
+    expect(host).toEqual({ workdeck_access_enabled: 1, workdeck_access_generation: 0 });
 
     const terminal = sqlite
       .prepare(`SELECT font_px FROM terminals WHERE id = 'terminal-1'`)

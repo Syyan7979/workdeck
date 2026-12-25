@@ -93,6 +93,7 @@ const localHost = {
   label: 'Local machine',
   hostname: 'devbox',
   connection: 'connected',
+  workdeckAccessEnabled: true,
 } as const;
 
 function makeProject(overrides: Partial<Project> = {}): Project {

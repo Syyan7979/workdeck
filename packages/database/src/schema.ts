@@ -29,6 +29,8 @@ export const hosts = sqliteTable(
     authKind: text('auth_kind'),
     credentialRef: text('credential_ref'),
     trustedHostKeyRef: text('trusted_host_key_ref'),
+    workdeckAccessEnabled: integer('workdeck_access_enabled', { mode: 'boolean' }).notNull().default(true),
+    workdeckAccessGeneration: integer('workdeck_access_generation').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },

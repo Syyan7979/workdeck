@@ -44,6 +44,7 @@ const host: Host = {
   port: 22,
   username: 'yan',
   connection: 'connected',
+  workdeckAccessEnabled: true,
 };
 
 const terminal: Terminal = {
@@ -66,13 +67,18 @@ const terminal: Terminal = {
 
 describe('HostSchema', () => {
   it('accepts a minimal local host', () => {
-    const parsed = HostSchema.parse({ id: 'host-2', kind: 'local', label: 'This machine', connection: 'unknown' });
+    const parsed = HostSchema.parse({ id: 'host-2', kind: 'local', label: 'This machine', connection: 'unknown', workdeckAccessEnabled: true });
     expect(parsed.kind).toBe('local');
     expect(parsed.hostname).toBeUndefined();
   });
 
   it('round-trips a full ssh host', () => {
     expect(HostSchema.parse(host)).toEqual(host);
+  });
+
+  it('requires a boolean Workdeck access flag', () => {
+    expect(HostSchema.safeParse({ ...host, workdeckAccessEnabled: undefined }).success).toBe(false);
+    expect(HostSchema.safeParse({ ...host, workdeckAccessEnabled: 'enabled' }).success).toBe(false);
   });
 
   it('rejects an unknown kind and a bad port', () => {
@@ -86,7 +92,7 @@ describe('HostSchema', () => {
       expect(HostSchema.parse({ ...host, authKind }).authKind).toBe(authKind);
     }
     expect(HostSchema.safeParse({ ...host, authKind: 'token' }).success).toBe(false);
-    const local = { id: 'host-local', kind: 'local', label: 'This machine', connection: 'connected' };
+    const local = { id: 'host-local', kind: 'local', label: 'This machine', connection: 'connected', workdeckAccessEnabled: true };
     expect(HostSchema.parse(local).authKind).toBeUndefined();
   });
 });
@@ -151,7 +157,7 @@ describe('ProjectSchema', () => {
     const project = {
       id: 'project-2',
       name: 'notes',
-      host: { id: 'host-2', kind: 'local', label: 'Local', connection: 'connected' },
+      host: { id: 'host-2', kind: 'local', label: 'Local', connection: 'connected', workdeckAccessEnabled: true },
       rootPath: '/srv/notes',
       git: {
         available: false,
@@ -175,7 +181,7 @@ describe('ProjectSchema', () => {
     const base = {
       id: 'project-3',
       name: 'x',
-      host: { id: 'h', kind: 'local', label: 'L', connection: 'unknown' },
+      host: { id: 'h', kind: 'local', label: 'L', connection: 'unknown', workdeckAccessEnabled: true },
       rootPath: '/x',
       git: { available: true, isRepo: false, currentBranch: null, head: null, worktreeEnabled: false },
       selectedTerminalId: null,

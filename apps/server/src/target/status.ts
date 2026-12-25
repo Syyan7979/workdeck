@@ -121,6 +121,7 @@ export function toSshHostDTO(row: HostRow, connection: ConnectionState): Host {
     kind: 'ssh',
     label: row.label,
     connection,
+    workdeckAccessEnabled: row.kind === 'local' || row.workdeckAccessEnabled,
   };
   if (row.hostname !== null) dto.hostname = row.hostname;
   if (row.port !== null) dto.port = row.port;

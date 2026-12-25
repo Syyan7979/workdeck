@@ -307,6 +307,7 @@ const host: Host = {
   label: 'Local machine',
   hostname: 'devbox01',
   connection: 'connected',
+  workdeckAccessEnabled: true,
 };
 
 const sshHost: Host = {
@@ -317,6 +318,7 @@ const sshHost: Host = {
   port: 22,
   username: 'dev',
   connection: 'disconnected',
+  workdeckAccessEnabled: true,
 };
 
 function makeProject(overrides: Partial<Project> = {}): Project {

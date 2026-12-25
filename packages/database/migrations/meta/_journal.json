@@ -15,6 +15,13 @@
       "when": 1797636828626,
       "tag": "0001_app_config",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798210000000,
+      "tag": "0002_host_workdeck_access",
+      "breakpoints": true
     }
   ]
 }

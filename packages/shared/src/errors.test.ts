@@ -27,6 +27,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   VERSION_CONFLICT: 409,
   ARTIFACT_CHANGED: 409,
   PUSH_SUBSCRIPTION_REQUIRED: 409,
+  HOST_ACCESS_DISABLED: 409,
   ARTIFACT_TOO_LARGE: 413,
   ARTIFACT_BATCH_LIMIT: 413,
   GIT_UNAVAILABLE: 422,
@@ -67,6 +68,7 @@ describe('error codes and HTTP status mapping', () => {
     expect(httpStatusFor('ARTIFACT_CHANGED')).toBe(409);
     expect(httpStatusFor('TERMINAL_STOPPED')).toBe(409);
     expect(httpStatusFor('PUSH_SUBSCRIPTION_REQUIRED')).toBe(409);
+    expect(httpStatusFor('HOST_ACCESS_DISABLED')).toBe(409);
     expect(httpStatusFor('PUSH_SUBSCRIPTION_NOT_FOUND')).toBe(404);
     expect(httpStatusFor('ARTIFACT_BATCH_LIMIT')).toBe(413);
     expect(httpStatusFor('UNBORN_HEAD')).toBe(422);

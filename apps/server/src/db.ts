@@ -57,6 +57,8 @@ function ensureLocalHost(database: WorkdeckDatabase): HostRow {
     authKind: null,
     credentialRef: null,
     trustedHostKeyRef: null,
+    workdeckAccessEnabled: true,
+    workdeckAccessGeneration: 0,
     createdAt: now,
     updatedAt: now,
   };

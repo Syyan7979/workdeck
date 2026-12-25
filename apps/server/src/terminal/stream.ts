@@ -15,7 +15,7 @@ import type {} from '@fastify/websocket';
 import websocket from '@fastify/websocket';
 import { spawn, type IPty } from 'node-pty';
 import { ERROR_CODES, WsClientFrameSchema, type WsClientFrame } from '@workdeck/shared';
-import { assertTerminalAttachable, consumeAttachTicket } from './attachments.js';
+import { assertHostAccessCurrent, assertTerminalAttachable, consumeAttachTicket } from './attachments.js';
 import { isAppError } from './errors.js';
 import { TmuxManager, resolveDataDir } from './manager.js';
 import { noteProcessState } from './observe.js';
@@ -23,6 +23,8 @@ import { verifySession } from './session-check.js';
 import { sshTargetArgs } from '../target/runner.js';
 import { tmuxSocketName, tmuxSessionName } from './manager.js';
 import { withTerminalLifecycleLock } from './lifecycle-lock.js';
+import type { ServerDatabase } from '../db.js';
+import { HostAttachmentRegistry } from './host-attachment-registry.js';
 
 /** Bounded wait for the first control frame after connect. */
 const ATTACH_WINDOW_MS = 10_000;
@@ -136,6 +138,8 @@ async function handleConnection(
   socket: WsSocket,
   request: FastifyRequest,
   manager: TmuxManager,
+  database: ServerDatabase,
+  hostAttachments: HostAttachmentRegistry,
 ): Promise<void> {
   // Strict Origin check: the browser must send a same-origin Origin.
   const origin = request.headers.origin;
@@ -179,6 +183,13 @@ async function handleConnection(
 
   const key = writerKey(record.projectId, record.terminalId);
   const host = record.host ?? { kind: 'local' as const, hostname: null, port: null, username: null };
+  try {
+    assertHostAccessCurrent(database, record);
+  } catch (error) {
+    if (isAppError(error)) sendErrorFrame(socket, error.code, error.message);
+    socket.close(1008, 'host access disabled');
+    return;
+  }
   const wantsWriter = record.mode === 'write';
   if (wantsWriter) {
     const prior = writers.get(key);
@@ -209,6 +220,14 @@ async function handleConnection(
     observerWarned: false,
   };
   let pty: IPty | null = null;
+  const unregister = host.kind === 'ssh' && record.hostId !== undefined
+    ? hostAttachments.register(record.hostId, () => {
+        conn.closed = true;
+        if (writers.get(key) === conn) writers.delete(key);
+        socket.close(1008, 'host access disabled');
+        try { pty?.kill(); } catch { /* already gone */ }
+      })
+    : () => {};
   socket.on('close', () => {
     conn.closed = true;
     if (writers.get(key) === conn) {
@@ -221,6 +240,7 @@ async function handleConnection(
     } catch {
       // already gone
     }
+    unregister();
   });
   socket.on('error', () => {
     // ws emits 'error' then 'close'; cleanup happens in the close handler.
@@ -230,7 +250,8 @@ async function handleConnection(
   // attaching is what guarantees the tmux session exists (idempotently).
   try {
     await withTerminalLifecycleLock(record.projectId, record.terminalId, async () => {
-      assertTerminalAttachable(record.projectId, record.terminalId);
+      assertTerminalAttachable(database, record.projectId, record.terminalId);
+      assertHostAccessCurrent(database, record);
       if (host.kind === 'ssh') {
         await manager.ensureRemoteSession(
           host,
@@ -290,6 +311,10 @@ async function handleConnection(
   // tmux server and outlives this connection.
   try {
     const remote = host.kind === 'ssh';
+    if (remote) {
+      assertTerminalAttachable(database, record.projectId, record.terminalId);
+      assertHostAccessCurrent(database, record);
+    }
     const args = remote
       ? sshTargetArgs(host, ['tmux', '-L', tmuxSocketName(record.projectId), '-f', '/dev/null', 'attach', '-t', tmuxSessionName(record.terminalId)], { dataDir: manager.dataDir, batch: true }).slice(1)
       : manager.attachArgs(record.projectId, record.terminalId);
@@ -302,6 +327,7 @@ async function handleConnection(
       env: attachEnv(),
     });
   } catch {
+    unregister();
     socket.close(1011, 'failed to attach to tmux session');
     return;
   }
@@ -313,6 +339,7 @@ async function handleConnection(
     } catch {
       // already gone
     }
+    unregister();
     return;
   }
   if (wantsWriter) {
@@ -346,6 +373,7 @@ async function handleConnection(
     if (writers.get(key) === conn) {
       writers.delete(key);
     }
+    unregister();
     if (socket.readyState === WS_OPEN) socket.close(1011, 'tmux attachment ended');
   });
 
@@ -441,6 +469,8 @@ export interface TerminalStreamOptions {
   dataDir?: string;
   /** Shared manager (with runtime/artifact seams wired); falls back to a local one. */
   manager?: TmuxManager;
+  database: ServerDatabase;
+  hostAttachments?: HostAttachmentRegistry;
 }
 
 export async function registerTerminalStream(
@@ -448,8 +478,10 @@ export async function registerTerminalStream(
   options: TerminalStreamOptions = {},
 ): Promise<void> {
   const manager = options.manager ?? new TmuxManager(options.dataDir ?? resolveDataDir());
+  const database = options.database;
+  const hostAttachments = options.hostAttachments ?? new HostAttachmentRegistry();
   await app.register(websocket);
   app.get('/terminal-stream', { websocket: true }, (socket, request) => {
-    void handleConnection(socket, request, manager);
+    void handleConnection(socket, request, manager, database, hostAttachments);
   });
 }

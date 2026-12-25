@@ -42,6 +42,7 @@ import { activityPlugin } from './plugins/activity.js';
 import { artifactsPlugin } from './plugins/artifacts.js';
 import { pushPlugin, type PushSender, type VapidInput } from './plugins/push.js';
 import type { ArtifactLimits } from './artifacts/registry.js';
+import { HostAttachmentRegistry } from './terminal/host-attachment-registry.js';
 
 export interface CreateAppOptions {
   logger?: boolean | FastifyLoggerOptions;
@@ -127,6 +128,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
 
   // DB bootstrap: migrations first, then the persistent local host row.
   const database = bootstrapDatabase(options.dbPath ?? resolveDbPath());
+  const hostAttachments = new HostAttachmentRegistry();
   app.addHook('onClose', async () => {
     database.sqlite.close();
   });
@@ -185,7 +187,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
     ...(options.artifactLimits !== undefined ? { limits: options.artifactLimits } : {}),
   });
   manager.setArtifactRegistration(app.artifactRegistration, app.artifactRegistry);
-  await app.register(hostsPlugin, { ...database, hostStatus, dataDir, drafts: hostDrafts });
+  const hostsOptions = { ...database, hostStatus, dataDir, drafts: hostDrafts, hostAttachments };
+  await app.register(hostsPlugin, hostsOptions);
   await app.register(hostConnectionsPlugin, { ...database, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(projectsPlugin, { ...database, manager, drafts: hostDrafts, hostStatus, dataDir });
   await app.register(terminalsPlugin, { ...database, manager });
@@ -200,8 +203,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // G1 terminal engine: short-lived attach tickets + the /terminal-stream
   // WSS byte relay; the terminal rows they bind to come from the terminal
   // REST plugin above (202 Operation create, lazy tmux attach).
-  await registerAttachTicketRoute(app);
-  await registerTerminalStream(app, { dataDir: manager.dataDir, manager });
+  await registerAttachTicketRoute(app, database);
+  await registerTerminalStream(app, { dataDir: manager.dataDir, manager, database, hostAttachments });
 
   // Same-origin static serving of the built web app. Only registered when the
   // build output exists; in G0 the Vite dev server (port 5173 proxy) is the

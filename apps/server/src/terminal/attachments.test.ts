@@ -270,6 +270,32 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
     );
   });
 
+  it('blocks disabled SSH ticket issuance and binds enabled tickets to the host generation', async () => {
+    const hostRow = sqlite.prepare('SELECT host_id FROM projects WHERE id = ?')
+      .get(sshProjectId) as { host_id: string };
+    sqlite.prepare('UPDATE hosts SET workdeck_access_enabled = 0 WHERE id = ?').run(hostRow.host_id);
+    const denied = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${sshProjectId}/terminals/${sshTerminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(denied.statusCode).toBe(409);
+    expect(denied.json().error.code).toBe('HOST_ACCESS_DISABLED');
+
+    sqlite.prepare('UPDATE hosts SET workdeck_access_enabled = 1, workdeck_access_generation = 4 WHERE id = ?')
+      .run(hostRow.host_id);
+    const allowed = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${sshProjectId}/terminals/${sshTerminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(allowed.statusCode).toBe(200);
+    const record = consumeAttachTicket((allowed.json() as { ticket: string }).ticket, session.userId);
+    expect(record).toMatchObject({ hostId: hostRow.host_id, workdeckAccessGeneration: 4 });
+  });
+
   it('rejects unknown projects and terminals per-ID', async () => {
     const url = (pid: string, tid: string): string =>
       `/api/v1/projects/${pid}/terminals/${tid}/attach-ticket`;

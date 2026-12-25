@@ -17,7 +17,7 @@ import {
   type AttachTicketBody,
   type Runtime,
 } from '@workdeck/shared';
-import { createDatabase, resolveDbPath, type WorkdeckDatabase } from '@workdeck/database';
+import type { ServerDatabase } from '../db.js';
 import { AppError, appErrorResponseBody, isAppError } from './errors.js';
 import { verifySession } from './session-check.js';
 import { targetHostOf, type TargetHost } from '../target/runner.js';
@@ -54,6 +54,8 @@ export interface AttachTicketRecord {
   readonly runtime?: Runtime;
   readonly startupCommand?: string | null;
   readonly host?: TargetHost;
+  readonly hostId?: string;
+  readonly workdeckAccessGeneration?: number;
   readonly mode: AttachTicketBody['mode'];
   readonly takeover: boolean;
   readonly cols: number;
@@ -100,15 +102,6 @@ export function consumeAttachTicket(ticket: string, userId: string): AttachTicke
 
 // Database access -------------------------------------------------------------
 
-let database: WorkdeckDatabase | undefined;
-
-function getDatabase(): WorkdeckDatabase {
-  if (database === undefined) {
-    database = createDatabase(resolveDbPath());
-  }
-  return database;
-}
-
 /** Terminal row fields the ticket needs (cwd is re-used by the stream). */
 interface TerminalRow {
   id: string;
@@ -123,6 +116,9 @@ interface TerminalRow {
   authKind: string | null;
   desired_state: string;
   host?: TargetHost;
+  hostId: string;
+  workdeckAccessEnabled: boolean;
+  workdeckAccessGeneration: number;
 }
 
 /**
@@ -130,8 +126,8 @@ interface TerminalRow {
  * to it. Queried directly through @workdeck/database's sqlite handle (plain
  * prepared statements — no ORM dependency in this module).
  */
-function loadTerminal(projectId: string, terminalId: string): TerminalRow {
-  const { sqlite } = getDatabase();
+function loadTerminal(database: ServerDatabase, projectId: string, terminalId: string): TerminalRow {
+  const { sqlite } = database;
   const project = sqlite.prepare('SELECT id, host_id FROM projects WHERE id = ?').get(projectId) as
     { id: string; host_id: string } | undefined;
   if (project === undefined) {
@@ -139,6 +135,8 @@ function loadTerminal(projectId: string, terminalId: string): TerminalRow {
   }
   const terminal = sqlite.prepare(
      `SELECT t.id, t.project_id, t.cwd, t.runtime, t.startup_command, t.desired_state,
+            h.id AS hostId, h.workdeck_access_enabled AS workdeckAccessEnabled,
+            h.workdeck_access_generation AS workdeckAccessGeneration,
             h.kind, h.hostname, h.port, h.username, h.auth_kind AS authKind
        FROM terminals t JOIN hosts h ON h.id = ? WHERE t.id = ?`,
   ).get(project.host_id, terminalId) as TerminalRow | undefined;
@@ -149,15 +147,36 @@ function loadTerminal(projectId: string, terminalId: string): TerminalRow {
 }
 
 /** Recheck persisted intent at ticket redemption; tickets can outlive Stop. */
-export function assertTerminalAttachable(projectId: string, terminalId: string): void {
-  if (loadTerminal(projectId, terminalId).desired_state === 'stopped') {
+export function assertTerminalAttachable(database: ServerDatabase, projectId: string, terminalId: string): void {
+  const terminal = loadTerminal(database, projectId, terminalId);
+  if (terminal.host?.kind === 'ssh' && !terminal.workdeckAccessEnabled) {
+    throw new AppError(ERROR_CODES.HOST_ACCESS_DISABLED, 'Workdeck access is disabled for this host.');
+  }
+  if (terminal.desired_state === 'stopped') {
     throw new AppError(ERROR_CODES.TERMINAL_STOPPED, 'Terminal is stopped.');
+  }
+}
+
+export function assertHostAccessCurrent(
+  database: ServerDatabase,
+  record: AttachTicketRecord,
+): void {
+  if (record.host?.kind !== 'ssh' || record.hostId === undefined) return;
+  const row = database.sqlite.prepare(
+    'SELECT workdeck_access_enabled AS enabled, workdeck_access_generation AS generation FROM hosts WHERE id = ?',
+  ).get(record.hostId) as { enabled: boolean; generation: number } | undefined;
+  if (
+    row === undefined ||
+    !row.enabled ||
+    row.generation !== record.workdeckAccessGeneration
+  ) {
+    throw new AppError(ERROR_CODES.HOST_ACCESS_DISABLED, 'Workdeck access is disabled for this host.');
   }
 }
 
 // Route registration -----------------------------------------------------------
 
-export async function registerAttachTicketRoute(app: FastifyInstance): Promise<void> {
+export async function registerAttachTicketRoute(app: FastifyInstance, db: ServerDatabase): Promise<void> {
   app.post(
     `/api/${WORKDECK_API_VERSION}/projects/:id/terminals/:tid/attach-ticket`,
     async (request, reply) => {
@@ -194,7 +213,10 @@ export async function registerAttachTicketRoute(app: FastifyInstance): Promise<v
         }
         const body = parsedBody.data;
 
-        const terminal = loadTerminal(params.id, params.tid);
+        const terminal = loadTerminal(db, params.id, params.tid);
+        if (terminal.host?.kind === 'ssh' && !terminal.workdeckAccessEnabled) {
+          throw new AppError(ERROR_CODES.HOST_ACCESS_DISABLED, 'Workdeck access is disabled for this host.');
+        }
         if (terminal.desired_state === 'stopped') {
           throw new AppError(ERROR_CODES.TERMINAL_STOPPED, 'Terminal is stopped.');
         }
@@ -207,6 +229,8 @@ export async function registerAttachTicketRoute(app: FastifyInstance): Promise<v
           runtime: terminal.runtime,
           startupCommand: terminal.startup_command,
           host: terminal.host!,
+          hostId: terminal.hostId,
+          workdeckAccessGeneration: terminal.workdeckAccessGeneration,
           mode: body.mode,
           takeover: body.takeover === true,
           cols: body.cols,

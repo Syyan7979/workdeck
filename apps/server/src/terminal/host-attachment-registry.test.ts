@@ -45,4 +45,23 @@ describe('HostAttachmentRegistry', () => {
     expect(closeFirst).toHaveBeenCalledOnce();
     expect(closeSecond).toHaveBeenCalledOnce();
   });
+
+  it('closes the full snapshot when a callback unregisters another attachment', () => {
+    const registry = new HostAttachmentRegistry();
+    const closeFirst = vi.fn();
+    const closeSecond = vi.fn();
+    const closeThird = vi.fn();
+    let unregisterSecond = (): void => {};
+    registry.register('host-a', () => {
+      closeFirst();
+      unregisterSecond();
+    });
+    unregisterSecond = registry.register('host-a', closeSecond);
+    registry.register('host-a', closeThird);
+
+    expect(registry.closeByHost('host-a')).toBe(3);
+    expect(closeFirst).toHaveBeenCalledOnce();
+    expect(closeSecond).toHaveBeenCalledOnce();
+    expect(closeThird).toHaveBeenCalledOnce();
+  });
 });

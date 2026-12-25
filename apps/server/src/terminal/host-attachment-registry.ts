@@ -22,14 +22,15 @@ export class HostAttachmentRegistry {
     const hostAttachments = this.attachments.get(hostId);
     if (hostAttachments === undefined) return 0;
 
+    const registrations = [...hostAttachments];
     this.attachments.delete(hostId);
-    for (const attachment of hostAttachments) {
+    for (const attachment of registrations) {
       try {
         attachment.close();
       } catch {
         // One failed local close must not prevent other attachments from closing.
       }
     }
-    return hostAttachments.size;
+    return registrations.length;
   }
 }

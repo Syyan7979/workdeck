@@ -158,10 +158,13 @@ export function assertTerminalAttachable(database: ServerDatabase, projectId: st
 }
 
 export function assertHostAccessCurrent(
-  database: ServerDatabase,
+  database: Pick<ServerDatabase, 'sqlite'>,
   record: AttachTicketRecord,
 ): void {
-  if (record.host?.kind !== 'ssh' || record.hostId === undefined) return;
+  if (record.host?.kind !== 'ssh') return;
+  if (record.hostId === undefined || record.workdeckAccessGeneration === undefined) {
+    throw new AppError(ERROR_CODES.HOST_ACCESS_DISABLED, 'SSH attach ticket is missing host access binding.');
+  }
   const row = database.sqlite.prepare(
     'SELECT workdeck_access_enabled AS enabled, workdeck_access_generation AS generation FROM hosts WHERE id = ?',
   ).get(record.hostId) as { enabled: boolean; generation: number } | undefined;

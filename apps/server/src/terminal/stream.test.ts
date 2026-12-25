@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { openSqlite, type WorkdeckSqlite } from '@workdeck/database';
 import { createApp } from '../app.js';
 import { issueAttachTicket } from './attachments.js';
+import { HostAttachmentRegistry } from './host-attachment-registry.js';
 import { TmuxManager, tmuxSessionName } from './manager.js';
 
 /**
@@ -91,6 +92,7 @@ let baseUrl: string;
 let sqlite: WorkdeckSqlite;
 let session: AuthedSession;
 let projectId: string;
+let localHostId: string;
 let cwd: string;
 let confPath: string;
 let tempDir: string;
@@ -286,6 +288,7 @@ beforeAll(async () => {
   if (host === undefined) {
     throw new Error('expected createApp to ensure the local host row');
   }
+  localHostId = host.id;
   const now = new Date().toISOString();
   projectId = `proj-${randomUUID()}`;
   sqlite
@@ -319,6 +322,23 @@ afterAll(async () => {
 });
 
 describe('/terminal-stream', () => {
+  it('host registry closure kills only the local SSH attachment, not remote tmux', () => {
+    const registry = new HostAttachmentRegistry();
+    const closeSocket = vi.fn();
+    const killLocalPty = vi.fn();
+    const stopRemoteTmux = vi.fn();
+    const unregister = registry.register('host-ssh-live', () => {
+      closeSocket();
+      killLocalPty();
+    });
+
+    expect(registry.closeByHost('host-ssh-live')).toBe(1);
+    expect(closeSocket).toHaveBeenCalledOnce();
+    expect(killLocalPty).toHaveBeenCalledOnce();
+    expect(stopRemoteTmux).not.toHaveBeenCalled();
+    unregister();
+  });
+
   it('rejects a stale ticket after Stop without recreating the session', async () => {
     const terminalId = insertTerminal(`term-${randomUUID()}`);
     const ticket = await issueTicket(terminalId);
@@ -353,6 +373,8 @@ describe('/terminal-stream', () => {
       terminalId,
       cwd,
       host: { kind: 'ssh', hostname: 'host.example', port: 22, username: 'tester' },
+      hostId: localHostId,
+      workdeckAccessGeneration: 0,
       mode: 'write',
       takeover: false,
       cols: 80,
@@ -406,6 +428,8 @@ describe('/terminal-stream', () => {
       terminalId,
       cwd,
       host: { kind: 'ssh', hostname: 'host.example', port: 22, username: 'tester' },
+      hostId: localHostId,
+      workdeckAccessGeneration: 0,
       mode: 'write',
       takeover: false,
       cols: 80,

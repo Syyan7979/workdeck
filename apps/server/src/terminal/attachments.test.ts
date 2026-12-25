@@ -6,7 +6,12 @@ import type { FastifyInstance } from 'fastify';
 import type { LightMyRequestResponse } from 'fastify';
 import { openSqlite, type WorkdeckSqlite } from '@workdeck/database';
 import { createApp } from '../app.js';
-import { ATTACH_TICKET_TTL_MS, consumeAttachTicket, issueAttachTicket } from './attachments.js';
+import {
+  assertHostAccessCurrent,
+  ATTACH_TICKET_TTL_MS,
+  consumeAttachTicket,
+  issueAttachTicket,
+} from './attachments.js';
 import { controlPathFor, sshTargetArgs } from '../target/runner.js';
 
 /**
@@ -296,6 +301,29 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
     expect(record).toMatchObject({ hostId: hostRow.host_id, workdeckAccessGeneration: 4 });
   });
 
+  it('rejects a ticket minted before disable/re-enable with a changed host generation', async () => {
+    const hostRow = sqlite.prepare('SELECT host_id FROM projects WHERE id = ?')
+      .get(sshProjectId) as { host_id: string };
+    sqlite.prepare('UPDATE hosts SET workdeck_access_enabled = 1, workdeck_access_generation = 9 WHERE id = ?')
+      .run(hostRow.host_id);
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${sshProjectId}/terminals/${sshTerminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(response.statusCode).toBe(200);
+    const record = consumeAttachTicket((response.json() as { ticket: string }).ticket, session.userId)!;
+
+    sqlite.prepare('UPDATE hosts SET workdeck_access_enabled = 0, workdeck_access_generation = 10 WHERE id = ?')
+      .run(hostRow.host_id);
+    sqlite.prepare('UPDATE hosts SET workdeck_access_enabled = 1, workdeck_access_generation = 10 WHERE id = ?')
+      .run(hostRow.host_id);
+    expect(() => assertHostAccessCurrent({ sqlite }, record)).toThrow(
+      expect.objectContaining({ code: 'HOST_ACCESS_DISABLED' }),
+    );
+  });
+
   it('rejects unknown projects and terminals per-ID', async () => {
     const url = (pid: string, tid: string): string =>
       `/api/v1/projects/${pid}/terminals/${tid}/attach-ticket`;
@@ -350,6 +378,18 @@ describe('ticket store', () => {
     const { ticket } = issueAttachTicket(binding);
     expect(consumeAttachTicket(ticket, USER)).not.toBeNull();
     expect(consumeAttachTicket(ticket, USER)).toBeNull();
+  });
+
+  it('fails closed for an SSH ticket missing its persisted host binding', () => {
+    const sshRecord = {
+      ...binding,
+      host: { kind: 'ssh' as const, hostname: 'host.example', port: 22, username: 'user' },
+    };
+    const { ticket } = issueAttachTicket(sshRecord);
+    const record = consumeAttachTicket(ticket, USER)!;
+    expect(() => assertHostAccessCurrent({ sqlite: {} as WorkdeckSqlite }, record)).toThrow(
+      expect.objectContaining({ code: 'HOST_ACCESS_DISABLED' }),
+    );
   });
 
   it('expires after its TTL', async () => {

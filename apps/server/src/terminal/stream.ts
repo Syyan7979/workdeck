@@ -475,7 +475,7 @@ export interface TerminalStreamOptions {
 
 export async function registerTerminalStream(
   app: FastifyInstance,
-  options: TerminalStreamOptions = {},
+  options: TerminalStreamOptions,
 ): Promise<void> {
   const manager = options.manager ?? new TmuxManager(options.dataDir ?? resolveDataDir());
   const database = options.database;

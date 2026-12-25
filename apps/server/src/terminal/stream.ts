@@ -15,13 +15,14 @@ import type {} from '@fastify/websocket';
 import websocket from '@fastify/websocket';
 import { spawn, type IPty } from 'node-pty';
 import { ERROR_CODES, WsClientFrameSchema, type WsClientFrame } from '@workdeck/shared';
-import { consumeAttachTicket } from './attachments.js';
+import { assertTerminalAttachable, consumeAttachTicket } from './attachments.js';
 import { isAppError } from './errors.js';
 import { TmuxManager, resolveDataDir } from './manager.js';
 import { noteProcessState } from './observe.js';
 import { verifySession } from './session-check.js';
 import { sshTargetArgs } from '../target/runner.js';
 import { tmuxSocketName, tmuxSessionName } from './manager.js';
+import { withTerminalLifecycleLock } from './lifecycle-lock.js';
 
 /** Bounded wait for the first control frame after connect. */
 const ATTACH_WINDOW_MS = 10_000;
@@ -228,40 +229,54 @@ async function handleConnection(
   // Lazy session creation is the agreed seam with the terminal CRUD task:
   // attaching is what guarantees the tmux session exists (idempotently).
   try {
-    if (host.kind === 'ssh') {
-      await manager.ensureRemoteSession(
-        host,
-        record.projectId,
-        {
-          id: record.terminalId,
-          cwd: record.cwd,
-          runtime: record.runtime ?? 'shell',
-          startupCommand: record.startupCommand ?? null,
-        },
-        record.cols,
-        record.rows,
-      );
-    } else {
-      await manager.ensureSession(
-        { id: record.projectId },
-        {
-          id: record.terminalId,
-          cwd: record.cwd,
-          runtime: record.runtime ?? 'shell',
-          startupCommand: record.startupCommand ?? null,
-        },
-        record.cols,
-        record.rows,
-      );
-    }
-    // The session really exists now — record the observation so the REST
-    // DTOs report `running` instead of the pre-attach `starting`.
-    noteProcessState(record.terminalId, 'running');
+    await withTerminalLifecycleLock(record.projectId, record.terminalId, async () => {
+      assertTerminalAttachable(record.projectId, record.terminalId);
+      if (host.kind === 'ssh') {
+        await manager.ensureRemoteSession(
+          host,
+          record.projectId,
+          {
+            id: record.terminalId,
+            cwd: record.cwd,
+            runtime: record.runtime ?? 'shell',
+            startupCommand: record.startupCommand ?? null,
+          },
+          record.cols,
+          record.rows,
+        );
+      } else {
+        await manager.ensureSession(
+          { id: record.projectId },
+          {
+            id: record.terminalId,
+            cwd: record.cwd,
+            runtime: record.runtime ?? 'shell',
+            startupCommand: record.startupCommand ?? null,
+          },
+          record.cols,
+          record.rows,
+        );
+      }
+      // Keep observation ordering within the same stop/attach critical section.
+      noteProcessState(record.terminalId, 'running');
+    });
   } catch (error) {
     if (isAppError(error)) {
       sendErrorFrame(socket, error.code, error.message);
       socket.close(error.code === ERROR_CODES.TMUX_UNAVAILABLE ? 1011 : 1008, 'attach failed');
     } else {
+      request.log.error(
+        {
+          operation: 'terminal.attach',
+          stage: 'ensure-remote-session',
+          projectId: record.projectId,
+          terminalId: record.terminalId,
+          hostId: null,
+          failureKind: terminalFailureKind(error),
+        },
+        'terminal session setup failed',
+      );
+      sendErrorFrame(socket, ERROR_CODES.INTERNAL_ERROR, 'Terminal session could not be started.');
       socket.close(1011, 'attach failed');
     }
     return;
@@ -390,6 +405,35 @@ async function handleConnection(
     writer: wantsWriter,
     resync: 'redraw',
   });
+}
+
+function terminalFailureKind(error: unknown): string {
+  if (!(error instanceof Error)) return 'non_error_throwable';
+  try {
+    switch ((error as NodeJS.ErrnoException).code) {
+      case 'ENOENT':
+        return 'missing_executable';
+      case 'EACCES':
+      case 'EPERM':
+        return 'permission_denied';
+      case 'ETIMEDOUT':
+        return 'timeout';
+      case 'ECONNREFUSED':
+        return 'connection_refused';
+      case 'EHOSTUNREACH':
+        return 'host_unreachable';
+      case 'ENETUNREACH':
+        return 'network_unreachable';
+      case 'ECONNRESET':
+        return 'connection_reset';
+      case 'EPIPE':
+        return 'broken_pipe';
+      default:
+        return 'other';
+    }
+  } catch {
+    return 'other';
+  }
 }
 
 export interface TerminalStreamOptions {

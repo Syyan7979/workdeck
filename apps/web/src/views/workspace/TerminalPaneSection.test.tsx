@@ -20,7 +20,8 @@ const pane = vi.hoisted(() => ({
   mounts: 0,
   unmounts: 0,
   props: [] as Array<{
-    onReconnectHost?: (() => void) | undefined;
+    onRestartTerminal?: (() => void) | undefined;
+    hostConnected?: boolean | undefined;
     reconnectEpoch?: number | undefined;
   }>,
 }));
@@ -31,11 +32,13 @@ vi.mock('../../terminal/TerminalPane', async () => {
     projectId: string;
     terminal: { id: string; fontPx: number };
     inputHandle?: { current: { send: (data: string) => void; focus: () => void } | null };
-    onReconnectHost?: (() => void) | undefined;
+    onRestartTerminal?: (() => void) | undefined;
+    hostConnected?: boolean | undefined;
     reconnectEpoch?: number | undefined;
   }) => {
     pane.props.push({
-      onReconnectHost: props.onReconnectHost,
+      onRestartTerminal: props.onRestartTerminal,
+      hostConnected: props.hostConnected,
       reconnectEpoch: props.reconnectEpoch,
     });
     useEffect(() => {
@@ -85,8 +88,8 @@ let onFontMenu: ReturnType<typeof vi.fn<(anchorRect: CardAnchorRect) => void>>;
 
 interface SectionExtraProps {
   reconnectEpoch?: number;
-  onReconnectHost?: () => void;
-  canReconnectHost?: boolean;
+  onRestartTerminal?: () => void;
+  hostConnected?: boolean;
 }
 
 function renderSection(extra: SectionExtraProps = {}): void {
@@ -338,11 +341,12 @@ describe('mobile helper keys', () => {
   });
 });
 
-describe('terminal reconnect affordance wiring', () => {
-  it('forwards the reconnect callback and remounts TerminalPane for a new epoch', () => {
-    const onReconnect = vi.fn();
-    renderSection({ reconnectEpoch: 0, onReconnectHost: onReconnect, canReconnectHost: true });
-    expect(pane.props.at(-1)?.onReconnectHost).toBe(onReconnect);
+describe('terminal restart affordance wiring', () => {
+  it('forwards restart confirmation and host state and remounts TerminalPane for a new epoch', () => {
+    const onRestart = vi.fn();
+    renderSection({ reconnectEpoch: 0, onRestartTerminal: onRestart, hostConnected: true });
+    expect(pane.props.at(-1)?.onRestartTerminal).toBe(onRestart);
+    expect(pane.props.at(-1)?.hostConnected).toBe(true);
     expect(pane.props.at(-1)?.reconnectEpoch).toBe(0);
     expect(pane.mounts).toBe(1);
 
@@ -355,19 +359,19 @@ describe('terminal reconnect affordance wiring', () => {
           onMenu={onMenu}
           onFontMenu={onFontMenu}
           reconnectEpoch={1}
-          onReconnectHost={onReconnect}
-          canReconnectHost
+          onRestartTerminal={onRestart}
+          hostConnected
         />,
       );
     });
     expect(pane.unmounts).toBe(1);
     expect(pane.mounts).toBe(2);
     expect(pane.props.at(-1)?.reconnectEpoch).toBe(1);
-    expect(pane.props.at(-1)?.onReconnectHost).toBe(onReconnect);
+    expect(pane.props.at(-1)?.onRestartTerminal).toBe(onRestart);
   });
 
-  it('does not forward the reconnect callback when canReconnectHost is false', () => {
-    renderSection({ onReconnectHost: vi.fn(), canReconnectHost: false });
-    expect(pane.props.at(-1)?.onReconnectHost).toBeUndefined();
+  it('forwards disconnected host state without an SSH reconnect callback', () => {
+    renderSection({ onRestartTerminal: vi.fn(), hostConnected: false });
+    expect(pane.props.at(-1)?.hostConnected).toBe(false);
   });
 });

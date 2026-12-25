@@ -7,11 +7,11 @@ import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import type { LightMyRequestResponse } from 'fastify';
 import WebSocket from 'ws';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openSqlite, type WorkdeckSqlite } from '@workdeck/database';
 import { createApp } from '../app.js';
 import { issueAttachTicket } from './attachments.js';
-import { tmuxSessionName } from './manager.js';
+import { TmuxManager, tmuxSessionName } from './manager.js';
 
 /**
  * End-to-end /terminal-stream tests over the real wiring: REST ticket +
@@ -319,6 +319,113 @@ afterAll(async () => {
 });
 
 describe('/terminal-stream', () => {
+  it('rejects a stale ticket after Stop without recreating the session', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const ticket = await issueTicket(terminalId);
+    sqlite.prepare("UPDATE terminals SET desired_state = 'stopped' WHERE id = ?").run(terminalId);
+    const ensureSession = vi.spyOn(TmuxManager.prototype, 'ensureSession');
+    const tracked = await attachWith(ticket);
+    try {
+      expect(await tracked.closeCode()).toBe(1008);
+      expect(tracked.frames).toContainEqual({
+        type: 'error',
+        code: 'TERMINAL_STOPPED',
+        message: 'Terminal is stopped.',
+      });
+      expect(ensureSession).not.toHaveBeenCalled();
+    } finally {
+      ensureSession.mockRestore();
+    }
+  });
+
+  it('logs sanitized remote session failures and sends a terminal error frame', async () => {
+    const terminalId = `term-${randomUUID()}`;
+    insertTerminal(terminalId);
+    const rawSecret = 'private-host-output-wd-secret';
+    const rawName = 'credential-name-wd-secret';
+    const rawCode = 'credential-code-wd-secret';
+    const ensureRemoteSession = vi
+      .spyOn(TmuxManager.prototype, 'ensureRemoteSession')
+      .mockRejectedValue(Object.assign(new Error(rawSecret), { name: rawName, code: rawCode }));
+    const ticket = issueAttachTicket({
+      userId: session.userId,
+      projectId,
+      terminalId,
+      cwd,
+      host: { kind: 'ssh', hostname: 'host.example', port: 22, username: 'tester' },
+      mode: 'write',
+      takeover: false,
+      cols: 80,
+      rows: 24,
+    }).ticket;
+    const beforeLog = logCapture.text().length;
+    const tracked = await attachWith(ticket);
+    try {
+      expect(await tracked.closeCode()).toBe(1011);
+      expect(tracked.frames).toContainEqual({
+        type: 'error',
+        code: 'INTERNAL_ERROR',
+        message: 'Terminal session could not be started.',
+      });
+      expect(tracked.frames.some((frame) => frame.type === 'ready')).toBe(false);
+      const newLogs = logCapture.text().slice(beforeLog);
+      expect(newLogs).toContain('terminal session setup failed');
+      expect(newLogs).toContain(projectId);
+      expect(newLogs).toContain(terminalId);
+      expect(newLogs).toContain('ensure-remote-session');
+      expect(newLogs).toContain('"failureKind":"other"');
+      expect(newLogs).not.toContain(rawSecret);
+      expect(newLogs).not.toContain(rawName);
+      expect(newLogs).not.toContain(rawCode);
+      expect(newLogs).not.toContain('host.example');
+      expect(ensureRemoteSession).toHaveBeenCalledOnce();
+    } finally {
+      ensureRemoteSession.mockRestore();
+    }
+  });
+
+  it.each([
+    ['ENOENT', 'missing_executable'],
+    ['EACCES', 'permission_denied'],
+    ['EPERM', 'permission_denied'],
+    ['ETIMEDOUT', 'timeout'],
+    ['ECONNREFUSED', 'connection_refused'],
+    ['EHOSTUNREACH', 'host_unreachable'],
+    ['ENETUNREACH', 'network_unreachable'],
+    ['ECONNRESET', 'connection_reset'],
+    ['EPIPE', 'broken_pipe'],
+  ])('maps known remote setup code %s to %s', async (code, failureKind) => {
+    const terminalId = `term-${randomUUID()}`;
+    insertTerminal(terminalId);
+    const ensureRemoteSession = vi
+      .spyOn(TmuxManager.prototype, 'ensureRemoteSession')
+      .mockRejectedValue(Object.assign(new Error('not logged'), { code }));
+    const ticket = issueAttachTicket({
+      userId: session.userId,
+      projectId,
+      terminalId,
+      cwd,
+      host: { kind: 'ssh', hostname: 'host.example', port: 22, username: 'tester' },
+      mode: 'write',
+      takeover: false,
+      cols: 80,
+      rows: 24,
+    }).ticket;
+    const beforeLog = logCapture.text().length;
+    const tracked = await attachWith(ticket);
+    try {
+      expect(await tracked.closeCode()).toBe(1011);
+      expect(tracked.frames).toContainEqual({
+        type: 'error',
+        code: 'INTERNAL_ERROR',
+        message: 'Terminal session could not be started.',
+      });
+      expect(logCapture.text().slice(beforeLog)).toContain(`"failureKind":"${failureKind}"`);
+    } finally {
+      ensureRemoteSession.mockRestore();
+    }
+  });
+
   it('attaches with a valid ticket and relays raw bytes', async () => {
     const terminalId = insertTerminal(`term-${randomUUID()}`);
     const ticket = await issueTicket(terminalId);

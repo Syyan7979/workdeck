@@ -5,6 +5,15 @@
  * existing component classes (.terminal-pane, .notice, .error, …).
  */
 
+/* Keep only the reconnect dialog's secondary and primary actions split. */
+.host-reconnect-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 /* The xterm host fills the .terminal-pane (original.css) column. */
 .wd-term-pane {
   position: relative;

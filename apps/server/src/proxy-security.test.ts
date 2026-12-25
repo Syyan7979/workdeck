@@ -204,6 +204,20 @@ async function health(app: FastifyInstance, headers: Record<string, string>): Pr
 }
 
 describe('proxy-aware rate-limit identity', () => {
+  it('keeps route budgets separate for the same client while enforcing each route limit', async () => {
+    const app = await buildApp({ rateLimitMax: 3 });
+
+    expect(await health(app, {})).toBe(200);
+    expect(await health(app, {})).toBe(200);
+    expect(await health(app, {})).toBe(200);
+
+    // The session endpoint has an independent route bucket, so exhausting
+    // health does not prevent its usual unauthenticated response.
+    const sessionResponse = await app.inject({ method: 'GET', url: '/api/v1/auth/session' });
+    expect(sessionResponse.statusCode).toBe(401);
+    expect(await health(app, {})).toBe(429);
+  });
+
   it('ignores X-Forwarded-For by default: all clients share the socket IP bucket', async () => {
     const app = await buildApp({ rateLimitMax: 3 });
     const spoof = (ip: string): Record<string, string> => ({ 'x-forwarded-for': ip });

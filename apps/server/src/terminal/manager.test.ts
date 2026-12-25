@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { tmuxSessionName, tmuxSocketName, TmuxManager } from './manager.js';
+import { loginShellCommand, tmuxSessionName, tmuxSocketName, TmuxManager } from './manager.js';
+import { shSingleQuote } from '../target/runner.js';
 const execFileAsync = promisify(execFile);
 
 function confPathFor(dataDir: string): string {
@@ -101,6 +103,65 @@ describe('TmuxManager', () => {
     // Second call must not duplicate the shell.
     await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir }, 100, 30);
     expect(await listSessions()).toEqual([tmuxSessionName(terminalId)]);
+  });
+
+  it('invokes the configured login shell interactively and safely quotes its path', () => {
+    const shellPath = path.join(dataDir, "account's-shell");
+    const argsPath = path.join(dataDir, 'login-shell-args');
+    fs.writeFileSync(
+      shellPath,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsPath)}\n`,
+      { mode: 0o700 },
+    );
+
+    const result = spawnSync('/bin/sh', ['-c', loginShellCommand(shellPath)], {
+      encoding: 'utf8',
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.readFileSync(argsPath, 'utf8')).toBe('-l\n-i\n');
+  });
+
+  it('loads the configured shell login startup file', () => {
+    const startupMarker = path.join(dataDir, 'login-startup-loaded');
+    fs.writeFileSync(
+      path.join(dataDir, '.bash_profile'),
+      `printf loaded > ${JSON.stringify(startupMarker)}\n`,
+    );
+
+    const result = spawnSync('/bin/sh', ['-c', loginShellCommand('/bin/bash')], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dataDir },
+      input: 'exit\n',
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.readFileSync(startupMarker, 'utf8')).toBe('loaded');
+  });
+
+  it('runs a runtime command in login-only PATH and preserves quoted runtime arguments', () => {
+    const loginBin = path.join(dataDir, 'login-bin');
+    const runtimeResult = path.join(dataDir, 'runtime-login-result');
+    fs.mkdirSync(loginBin);
+    fs.writeFileSync(
+      path.join(loginBin, 'runtime-login-probe'),
+      `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(runtimeResult)}\n`,
+      { mode: 0o700 },
+    );
+    fs.writeFileSync(
+      path.join(dataDir, '.bash_profile'),
+      `export PATH=${shSingleQuote(loginBin)}:"$PATH"\n`,
+    );
+
+    const runtimeCommand = `runtime-login-probe ${shSingleQuote("arg with spaces 'quoted'")}`;
+    const result = spawnSync('/bin/sh', ['-c', loginShellCommand('/bin/bash', runtimeCommand)], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dataDir, PATH: '/usr/bin:/bin' },
+      input: 'exit\n',
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.readFileSync(runtimeResult, 'utf8')).toBe("arg with spaces 'quoted'\n");
   });
 
   it('runs custom startup code once and leaves an interactive shell after it exits', async () => {

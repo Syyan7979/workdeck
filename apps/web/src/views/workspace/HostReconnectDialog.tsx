@@ -652,7 +652,7 @@ export default function HostReconnectDialog({
       title="Reconnect SSH host"
       onClose={handleClose}
       foot={
-        <>
+        <div className="host-reconnect-dialog-actions">
           <button type="button" className="ghost" onClick={handleClose}>
             Cancel
           </button>
@@ -677,7 +677,7 @@ export default function HostReconnectDialog({
               </button>
             )
           ) : null}
-        </>
+        </div>
       }
     >
       <div className="row">

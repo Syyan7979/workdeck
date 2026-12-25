@@ -13,6 +13,7 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   ARTIFACT_PATH_DENIED: 403,
   PROJECT_NOT_FOUND: 404,
   TERMINAL_NOT_FOUND: 404,
+  TERMINAL_STOPPED: 409,
   DIRECTORY_NOT_FOUND: 404,
   ARTIFACT_NOT_FOUND: 404,
   OPERATION_NOT_FOUND: 404,
@@ -64,6 +65,7 @@ describe('error codes and HTTP status mapping', () => {
     expect(httpStatusFor('ARTIFACT_PATH_DENIED')).toBe(403);
     expect(httpStatusFor('ARTIFACT_NOT_FOUND')).toBe(404);
     expect(httpStatusFor('ARTIFACT_CHANGED')).toBe(409);
+    expect(httpStatusFor('TERMINAL_STOPPED')).toBe(409);
     expect(httpStatusFor('PUSH_SUBSCRIPTION_REQUIRED')).toBe(409);
     expect(httpStatusFor('PUSH_SUBSCRIPTION_NOT_FOUND')).toBe(404);
     expect(httpStatusFor('ARTIFACT_BATCH_LIMIT')).toBe(413);

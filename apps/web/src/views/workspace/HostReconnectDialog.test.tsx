@@ -136,6 +136,15 @@ afterEach(async () => {
 });
 
 describe('HostReconnectDialog', () => {
+  it('places Cancel and the primary reconnect action at opposite footer sides', () => {
+    renderDialog();
+
+    const actions = container?.querySelector('.dialog-foot .host-reconnect-dialog-actions');
+    expect(actions?.firstElementChild?.textContent?.trim()).toBe('Cancel');
+    expect(actions?.lastElementChild?.textContent?.trim()).toBe('Reconnect');
+    expect(actions?.children).toHaveLength(2);
+  });
+
   it('waits for the explicit Reconnect action and calls onReconnected/onClose on ready', async () => {
     api.reconnectHost.mockResolvedValue({
       connectionId: 'draft-r1',

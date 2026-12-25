@@ -7,6 +7,7 @@ import type { LightMyRequestResponse } from 'fastify';
 import { openSqlite, type WorkdeckSqlite } from '@workdeck/database';
 import { createApp } from '../app.js';
 import { ATTACH_TICKET_TTL_MS, consumeAttachTicket, issueAttachTicket } from './attachments.js';
+import { controlPathFor, sshTargetArgs } from '../target/runner.js';
 
 /**
  * Merged-app harness: the real auth plugin (src/plugins/auth.js) now owns
@@ -73,6 +74,8 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
   let projectId: string;
   let terminalId: string;
   let cwd: string;
+  let sshProjectId: string;
+  let sshTerminalId: string;
 
   beforeAll(async () => {
     const tempDir = fs.mkdtempSync(path.join('/tmp/opencode', 'wd-attach-'));
@@ -98,6 +101,42 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
       throw new Error('expected createApp to ensure the local host row');
     }
     const now = new Date().toISOString();
+    const sshHostId = `host-${randomUUID()}`;
+    sshProjectId = `proj-${randomUUID()}`;
+    sshTerminalId = `term-${randomUUID()}`;
+    insertRow(sqlite, 'hosts', {
+      id: sshHostId,
+      kind: 'ssh',
+      label: 'password SSH fixture',
+      hostname: 'ssh.example.test',
+      port: '2222',
+      username: 'fixture-user',
+      auth_kind: 'password',
+      created_at: now,
+      updated_at: now,
+    });
+    insertRow(sqlite, 'projects', {
+      id: sshProjectId,
+      host_id: sshHostId,
+      name: 'SSH fixture project',
+      root_path: cwd,
+      tmux_namespace: `wd-${sshProjectId}`,
+      created_at: now,
+      updated_at: now,
+    });
+    insertRow(sqlite, 'terminals', {
+      id: sshTerminalId,
+      project_id: sshProjectId,
+      name: 'SSH fixture terminal',
+      directory_mode: 'root',
+      cwd,
+      runtime: 'shell',
+      tmux_session_name: `wd-t-${sshTerminalId}`,
+      desired_state: 'running',
+      lifecycle: 'active',
+      created_at: now,
+      updated_at: now,
+    });
     projectId = `proj-${randomUUID()}`;
     terminalId = `term-${randomUUID()}`;
     const otherProjectId = `proj-${randomUUID()}`;
@@ -169,6 +208,66 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
     expect(body.ticket).toMatch(/^[0-9a-f]{64}$/);
     expect(new Date(body.expiresAt).getTime()).toBeGreaterThan(Date.now());
     expect(body.wsUrl).toBe('/terminal-stream');
+  });
+
+  it('rejects ticket issuance once a terminal is stopped', async () => {
+    sqlite.prepare("UPDATE terminals SET desired_state = 'stopped' WHERE id = ?").run(terminalId);
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/terminals/${terminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatchObject({
+      code: 'TERMINAL_STOPPED',
+      message: 'Terminal is stopped.',
+    });
+    sqlite.prepare("UPDATE terminals SET desired_state = 'running' WHERE id = ?").run(terminalId);
+  });
+
+  it('omits auth kind from local attach hosts', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/terminals/${terminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(response.statusCode).toBe(200);
+    const { ticket } = response.json() as { ticket: string };
+    const record = consumeAttachTicket(ticket, session.userId);
+    expect(record?.host).toMatchObject({ kind: 'local' });
+    expect(record?.host).not.toHaveProperty('authKind');
+  });
+
+  it('propagates saved SSH auth kind into attach and password runner identity', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${sshProjectId}/terminals/${sshTerminalId}/attach-ticket`,
+      headers: authed(),
+      payload: { cols: 80, rows: 24, mode: 'write' },
+    });
+    expect(response.statusCode).toBe(200);
+    const { ticket } = response.json() as { ticket: string };
+    const record = consumeAttachTicket(ticket, session.userId);
+    expect(record?.host).toEqual({
+      kind: 'ssh',
+      hostname: 'ssh.example.test',
+      port: 2222,
+      username: 'fixture-user',
+      authKind: 'password',
+    });
+    const host = record!.host!;
+    const args = sshTargetArgs(host, ['true'], {
+      dataDir: '/tmp/opencode/attach-test',
+      control: true,
+    });
+    expect(args).toContain('PreferredAuthentications=password');
+    expect(args).toContain('PubkeyAuthentication=no');
+    expect(args).toContain(`ControlPath=${controlPathFor('/tmp/opencode/attach-test', host)}`);
+    expect(controlPathFor('/tmp/opencode/attach-test', host)).not.toBe(
+      controlPathFor('/tmp/opencode/attach-test', { ...host, authKind: null }),
+    );
   });
 
   it('rejects unknown projects and terminals per-ID', async () => {

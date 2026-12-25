@@ -33,4 +33,24 @@ describe('sshTargetArgs', () => {
     const args = sshTargetArgs(base, ['true'], { dataDir: '/workdeck-data' });
     expect(args).toContain(`ControlPath=${pathFor(base)}`);
   });
+
+  it('selects password authentication without weakening strict host-key checking', () => {
+    const args = sshTargetArgs(
+      {
+        kind: 'ssh',
+        hostname: 'example.test',
+        port: 22,
+        username: 'workdeck',
+        authKind: 'password',
+      },
+      ['true'],
+      { dataDir: '/workdeck-data', batch: false },
+    );
+    const options = args.flatMap((arg, index) => (arg === '-o' ? [args[index + 1]] : []));
+
+    expect(options).toContain('PreferredAuthentications=password');
+    expect(options).toContain('PubkeyAuthentication=no');
+    expect(options).toContain('StrictHostKeyChecking=yes');
+    expect(options).not.toContain('StrictHostKeyChecking=no');
+  });
 });

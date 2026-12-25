@@ -246,6 +246,11 @@ const authPluginBody: FastifyPluginAsync<AuthPluginOptions> = async (fastify, op
     global: true,
     max: options.rateLimitMax ?? 30,
     timeWindow: 60_000,
+    // Keep the client identity shared across requests, but give each stable
+    // route template and method its own budget. Never key on the raw URL:
+    // dynamic IDs and query strings must not create unbounded buckets.
+    keyGenerator: (request: FastifyRequest) =>
+      `${request.ip}:${request.method}:${request.routeOptions.url ?? '<unmatched-route>'}`,
     errorResponseBuilder: (_request: FastifyRequest, context: errorResponseBuilderContext) =>
       new AppError(ERROR_CODES.RATE_LIMITED, `Rate limit exceeded; retry after ${context.after}.`),
   });

@@ -256,7 +256,8 @@ vi.mock('../../terminal/TerminalPane', async () => {
     projectId: string;
     terminal: { id: string; fontPx: number };
     inputHandle?: { current: { send: (data: string) => void } | null };
-    onReconnectHost?: (() => void) | undefined;
+    onRestartTerminal?: (() => void) | undefined;
+    hostConnected?: boolean | undefined;
   }) => {
     useEffect(() => {
       api.state.paneMounts += 1;
@@ -282,15 +283,15 @@ vi.mock('../../terminal/TerminalPane', async () => {
         'data-wd-status': 'attached',
         'data-wd-terminal-id': props.terminal.id,
       },
-      props.onReconnectHost !== undefined
+      props.onRestartTerminal !== undefined
         ? createElement(
             'button',
             {
               type: 'button',
-              'data-testid': 'pane-reconnect',
-              onClick: props.onReconnectHost,
+              'data-testid': 'pane-restart',
+              onClick: props.onRestartTerminal,
             },
-            'Reconnect SSH host',
+            'Restart terminal',
           )
         : null,
     );
@@ -982,6 +983,21 @@ describe('terminal menu lifecycle', () => {
     });
   });
 
+  it('opens the existing restart confirmation from the terminal pane action', async () => {
+    api.state.terminals = [makeTerminal({ process: 'stopped', activity: 'unknown' })];
+    renderWorkspace();
+    click(container?.querySelector('[data-testid="pane-restart"]') ?? null);
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute('aria-label')).toBe('Restart Main?');
+    expect(api.calls.some((call) => call.name === 'restartTerminal')).toBe(false);
+    click([...(dialog?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Confirm') ?? null);
+    await settle();
+    expect(api.calls).toContainEqual({
+      name: 'restartTerminal',
+      vars: { projectId: 'p1', terminalId: 't1' },
+    });
+  });
+
   it('deletes through the reference confirm copy', async () => {
     renderWorkspace();
     openCardMenu(0);
@@ -1504,12 +1520,12 @@ describe('SSH host reconnect', () => {
     expect(dialog?.textContent).not.toContain('Authentication:');
   });
 
-  it('opens the reconnect dialog from the terminal pane error affordance', async () => {
+  it('keeps SSH reconnect in the host header rather than the terminal pane', async () => {
     api.state.project = makeProject({ host: sshHost });
     renderWorkspace();
-    const paneReconnect = container?.querySelector('[data-testid="pane-reconnect"]');
-    expect(paneReconnect).not.toBeNull();
-    click(paneReconnect);
+    expect(container?.querySelector('[data-testid="pane-restart"]')).not.toBeNull();
+    expect(hostReconnectButton()).not.toBeNull();
+    click(hostReconnectButton());
     await settle();
     expect(container?.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe(
       'Reconnect SSH host',

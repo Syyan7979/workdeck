@@ -63,13 +63,14 @@ export function targetHostOf(row: {
   if (row.kind !== 'local' && row.kind !== 'ssh') {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Unknown host kind.');
   }
-  return {
+  const host: TargetHost = {
     kind: row.kind,
     hostname: row.hostname,
     port: row.port,
     username: row.username,
-    authKind: row.authKind ?? null,
   };
+  if (row.kind === 'ssh' && row.authKind != null) host.authKind = row.authKind;
+  return host;
 }
 
 export interface RunTargetOptions {
@@ -224,6 +225,11 @@ export function sshTargetArgs(
     `ControlPath=${controlPathFor(dataDir, host)}`,
   );
   if (options.control === true) args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=600');
+  if (host.authKind === 'password') {
+    // Password drafts must reach the server's password prompt even when the
+    // user's ssh config prefers public-key or keyboard-interactive auth.
+    args.push('-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no');
+  }
   if (options.batch !== false) args.push('-o', 'BatchMode=yes');
   args.push(`${host.username ?? ''}@${host.hostname}`, '--', buildRemoteCommand(remoteArgv));
   return args;

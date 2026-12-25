@@ -62,6 +62,11 @@ export function beginInteractiveSsh(
     env: { ...process.env, TERM: 'xterm-256color' },
   });
 
+  return watchInteractiveSsh(pty);
+}
+
+/** Watch one PTY transport; exported for focused tests with a fake PTY. */
+export function watchInteractiveSsh(pty: IPty): InteractiveSshHandle {
   let buffer = '';
   let allOutput = '';
   let ended: InteractiveEvent | null = null;

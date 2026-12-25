@@ -120,6 +120,8 @@ interface TerminalRow {
   hostname: string | null;
   port: number | null;
   username: string | null;
+  authKind: string | null;
+  desired_state: string;
   host?: TargetHost;
 }
 
@@ -136,14 +138,21 @@ function loadTerminal(projectId: string, terminalId: string): TerminalRow {
     throw new AppError(ERROR_CODES.PROJECT_NOT_FOUND, 'project not found');
   }
   const terminal = sqlite.prepare(
-    `SELECT t.id, t.project_id, t.cwd, t.runtime, t.startup_command,
-            h.kind, h.hostname, h.port, h.username
+     `SELECT t.id, t.project_id, t.cwd, t.runtime, t.startup_command, t.desired_state,
+            h.kind, h.hostname, h.port, h.username, h.auth_kind AS authKind
        FROM terminals t JOIN hosts h ON h.id = ? WHERE t.id = ?`,
   ).get(project.host_id, terminalId) as TerminalRow | undefined;
   if (terminal === undefined || terminal.project_id !== projectId) {
     throw new AppError(ERROR_CODES.TERMINAL_NOT_FOUND, 'terminal not found');
   }
   return { ...terminal, host: targetHostOf(terminal) };
+}
+
+/** Recheck persisted intent at ticket redemption; tickets can outlive Stop. */
+export function assertTerminalAttachable(projectId: string, terminalId: string): void {
+  if (loadTerminal(projectId, terminalId).desired_state === 'stopped') {
+    throw new AppError(ERROR_CODES.TERMINAL_STOPPED, 'Terminal is stopped.');
+  }
 }
 
 // Route registration -----------------------------------------------------------
@@ -186,6 +195,9 @@ export async function registerAttachTicketRoute(app: FastifyInstance): Promise<v
         const body = parsedBody.data;
 
         const terminal = loadTerminal(params.id, params.tid);
+        if (terminal.desired_state === 'stopped') {
+          throw new AppError(ERROR_CODES.TERMINAL_STOPPED, 'Terminal is stopped.');
+        }
 
         const { ticket, expiresAtMs } = issueAttachTicket({
           userId: session.userId,

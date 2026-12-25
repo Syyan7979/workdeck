@@ -125,6 +125,12 @@ function artifactEnvironmentPrefix(launch: ArtifactContextLaunch | null): string
   return `export WORKDECK_ARTIFACT_CONTEXT=${shSingleQuote(launch.contextFile)}; export PATH=${shSingleQuote(launch.binDir)}:"$PATH"; `;
 }
 
+/** Start the configured shell with its login environment, optionally running a command in it. */
+export function loginShellCommand(shellPath: string, command?: string): string {
+  const shell = `exec ${shSingleQuote(shellPath)} -l -i`;
+  return command === undefined ? shell : `${shell} -c ${shSingleQuote(command)}`;
+}
+
 /**
  * tmux evaluates its shell-command once through the target's shell. Runtime
  * CLIs return to Workdeck's default shell when they exit; custom commands are
@@ -135,22 +141,29 @@ function runtimeCommand(
   shellPath: string,
   launch?: RuntimeLaunch | null,
   artifactLaunch?: ArtifactContextLaunch | null,
+  loginShell = false,
 ): string | undefined {
-  const shell = shSingleQuote(shellPath);
+  const shell = loginShell ? loginShellCommand(shellPath) : `exec ${shSingleQuote(shellPath)}`;
   const prefix = artifactEnvironmentPrefix(artifactLaunch ?? null);
   switch (terminal.runtime ?? 'shell') {
     case 'shell':
       if (artifactLaunch === undefined || artifactLaunch === null) return undefined;
-      return `${prefix}exec ${shell}`;
-    case 'claude':
-      return `${prefix}${launch?.command ?? `claude; exec ${shell}`}`;
-    case 'opencode':
-      return `${prefix}${launch?.command ?? `opencode; exec ${shell}`}`;
-    case 'custom':
+      return `${prefix}${shell}`;
+    case 'claude': {
+      const command = launch?.command ?? `claude; ${shell}`;
+      return `${prefix}${loginShell && launch !== null && launch !== undefined ? loginShellCommand(shellPath, command) : command}`;
+    }
+    case 'opencode': {
+      const command = launch?.command ?? `opencode; ${shell}`;
+      return `${prefix}${loginShell && launch !== null && launch !== undefined ? loginShellCommand(shellPath, command) : command}`;
+    }
+    case 'custom': {
       if (terminal.startupCommand === undefined || terminal.startupCommand === null || terminal.startupCommand === '') {
         throw new AppError('VALIDATION_ERROR', 'custom runtime requires a startup command');
       }
-      return `${prefix}${terminal.startupCommand}; exec ${shell}`;
+      const command = `${terminal.startupCommand}; ${shell}`;
+      return `${prefix}${loginShell ? loginShellCommand(shellPath, command) : command}`;
+    }
   }
 }
 
@@ -159,8 +172,9 @@ function launchArgs(
   shellPath: string,
   launch?: RuntimeLaunch | null,
   artifactLaunch?: ArtifactContextLaunch | null,
+  loginShell = false,
 ): string[] {
-  const command = runtimeCommand(terminal, shellPath, launch, artifactLaunch);
+  const command = runtimeCommand(terminal, shellPath, launch, artifactLaunch, loginShell);
   return command === undefined ? [] : [command];
 }
 
@@ -264,17 +278,17 @@ export class TmuxManager {
     try {
       if (plainShell) {
         artifactLaunch = await this.artifactRegistration.prepare(host, projectId, terminal);
-        const shellPath = artifactLaunch !== null ? await this.remoteShell(host) : '/bin/bash';
-        const startupArgs = launchArgs(terminal, shellPath, null, artifactLaunch);
+        const shellPath = await this.remoteShell(host);
+        const startupArgs = launchArgs(terminal, shellPath, null, artifactLaunch, true);
         await this.remoteCommand(host, projectId, [
           'new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd,
-          '-x', String(cols), '-y', String(rows), ...startupArgs,
+          '-x', String(cols), '-y', String(rows), ...(startupArgs.length > 0 ? startupArgs : [loginShellCommand(shellPath)]),
         ]);
       } else {
         const shellPath = await this.remoteShell(host);
         runtimeLaunch = await this.runtimeActivity.prepare(host, projectId, terminal, shellPath);
         artifactLaunch = await this.artifactRegistration.prepare(host, projectId, terminal);
-        const startupArgs = launchArgs(terminal, shellPath, runtimeLaunch, artifactLaunch);
+        const startupArgs = launchArgs(terminal, shellPath, runtimeLaunch, artifactLaunch, true);
         await this.remoteCommand(host, projectId, [
           'new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd,
           '-x', String(cols), '-y', String(rows), ...startupArgs,

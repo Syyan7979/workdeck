@@ -276,13 +276,14 @@ function currentTerm(): FakeTerminal {
 }
 
 async function renderPane(
-  extra: { onReconnectHost?: () => void; reconnectEpoch?: number } = {},
+  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; reconnectEpoch?: number; process?: TerminalModel['process'] } = {},
 ): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<TerminalPane projectId="p1" terminal={terminalFixture} {...extra} />);
+    const { process = terminalFixture.process, ...props } = extra;
+    root?.render(<TerminalPane projectId="p1" terminal={{ ...terminalFixture, process }} {...props} />);
   });
 }
 
@@ -508,6 +509,43 @@ it('does not blind-retry after a server error frame (policy failures are termina
   expect(FakeWebSocketClass.instances.length).toBe(1);
 });
 
+it('shows stopped state without requesting an attach ticket', async () => {
+  await renderPane({ process: 'stopped', onRestartTerminal: vi.fn() });
+  expect(paneStatus()).toBe('stopped');
+  expect(container.textContent).toContain('Terminal is stopped.');
+  expect(container.querySelector('button')?.textContent).toBe('Restart terminal');
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('shows SSH reconnect guidance without an inline action when host is not connected', async () => {
+  await renderPane({ process: 'stopped', hostConnected: false });
+  expect(container.textContent).toContain('Reconnect the SSH host from the header');
+  expect(container.querySelector('button')).toBeNull();
+});
+
+it('invokes the supplied restart confirmation action for a stopped terminal', async () => {
+  const onRestartTerminal = vi.fn();
+  await renderPane({ process: 'stopped', onRestartTerminal });
+  const button = [...container.querySelectorAll('button')].find((item) => item.textContent === 'Restart terminal');
+  act(() => button?.click());
+  expect(onRestartTerminal).toHaveBeenCalledOnce();
+});
+
+it('does not retry a stopped server error frame', async () => {
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0]!;
+  await driveReady(ws);
+  await act(async () => {
+    ws.message(JSON.stringify({ type: 'error', code: 'TERMINAL_STOPPED', message: 'Terminal is stopped.' }));
+  });
+  expect(paneStatus()).toBe('stopped');
+  await act(async () => {
+    ws.close(1008);
+    vi.advanceTimersByTime(30_000);
+  });
+  expect(ticketCounter).toBe(1);
+});
+
 it('exposes the imperative send path through inputHandle and clears it on dispose', async () => {
   const handle: { current: TerminalInputHandle | null } = { current: null };
   container = document.createElement('div');
@@ -638,9 +676,8 @@ it('does not auto-focus or intercept desktop ready', async () => {
   expect(currentTerm().focused).toBe(0);
 });
 
-it('shows the reconnect action in the error alert only when supplied and never auto-retries the failed frame', async () => {
-  const onReconnect = vi.fn();
-  await renderPane({ onReconnectHost: onReconnect });
+it('does not offer a reconnect CTA for non-stopped terminal errors', async () => {
+  await renderPane({ hostConnected: false });
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
 
@@ -656,14 +693,8 @@ it('shows the reconnect action in the error alert only when supplied and never a
   expect(paneStatus()).toBe('error');
   const alert = container.querySelector('[role="alert"]');
   expect(alert?.textContent).toContain('SSH authentication failed.');
-  const reconnectButton = [...(alert?.querySelectorAll('button') ?? [])].find(
-    (button) => button.textContent === 'Reconnect SSH host',
-  );
-  expect(reconnectButton).toBeDefined();
-  act(() => {
-    reconnectButton?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-  });
-  expect(onReconnect).toHaveBeenCalledTimes(1);
+  expect(alert?.querySelector('button')).toBeNull();
+  expect(alert?.textContent).not.toContain('stopped');
 
   // The server error remains terminal for this socket: no blind retry.
   await act(async () => {
@@ -677,7 +708,7 @@ it('shows the reconnect action in the error alert only when supplied and never a
   expect(FakeWebSocketClass.instances.length).toBe(1);
 });
 
-it('omits the reconnect action from the error alert without an onReconnectHost callback', async () => {
+it('shows terminal attach errors without an inline reconnect action', async () => {
   await renderPane();
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
@@ -696,8 +727,7 @@ it('omits the reconnect action from the error alert without an onReconnectHost c
 });
 
 it('re-attaches with a fresh ticket and clears the error when reconnectEpoch changes', async () => {
-  const onReconnect = vi.fn();
-  await renderPane({ reconnectEpoch: 0, onReconnectHost: onReconnect });
+  await renderPane({ reconnectEpoch: 0 });
   const first = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(first);
   await act(async () => {
@@ -718,7 +748,6 @@ it('re-attaches with a fresh ticket and clears the error when reconnectEpoch cha
         projectId="p1"
         terminal={terminalFixture}
         reconnectEpoch={1}
-        onReconnectHost={onReconnect}
       />,
     );
   });

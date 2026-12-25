@@ -26,8 +26,10 @@ export interface TerminalPaneProps {
    * detach. Additive: omitted by the G1 harness and pane tests.
    */
   inputHandle?: RefObject<TerminalInputHandle | null>;
-  /** Optional SSH reconnect action shown in the terminal error alert. */
-  onReconnectHost?: (() => void) | undefined;
+  /** Opens WorkspacePage's existing restart confirmation for stopped terminals. */
+  onRestartTerminal?: (() => void) | undefined;
+  /** False for SSH hosts whose connection state is anything but `connected`. */
+  hostConnected?: boolean | undefined;
   /** Changing this value re-runs attach with a fresh single-use ticket. */
   reconnectEpoch?: number | undefined;
 }
@@ -55,7 +57,7 @@ function isMobileViewport(): boolean {
   }
 }
 
-type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error';
+type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error' | 'stopped';
 
 const PING_INTERVAL_MS = 30_000;
 const RECONNECT_BASE_MS = 1_000;
@@ -79,7 +81,8 @@ export default function TerminalPane({
   projectId,
   terminal,
   inputHandle,
-  onReconnectHost,
+  onRestartTerminal,
+  hostConnected = true,
   reconnectEpoch,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -95,6 +98,11 @@ export default function TerminalPane({
     setStatus('connecting');
     setRevoked(false);
     setErrorMessage(null);
+    if (terminal.process === 'stopped') {
+      setStatus('stopped');
+      setErrorMessage('Terminal is stopped.');
+      return;
+    }
     const encoder = new TextEncoder();
 
     const term = new Terminal({
@@ -258,7 +266,7 @@ export default function TerminalPane({
                 // terminal for this connection: surfaced below and never
                 // blind-retried, matching the ApiError handling in attach().
                 terminalFailed = true;
-                setStatus('error');
+                setStatus(parsed.data.code === 'TERMINAL_STOPPED' ? 'stopped' : 'error');
                 setErrorMessage(parsed.data.message);
                 break;
               case 'state':
@@ -291,7 +299,7 @@ export default function TerminalPane({
         if (error instanceof ApiError) {
           // Terminal/project not found, policy rejection, …: visible error,
           // no blind retry (401s already routed to /login via apiFetch).
-          setStatus('error');
+          setStatus(error.code === 'TERMINAL_STOPPED' ? 'stopped' : 'error');
           setErrorMessage(error.message);
           return;
         }
@@ -422,7 +430,7 @@ export default function TerminalPane({
       }
       term.dispose();
     };
-  }, [projectId, terminal.id, terminal.fontPx, reconnectEpoch]);
+  }, [projectId, terminal.id, terminal.fontPx, terminal.process, reconnectEpoch]);
 
   return (
     <div className="terminal-pane wd-term-pane" data-wd-status={status} data-wd-terminal-id={terminal.id}>
@@ -432,19 +440,30 @@ export default function TerminalPane({
           <span className="muted">{status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</span>
         </div>
       ) : null}
+      {status === 'stopped' ? (
+        <div className="wd-term-overlay" role="status">
+          <div className="notice">
+            <span>Terminal is stopped.</span>
+            {hostConnected ? (
+              onRestartTerminal !== undefined ? (
+                <button type="button" className="ghost" onClick={onRestartTerminal}>
+                  Restart terminal
+                </button>
+              ) : null
+            ) : (
+              <span>Reconnect the SSH host from the header before restarting this terminal.</span>
+            )}
+          </div>
+        </div>
+      ) : null}
       {revoked ? (
         <div className="wd-term-overlay wd-term-dim" role="status">
           <div className="notice">Read-only — another writer took over</div>
         </div>
       ) : null}
-      {errorMessage !== null ? (
+      {errorMessage !== null && status !== 'stopped' ? (
         <div className="error wd-term-error" role="alert">
           <span>{errorMessage}</span>
-          {onReconnectHost !== undefined ? (
-            <button type="button" className="ghost" onClick={onReconnectHost}>
-              Reconnect SSH host
-            </button>
-          ) : null}
         </div>
       ) : null}
     </div>

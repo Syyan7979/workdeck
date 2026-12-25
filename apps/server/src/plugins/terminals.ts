@@ -63,6 +63,7 @@ import { performIdempotentOperation } from '../operation-runner.js';
 import { toOperationDTO } from '../serialize.js';
 import { forgetProcessState, noteProcessState } from '../terminal/observe.js';
 import { resolveDataDir, TmuxManager } from '../terminal/manager.js';
+import { withTerminalLifecycleLock } from '../terminal/lifecycle-lock.js';
 import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
 import { targetHostOf, runTarget } from '../target/runner.js';
@@ -573,7 +574,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       const { id, tid } = request.params as { id: string; tid: string };
       await readConfirmedBody(request, 'Stopping a terminal');
 
-      return performIdempotentOperation(options, request, reply, {
+      return withTerminalLifecycleLock(id, tid, () => performIdempotentOperation(options, request, reply, {
         operationType: 'stop_terminal',
         fingerprintInput: { action: 'stop_terminal', projectId: id, terminalId: tid, confirmed: true },
         projectId: id,
@@ -598,7 +599,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           noteProcessState(tid, 'stopped');
           publishTerminalUpdated(id, tid);
         },
-      });
+      }));
     },
   );
 
@@ -609,7 +610,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
       const { id, tid } = request.params as { id: string; tid: string };
       await readConfirmedBody(request, 'Restarting a terminal');
 
-      return performIdempotentOperation(options, request, reply, {
+      return withTerminalLifecycleLock(id, tid, () => performIdempotentOperation(options, request, reply, {
         operationType: 'restart_terminal',
         fingerprintInput: { action: 'restart_terminal', projectId: id, terminalId: tid, confirmed: true },
         projectId: id,
@@ -654,7 +655,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
           noteProcessState(tid, 'running');
           publishTerminalUpdated(id, tid);
         },
-      });
+      }));
     },
   );
 

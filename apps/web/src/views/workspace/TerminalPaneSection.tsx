@@ -29,10 +29,10 @@ export interface TerminalPaneSectionProps {
   onFontMenu: (anchorRect: CardAnchorRect) => void;
   /** Incremented after a successful host reconnect to get a fresh attach attempt. */
   reconnectEpoch?: number | undefined;
-  /** Opens the SSH host reconnect flow from the terminal error alert. */
-  onReconnectHost?: (() => void) | undefined;
-  /** Gates the reconnect action for non-SSH hosts. */
-  canReconnectHost?: boolean | undefined;
+  /** Opens the existing WorkspacePage restart confirmation. */
+  onRestartTerminal?: (() => void) | undefined;
+  /** True for local hosts and SSH hosts exactly in `connected` state. */
+  hostConnected?: boolean | undefined;
 }
 
 /** Reference key set, in the reference's order. */
@@ -60,10 +60,9 @@ export default function TerminalPaneSection({
   onMenu,
   onFontMenu,
   reconnectEpoch,
-  onReconnectHost,
-  canReconnectHost,
+  onRestartTerminal,
+  hostConnected,
 }: TerminalPaneSectionProps) {
-  const reconnectAction = canReconnectHost === false ? undefined : onReconnectHost;
   const inputHandle = useRef<TerminalInputHandle | null>(null);
   // Ctrl/Alt helper toggles arm the NEXT helper key for arrow sequences.
   const [armed, setArmed] = useState<ModifierState>(NO_MODIFIERS);
@@ -214,7 +213,8 @@ export default function TerminalPaneSection({
         projectId={projectId}
         terminal={terminal}
         inputHandle={inputHandle}
-        onReconnectHost={reconnectAction}
+        onRestartTerminal={onRestartTerminal}
+        hostConnected={hostConnected}
         reconnectEpoch={reconnectEpoch}
       />
       <div className="kbd-bar" aria-label="Helper keys">

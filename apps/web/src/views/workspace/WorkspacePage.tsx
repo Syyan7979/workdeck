@@ -574,8 +574,8 @@ export default function WorkspacePage() {
             onMenu={(anchorRect) => setTerminalMenu({ terminal: selected, anchorRect })}
             onFontMenu={(anchorRect) => setFontMenu({ anchorRect })}
             reconnectEpoch={project.host.kind === 'ssh' ? reconnectEpoch : undefined}
-            onReconnectHost={project.host.kind === 'ssh' ? () => openHostReconnect(project.host) : undefined}
-            canReconnectHost={project.host.kind === 'ssh'}
+            onRestartTerminal={() => setConfirm({ kind: 'restart', terminal: selected })}
+            hostConnected={project.host.kind === 'local' || project.host.connection === 'connected'}
           />
         ) : (
           <section className="empty-workspace">

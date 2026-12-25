@@ -6,7 +6,7 @@ These contracts define the integration boundary for implementation; none are liv
 ```ts
 type Host = { id: string; kind: 'local'|'ssh'; label: string;
  hostname?: string; port?: number; username?: string;
- connection: 'connected'|'disconnected'|'unknown'; };
+ connection: 'connected'|'disconnected'|'unknown'; workdeckAccessEnabled: boolean; };
 type Project = { id: string; name: string; host: Host; rootPath: string;
  git: { available: boolean; isRepo: boolean; currentBranch: string|null;
   head: string|null; worktreeEnabled: boolean; reason?: string };
@@ -39,12 +39,15 @@ type Operation = { id: string; state: 'pending'|'running'|'succeeded'|'failed';
 | POST /host-connections | kind, hostname?, port?, username?, authKind, credentialRef? | connectionId, state: ready/challenge/error, Host if ready |
 | POST /host-connections/:id/challenges/:challengeId | fingerprint acceptance or ephemeral auth response | ready or next challenge |
 | DELETE /host-connections/:id | — | 204 cancel/expire draft |
+| POST /hosts/:id/disconnect | no body | 204 |
 | GET /host-connections/:id/directories?path=... | ready draft, URL-encoded path | canonicalPath, parentPath, homePath, entries [{name,path,isDirectory,accessible}], nextCursor? |
 | GET /hosts/:id/directories?path=... | persisted host | same listing |
 | POST /host-connections/:id/probe-directory | path | canonicalPath, accessible, git info |
 | POST /projects/:id/probe-directory | path | same info on project host |
 
 Connection challenges include host-key fingerprint, key-change warning, password or key passphrase prompt; secure one-use, expire and do not store response. Draft connections expire; ready connections authorize browse; no unauthenticated credential transport. Paths are absolute or server-expanded home paths. Directory lists paginated, directories only, inaccessible states explicit. No SSH password in URL/GET/logs.
+
+`Host.workdeckAccessEnabled` is public policy state, separate from observed `connection` state. Disconnect disables Workdeck access; target-backed Workdeck operations fail with 409 `HOST_ACCESS_DISABLED`. Existing-host reconnect is an explicit Connect action: only successful draft finalization reenables access; failures and cancellation leave it disabled. Disconnect closes Workdeck SSH attachments but leaves remote tmux sessions running, and blocks new target work and probes until Connect. Internal `workdeck_access_generation` advances only on an enabled-to-disabled transition; it is not public and invalidates old attach tickets even after reconnect.
 
 ## Projects and terminals
 

@@ -91,4 +91,33 @@ describe('sshTargetArgs', () => {
       ),
     ).not.toThrow();
   });
+
+  it('normalizes SQLite host access fields and uses the joined host id', () => {
+    const host = targetHostOf({
+      id: 'terminal-1',
+      hostId: 'host-1',
+      kind: 'ssh',
+      hostname: 'example.test',
+      port: 22,
+      username: 'workdeck',
+      workdeckAccessEnabled: 1,
+      workdeckAccessGeneration: 4,
+    });
+
+    expect(host).toMatchObject({
+      hostId: 'host-1',
+      workdeckAccessEnabled: true,
+      workdeckAccessGeneration: 4,
+    });
+    expect(() => sshTargetArgs(host, ['true'], { dataDir: '/workdeck-data' })).not.toThrow();
+
+    const disabled = targetHostOf({
+      kind: 'ssh',
+      hostname: 'example.test',
+      port: 22,
+      username: 'workdeck',
+      workdeckAccessEnabled: 0,
+    });
+    expect(disabled.workdeckAccessEnabled).toBe(false);
+  });
 });

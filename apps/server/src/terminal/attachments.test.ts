@@ -81,6 +81,7 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
   let cwd: string;
   let sshProjectId: string;
   let sshTerminalId: string;
+  let sshHostId: string;
 
   beforeAll(async () => {
     const tempDir = fs.mkdtempSync(path.join('/tmp/opencode', 'wd-attach-'));
@@ -106,7 +107,7 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
       throw new Error('expected createApp to ensure the local host row');
     }
     const now = new Date().toISOString();
-    const sshHostId = `host-${randomUUID()}`;
+    sshHostId = `host-${randomUUID()}`;
     sshProjectId = `proj-${randomUUID()}`;
     sshTerminalId = `term-${randomUUID()}`;
     insertRow(sqlite, 'hosts', {
@@ -257,10 +258,13 @@ describe('POST /api/v1/projects/:id/terminals/:tid/attach-ticket', () => {
     const record = consumeAttachTicket(ticket, session.userId);
     expect(record?.host).toEqual({
       kind: 'ssh',
+      hostId: sshHostId,
       hostname: 'ssh.example.test',
       port: 2222,
       username: 'fixture-user',
       authKind: 'password',
+      workdeckAccessEnabled: true,
+      workdeckAccessGeneration: 0,
     });
     const host = record!.host!;
     const args = sshTargetArgs(host, ['true'], {

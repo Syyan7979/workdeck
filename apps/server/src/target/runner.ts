@@ -59,12 +59,13 @@ export interface TargetHost {
  */
 export function targetHostOf(row: {
   id?: string;
+  hostId?: string;
   kind: string;
   hostname: string | null;
   port: number | null;
   username: string | null;
   authKind?: string | null;
-  workdeckAccessEnabled?: boolean;
+  workdeckAccessEnabled?: boolean | number;
   workdeckAccessGeneration?: number;
 }): TargetHost {
   if (row.kind !== 'local' && row.kind !== 'ssh') {
@@ -76,9 +77,10 @@ export function targetHostOf(row: {
     port: row.port,
     username: row.username,
   };
-  if (row.id !== undefined) host.hostId = row.id;
+  const hostId = row.hostId ?? row.id;
+  if (hostId !== undefined) host.hostId = hostId;
   if (row.workdeckAccessEnabled !== undefined) {
-    host.workdeckAccessEnabled = row.workdeckAccessEnabled;
+    host.workdeckAccessEnabled = row.workdeckAccessEnabled === true || row.workdeckAccessEnabled === 1;
   }
   if (row.workdeckAccessGeneration !== undefined) {
     host.workdeckAccessGeneration = row.workdeckAccessGeneration;

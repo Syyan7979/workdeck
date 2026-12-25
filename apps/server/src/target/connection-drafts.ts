@@ -114,6 +114,7 @@ interface DraftRecord {
   secret: string | undefined;
   /** Existing persisted ssh host row this draft reconnects (never duplicated). */
   reconnectHostId: string | undefined;
+  reconnectAccessGeneration: number | undefined;
 }
 
 export interface CreateDraftInput {
@@ -304,6 +305,7 @@ export class HostConnectionStore {
         interactive: undefined,
         secret: undefined,
         reconnectHostId: undefined,
+        reconnectAccessGeneration: undefined,
       };
       this.drafts.set(id, draft);
       return { connectionId: id, kind: 'local', state: 'ready', host: toHostDTO(this.database.localHost, 'connected') };
@@ -372,6 +374,7 @@ export class HostConnectionStore {
       interactive: undefined,
       secret: undefined,
       reconnectHostId: undefined,
+      reconnectAccessGeneration: undefined,
     };
     this.drafts.set(id, draft);
     return {
@@ -392,8 +395,24 @@ export class HostConnectionStore {
    */
   async createReconnectDraft(userId: string, hostId: string): Promise<HostDraftSnapshot> {
     this.prune();
-    const row = this.database.db.select().from(hostsTable).where(eq(hostsTable.id, hostId)).get();
+    let row = this.database.db.select().from(hostsTable).where(eq(hostsTable.id, hostId)).get();
     if (row === undefined || row.kind !== 'ssh') throw reconnectHostNotFound();
+    // Explicit Connect first fences off ordinary Workdeck SSH work. Only its
+    // successful finalization re-enables access; failed/cancelled drafts stay
+    // disabled. The generation advances only for an enabled→disabled edge.
+    if (row.workdeckAccessEnabled) {
+      this.database.db
+        .update(hostsTable)
+        .set({
+          workdeckAccessEnabled: false,
+          workdeckAccessGeneration: row.workdeckAccessGeneration + 1,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(and(eq(hostsTable.id, hostId), eq(hostsTable.workdeckAccessEnabled, true)))
+        .run();
+      row = this.database.db.select().from(hostsTable).where(eq(hostsTable.id, hostId)).get();
+      if (row === undefined || row.kind !== 'ssh') throw reconnectHostNotFound();
+    }
     const hostname = row.hostname ?? '';
     const port = row.port;
     const username = row.username ?? '';
@@ -461,6 +480,7 @@ export class HostConnectionStore {
       interactive: undefined,
       secret: undefined,
       reconnectHostId: hostId,
+      reconnectAccessGeneration: row.workdeckAccessGeneration,
     };
     this.drafts.set(id, draft);
     if (pending !== undefined) {
@@ -769,11 +789,29 @@ export class HostConnectionStore {
           authKind: draft.authKind ?? existing.authKind,
           credentialRef: null,
           trustedHostKeyRef: draft.trustedFingerprint ?? existing.trustedHostKeyRef,
+          workdeckAccessEnabled: true,
           updatedAt: now,
         })
-        .where(eq(hostsTable.id, existing.id))
+        .where(
+          and(
+            eq(hostsTable.id, existing.id),
+            eq(hostsTable.workdeckAccessGeneration, draft.reconnectAccessGeneration ?? -1),
+          ),
+        )
         .run();
-      return this.database.db.select().from(hostsTable).where(eq(hostsTable.id, existing.id)).get()!;
+      const finalized = this.database.db.select().from(hostsTable).where(eq(hostsTable.id, existing.id)).get()!;
+      if (
+        finalized === undefined ||
+        !finalized.workdeckAccessEnabled ||
+        finalized.workdeckAccessGeneration !== draft.reconnectAccessGeneration
+      ) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          'Host access changed during reconnect; start a new reconnect draft.',
+          { status: 409, field: 'connectionId' },
+        );
+      }
+      return finalized;
     }
     const hostname = draft.hostname ?? '';
     const port = draft.port ?? 22;
@@ -851,7 +889,10 @@ export class HostConnectionStore {
   async resolveDraftHome(userId: string, connectionId: string): Promise<string> {
     const draft = this.requireDraft(userId, connectionId);
     if (draft.homePath === undefined) {
-      draft.homePath = await resolveTargetHome(targetHostOf(draft.hostRow ?? sshTargetOf(draft)), this.dataDir);
+      draft.homePath = await resolveTargetHome(
+        draft.kind === 'ssh' ? sshTargetOf(draft) : targetHostOf(draft.hostRow!),
+        this.dataDir,
+      );
     }
     return draft.homePath;
   }

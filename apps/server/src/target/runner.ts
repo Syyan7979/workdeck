@@ -41,6 +41,10 @@ const execFileAsync = promisify(execFile);
  */
 export interface TargetHost {
   kind: 'local' | 'ssh';
+  /** Present only for a persisted database host; drafts are deliberately exempt. */
+  hostId?: string;
+  workdeckAccessEnabled?: boolean;
+  workdeckAccessGeneration?: number;
   hostname: string | null;
   port: number | null;
   username: string | null;
@@ -54,11 +58,14 @@ export interface TargetHost {
  * failure — never guessed.
  */
 export function targetHostOf(row: {
+  id?: string;
   kind: string;
   hostname: string | null;
   port: number | null;
   username: string | null;
   authKind?: string | null;
+  workdeckAccessEnabled?: boolean;
+  workdeckAccessGeneration?: number;
 }): TargetHost {
   if (row.kind !== 'local' && row.kind !== 'ssh') {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Unknown host kind.');
@@ -69,6 +76,13 @@ export function targetHostOf(row: {
     port: row.port,
     username: row.username,
   };
+  if (row.id !== undefined) host.hostId = row.id;
+  if (row.workdeckAccessEnabled !== undefined) {
+    host.workdeckAccessEnabled = row.workdeckAccessEnabled;
+  }
+  if (row.workdeckAccessGeneration !== undefined) {
+    host.workdeckAccessGeneration = row.workdeckAccessGeneration;
+  }
   if (row.kind === 'ssh' && row.authKind != null) host.authKind = row.authKind;
   return host;
 }
@@ -200,6 +214,13 @@ export function sshTargetArgs(
     control?: boolean;
   } = {},
 ): string[] {
+  if (host.hostId !== undefined && host.workdeckAccessEnabled !== true) {
+    throw new AppError(
+      ERROR_CODES.HOST_ACCESS_DISABLED,
+      'Workdeck access to this host is disabled; explicitly connect before using it.',
+      { status: 409 },
+    );
+  }
   if (host.kind !== 'ssh' || host.hostname === null) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'A ssh target requires a hostname.');
   }

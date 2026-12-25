@@ -20,6 +20,7 @@
 import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import { ERROR_CODES, WORKDECK_API_VERSION } from '@workdeck/shared';
+import type { Host as HostRow } from '@workdeck/database';
 import { AppError } from '../errors.js';
 import type { ServerDatabase } from '../db.js';
 import {
@@ -34,7 +35,7 @@ import {
   probeTargetDirectory,
 } from '../target/fsops.js';
 import { probeGitOnTarget } from '../target/git.js';
-import { targetHostOf } from '../target/runner.js';
+import type { TargetHost } from '../target/runner.js';
 import { HostStatusCache } from '../target/status.js';
 import { requireAuth } from './auth.js';
 
@@ -155,6 +156,17 @@ function resolveRequestedPath(
   return { requested, empty: false };
 }
 
+/** Ready-draft browse/probe is an explicit connection flow, not host work. */
+function draftTargetHostOf(row: HostRow): TargetHost {
+  return {
+    kind: row.kind as 'local' | 'ssh',
+    hostname: row.hostname ?? null,
+    port: row.port ?? null,
+    username: row.username ?? null,
+    ...(row.authKind !== undefined ? { authKind: row.authKind } : {}),
+  };
+}
+
 export const hostConnectionsPlugin: FastifyPluginAsync<HostConnectionsPluginOptions> = async (
   fastify,
   options,
@@ -265,7 +277,7 @@ export const hostConnectionsPlugin: FastifyPluginAsync<HostConnectionsPluginOpti
       // Empty path lists the target's home directory.
       const { requested } = resolveRequestedPath(rawQuery, home);
 
-      return listTargetDirectories(targetHostOf(ready.hostRow), options.dataDir, home, requested);
+      return listTargetDirectories(draftTargetHostOf(ready.hostRow), options.dataDir, home, requested);
     },
   );
 
@@ -290,7 +302,7 @@ export const hostConnectionsPlugin: FastifyPluginAsync<HostConnectionsPluginOpti
       const home = ready.homePath ?? (await drafts.resolveDraftHome(request.user ?? '', id));
       const { requested } = resolveRequestedPath(body.path.trim(), home);
 
-      const probe = await probeTargetDirectory(targetHostOf(ready.hostRow), options.dataDir, requested);
+      const probe = await probeTargetDirectory(draftTargetHostOf(ready.hostRow), options.dataDir, requested);
       if (!probe.accessible) {
         return {
           canonicalPath: probe.canonicalPath,
@@ -298,7 +310,7 @@ export const hostConnectionsPlugin: FastifyPluginAsync<HostConnectionsPluginOpti
           git: { available: false, isRepo: false, currentBranch: null, head: null },
         };
       }
-      const git = await probeGitOnTarget(targetHostOf(ready.hostRow), options.dataDir, probe.canonicalPath);
+      const git = await probeGitOnTarget(draftTargetHostOf(ready.hostRow), options.dataDir, probe.canonicalPath);
       return {
         canonicalPath: probe.canonicalPath,
         accessible: true,

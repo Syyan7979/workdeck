@@ -796,6 +796,13 @@ describe('G3 host connections against a real sshd', () => {
       const disconnected = (await inject(test.app, session, 'GET', '/api/v1/hosts'))
         .body as unknown as Array<{ id: string; connection: string }>;
       expect(disconnected.find((host) => host.id === sshHostId)?.connection).toBe('disconnected');
+      const disconnect = await inject(
+        test.app,
+        session,
+        'POST',
+        `/api/v1/hosts/${sshHostId}/disconnect`,
+      );
+      expect(disconnect.statusCode).toBe(204);
 
       // A failed reconnect is honest and leaves the existing row intact.
       try {
@@ -805,7 +812,7 @@ describe('G3 host connections against a real sshd', () => {
           const db = createDatabase(test.dbPath);
           const rows = db.sqlite
             .prepare(
-              'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts WHERE id = ?',
+              'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, workdeck_access_enabled, workdeck_access_generation FROM hosts WHERE id = ?',
             )
             .all(sshHostId) as Array<Record<string, unknown>>;
           db.sqlite.close();
@@ -814,6 +821,8 @@ describe('G3 host connections against a real sshd', () => {
           expect(rows[0]!['port']).toBe(harness.port);
           expect(rows[0]!['credential_ref']).toBeNull();
           expect(rows[0]!['trusted_host_key_ref']).toBe(hostFingerprint);
+          expect(rows[0]!['workdeck_access_enabled']).toBe(0);
+          expect(rows[0]!['workdeck_access_generation']).toBe(1);
         }
       } finally {
         harness.setAuthorized(['plain']);
@@ -837,7 +846,7 @@ describe('G3 host connections against a real sshd', () => {
       const db = createDatabase(test.dbPath);
       const rows = db.sqlite
         .prepare(
-          'SELECT id, label, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref FROM hosts',
+          'SELECT id, label, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, workdeck_access_enabled, workdeck_access_generation FROM hosts',
         )
         .all() as Array<Record<string, unknown>>;
       const projects = db.sqlite
@@ -853,6 +862,8 @@ describe('G3 host connections against a real sshd', () => {
       expect(hostRow['auth_kind']).toBe('key');
       expect(hostRow['credential_ref']).toBeNull();
       expect(hostRow['trusted_host_key_ref']).toBe(hostFingerprint);
+      expect(hostRow['workdeck_access_enabled']).toBe(1);
+      expect(hostRow['workdeck_access_generation']).toBe(1);
       const remoteAfter = projects.find((project) => project['name'] === 'Remote Repo')!;
       expect(remoteAfter['id']).toBe(remoteBefore!.id);
       expect(remoteAfter['host_id']).toBe(sshHostId);
@@ -1292,7 +1303,7 @@ describe('G3 host connections against a real sshd', () => {
       expect(wrongBody.challenges![0]!.kind).toBe('key_passphrase');
       expect(wrongBody.challenges![0]!.challengeId).not.toBe(firstBody.challenges![0]!.challengeId);
 
-      // Cancel/delete: the host row and trust stay unchanged.
+      // Cancel/delete: trust stays unchanged and access remains fenced off.
       const cancelled = await inject(
         test.app,
         session,
@@ -1303,11 +1314,21 @@ describe('G3 host connections against a real sshd', () => {
       const dbAfterCancel = createDatabase(test.dbPath);
       const rowAfterCancel = dbAfterCancel.sqlite
         .prepare(
-          'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, updated_at FROM hosts WHERE id = ?',
+          'SELECT id, hostname, port, username, auth_kind, credential_ref, trusted_host_key_ref, workdeck_access_enabled, workdeck_access_generation FROM hosts WHERE id = ?',
         )
         .get(passphraseHostId) as Record<string, unknown>;
       dbAfterCancel.sqlite.close();
-      expect(rowAfterCancel).toEqual(rowBefore);
+      expect(rowAfterCancel).toMatchObject({
+        id: rowBefore['id'],
+        hostname: rowBefore['hostname'],
+        port: rowBefore['port'],
+        username: rowBefore['username'],
+        auth_kind: rowBefore['auth_kind'],
+        credential_ref: rowBefore['credential_ref'],
+        trusted_host_key_ref: rowBefore['trusted_host_key_ref'],
+        workdeck_access_enabled: 0,
+        workdeck_access_generation: 1,
+      });
 
       // Retry a fresh reconnect draft with the real passphrase.
       const second = await inject(

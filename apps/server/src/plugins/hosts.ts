@@ -49,6 +49,7 @@ import { probeGitOnTarget } from '../target/git.js';
 import { closeControlMaster, targetHostOf, type TargetHost } from '../target/runner.js';
 import type { HostConnectionStore } from '../target/connection-drafts.js';
 import { requireAuth } from './auth.js';
+import type { HostAttachmentRegistry } from '../terminal/host-attachment-registry.js';
 
 export interface HostsPluginOptions extends ServerDatabase {
   /** Live per-host connection status (probed, briefly cached). */
@@ -57,6 +58,7 @@ export interface HostsPluginOptions extends ServerDatabase {
   dataDir: string;
   /** Draft store consulted to cancel reconnect drafts on target edits. */
   drafts?: HostConnectionStore;
+  hostAttachments?: HostAttachmentRegistry;
 }
 
 function parseHostPatchBody(body: unknown): HostPatchBody {
@@ -220,6 +222,34 @@ export const hostsPlugin: FastifyPluginAsync<HostsPluginOptions> = async (fastif
       .get()!;
     // Never probed in the PATCH response: report the honest unknown state.
     return toSshHostDTO(updated, 'unknown');
+  });
+
+  fastify.post(`${apiPrefix}/hosts/:id/disconnect`, { preHandler: requireAuth }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const row = requireBrowsableHost(id);
+    if (row.kind !== 'ssh') {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Only SSH hosts can be disconnected.', {
+        status: 422,
+        field: 'id',
+      });
+    }
+    const now = new Date().toISOString();
+    // The conditional update makes repeated requests idempotent and advances
+    // the fencing generation exactly once for each disabled period.
+    options.db
+      .update(hostsTable)
+      .set({
+        workdeckAccessEnabled: false,
+        workdeckAccessGeneration: row.workdeckAccessGeneration + 1,
+        updatedAt: now,
+      })
+      .where(and(eq(hostsTable.id, id), eq(hostsTable.workdeckAccessEnabled, true)))
+      .run();
+    options.drafts?.cancelReconnectDraftsForHost(id);
+    options.hostStatus.invalidate(id);
+    await closeControlMaster(options.dataDir, targetHostOf(row));
+    options.hostAttachments?.closeByHost(id);
+    reply.code(204).send();
   });
 
   // -------------------------------------------------------------------------

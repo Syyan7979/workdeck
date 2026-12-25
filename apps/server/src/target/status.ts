@@ -56,6 +56,10 @@ export class HostStatusCache {
   /** Live status of a persisted host row (probed, briefly cached). */
   async statusOf(host: HostRow, dataDir: string): Promise<ConnectionState> {
     if (host.kind === 'local') return 'connected';
+    if (!host.workdeckAccessEnabled) {
+      this.invalidate(host.id);
+      return 'disconnected';
+    }
     const cached = this.status.get(host.id);
     if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
     const pending = this.inflight.get(host.id);
@@ -93,6 +97,9 @@ export class HostStatusCache {
 
   /** The target's home directory (local: backend home; ssh: `$HOME` probe). */
   async homeOf(host: HostRow, dataDir: string): Promise<string> {
+    if (host.kind === 'ssh' && !host.workdeckAccessEnabled) {
+      return resolveTargetHome(targetHostOf(host), dataDir);
+    }
     const cached = this.homes.get(host.id);
     if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
     const generation = this.generations.get(host.id) ?? 0;

@@ -25,6 +25,16 @@ function hostRow(overrides: Partial<HostRow> = {}): HostRow {
 }
 
 describe('HostStatusCache invalidation', () => {
+  it('reports disabled SSH hosts disconnected without probing status or home', async () => {
+    const cache = new HostStatusCache();
+    const disabled = hostRow({ workdeckAccessEnabled: false });
+    await expect(cache.statusOf(disabled, '/missing')).resolves.toBe('disconnected');
+    await expect(cache.homeOf(disabled, '/missing')).rejects.toMatchObject({
+      code: 'HOST_ACCESS_DISABLED',
+      status: 409,
+    });
+  });
+
   it('clears both cached status and cached home and bumps the generation', async () => {
     const cache = new HostStatusCache({ ttlMs: 60_000 });
     const localRow = hostRow({

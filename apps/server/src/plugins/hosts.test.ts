@@ -23,7 +23,7 @@ interface Injected {
   body: Record<string, unknown>;
 }
 
-describe('PATCH /hosts/:id (no ssh needed)', () => {
+describe('PATCH /hosts/:id and host disconnect (no ssh needed)', () => {
   let test: TestApp;
   let session: AuthedSession;
   let rootDir: string;
@@ -132,6 +132,33 @@ describe('PATCH /hosts/:id (no ssh needed)', () => {
       403,
       'FORBIDDEN',
     );
+  });
+
+  it('disconnect is idempotent, fences access once, and returns 204', async () => {
+    const hostId = `disconnect-${crypto.randomUUID()}`;
+    insertSshHost({ id: hostId, hostname: 'disconnect.example', port: 22, username: 'user' });
+    const first = await inject('POST', `/api/v1/hosts/${hostId}/disconnect`);
+    expect(first.statusCode).toBe(204);
+    const second = await inject('POST', `/api/v1/hosts/${hostId}/disconnect`);
+    expect(second.statusCode).toBe(204);
+    const db = createDatabase(test.dbPath);
+    try {
+      const row = db.sqlite
+        .prepare('SELECT workdeck_access_enabled, workdeck_access_generation FROM hosts WHERE id = ?')
+        .get(hostId) as { workdeck_access_enabled: number; workdeck_access_generation: number };
+      expect(row).toEqual({ workdeck_access_enabled: 0, workdeck_access_generation: 1 });
+    } finally {
+      db.sqlite.close();
+    }
+    const list = (await inject('GET', '/api/v1/hosts')).body as unknown as Array<{
+      id: string;
+      connection: string;
+      workdeckAccessEnabled: boolean;
+    }>;
+    expect(list.find((host) => host.id === hostId)).toMatchObject({
+      connection: 'disconnected',
+      workdeckAccessEnabled: false,
+    });
   });
 
   it('rejects missing hosts (404), local hosts (422) and invalid/empty/unknown-key bodies', async () => {

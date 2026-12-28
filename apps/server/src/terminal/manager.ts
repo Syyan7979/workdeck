@@ -14,6 +14,7 @@ import { TMUX_SESSION_PREFIX, TMUX_SOCKET_PREFIX, type Runtime } from '@workdeck
 import { AppError } from './errors.js';
 import { runTarget, shSingleQuote, type TargetHost } from '../target/runner.js';
 import { RuntimeActivityBridge, type RuntimeLaunch } from './runtime-activity.js';
+import { runtimeLookupScript, runtimePathExport } from '../target/runtime-path.js';
 import {
   ArtifactRegistrationBridge,
   type ArtifactContextLaunch,
@@ -125,6 +126,12 @@ function artifactEnvironmentPrefix(launch: ArtifactContextLaunch | null): string
   return `export WORKDECK_ARTIFACT_CONTEXT=${shSingleQuote(launch.contextFile)}; export PATH=${shSingleQuote(launch.binDir)}:"$PATH"; `;
 }
 
+function artifactCliPath(launch: ArtifactContextLaunch): string {
+  return launch.host.kind === 'local'
+    ? path.join(launch.binDir, 'workdeck')
+    : path.posix.join(launch.binDir, 'workdeck');
+}
+
 /** Start the configured shell with its login environment, optionally running a command in it. */
 export function loginShellCommand(shellPath: string, command?: string): string {
   const shell = `exec ${shSingleQuote(shellPath)} -l -i`;
@@ -150,11 +157,11 @@ function runtimeCommand(
       if (artifactLaunch === undefined || artifactLaunch === null) return undefined;
       return `${prefix}${shell}`;
     case 'claude': {
-      const command = launch?.command ?? `claude; ${shell}`;
+      const command = `${runtimePathExport()}${launch?.command ?? `claude; ${shell}`}`;
       return `${prefix}${loginShell && launch !== null && launch !== undefined ? loginShellCommand(shellPath, command) : command}`;
     }
     case 'opencode': {
-      const command = launch?.command ?? `opencode; ${shell}`;
+      const command = `${runtimePathExport()}${launch?.command ?? `opencode; ${shell}`}`;
       return `${prefix}${loginShell && launch !== null && launch !== undefined ? loginShellCommand(shellPath, command) : command}`;
     }
     case 'custom': {
@@ -217,7 +224,12 @@ export class TmuxManager {
   }
 
   /** Remote tmux commands always use the project's isolated server/socket. */
-  async remoteCommand(host: TmuxHost, projectId: string, args: string[]): Promise<void> {
+  async remoteCommand(
+    host: TmuxHost,
+    projectId: string,
+    args: string[],
+    options: { allowMissingSession?: boolean } = {},
+  ): Promise<void> {
     const result = await runTarget(host, remoteArgs(projectId, ...args), {
       dataDir: this.dataDir,
       timeoutMs: 20_000,
@@ -225,6 +237,14 @@ export class TmuxManager {
     if (result.code !== 0) {
       if (/Permission denied|Authentication failed/i.test(result.stderr)) {
         throw new AppError('SSH_AUTH_FAILED', 'SSH authentication failed; configure a key or agent.');
+      }
+      if (
+        options.allowMissingSession === true &&
+        result.code !== 255 &&
+        result.code !== 124 &&
+        /(?:^|\n)(?:can't find session:|session not found\b|no server running\b)/i.test(result.stderr)
+      ) {
+        return;
       }
       throw new AppError('TMUX_UNAVAILABLE', 'remote tmux command failed');
     }
@@ -258,7 +278,7 @@ export class TmuxManager {
     if (await this.remoteHasSession(host, projectId, terminal.id)) return;
     const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
     if (runtime !== null) {
-      const check = await runTarget(host, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'workdeck', runtime], {
+      const check = await runTarget(host, ['sh', '-c', runtimeLookupScript(), 'workdeck', runtime], {
         dataDir: this.dataDir, timeoutMs: 10_000,
       });
       if (check.code !== 0) throw new AppError('RUNTIME_NOT_FOUND', `Runtime '${runtime}' is not installed on the target.`);
@@ -286,8 +306,12 @@ export class TmuxManager {
         ]);
       } else {
         const shellPath = await this.remoteShell(host);
-        runtimeLaunch = await this.runtimeActivity.prepare(host, projectId, terminal, shellPath);
         artifactLaunch = await this.artifactRegistration.prepare(host, projectId, terminal);
+        runtimeLaunch = await this.runtimeActivity.prepare(
+          host, projectId, terminal, shellPath, artifactLaunch === null
+            ? undefined
+            : shSingleQuote(artifactCliPath(artifactLaunch)),
+        );
         const startupArgs = launchArgs(terminal, shellPath, runtimeLaunch, artifactLaunch, true);
         await this.remoteCommand(host, projectId, [
           'new-session', '-d', '-s', tmuxSessionName(terminal.id), '-c', terminal.cwd,
@@ -335,7 +359,12 @@ export class TmuxManager {
     let commandFailed = false;
     let commandError: unknown;
     try {
-      await this.remoteCommand(host, projectId, ['kill-session', '-t', tmuxSessionName(terminalId)]);
+      await this.remoteCommand(
+        host,
+        projectId,
+        ['kill-session', '-t', tmuxSessionName(terminalId)],
+        { allowMissingSession: true },
+      );
     } catch (error) {
       commandFailed = true;
       commandError = error;
@@ -470,7 +499,7 @@ export class TmuxManager {
     const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
     if (runtime !== null) {
       const check = await runTarget({ kind: 'local', hostname: null, port: null, username: null }, [
-        'sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'workdeck', runtime,
+        'sh', '-c', runtimeLookupScript(), 'workdeck', runtime,
       ], { dataDir: this.dataDir, timeoutMs: 10_000 });
       if (check.code !== 0) throw new AppError('RUNTIME_NOT_FOUND', `Runtime '${runtime}' is not installed.`);
     }
@@ -488,8 +517,12 @@ export class TmuxManager {
       if (launch !== null) await this.runtimeActivity.discard(host, launch.spool).catch(() => undefined);
     };
     try {
-      runtimeLaunch = await this.runtimeActivity.prepare(host, project.id, terminal, shellPath);
       artifactLaunch = await this.artifactRegistration.prepare(host, project.id, terminal);
+      runtimeLaunch = await this.runtimeActivity.prepare(
+        host, project.id, terminal, shellPath, artifactLaunch === null
+          ? undefined
+          : shSingleQuote(artifactCliPath(artifactLaunch)),
+      );
       const startupArgs = launchArgs(terminal, shellPath, runtimeLaunch, artifactLaunch);
       const result = await execTmux(
         tmuxSocketName(project.id),

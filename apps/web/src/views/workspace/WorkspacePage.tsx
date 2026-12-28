@@ -45,6 +45,7 @@ import ActivityDrawer from './ActivityDrawer';
 import ArtifactsDrawer from './ArtifactsDrawer';
 import HostReconnectDialog from './HostReconnectDialog';
 import { useMediaQuery } from './useMediaQuery';
+import SessionsRail from './SessionsRail';
 
 // Keep older hook mocks (that predate reconnect) usable while still calling
 // the real invalidation helper in production and in updated tests.
@@ -71,6 +72,7 @@ interface FontMenuState {
 }
 
 type ConfirmKind = 'stop' | 'restart' | 'delete';
+type BulkTerminalAction = 'stop' | 'restart';
 
 interface ConfirmState {
   kind: ConfirmKind;
@@ -85,6 +87,25 @@ interface RenameState {
 /** Safe failure surface for lifecycle mutations (server message, no fake OK). */
 function failureToast(action: string, error: unknown): void {
   showToast(error instanceof ApiError ? `${action} failed: ${error.message}` : `${action} failed.`);
+}
+
+async function mapWithConcurrency<T, R>(
+  values: T[],
+  concurrency: number,
+  task: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= values.length) return;
+        results[index] = await task(values[index] as T);
+      }
+    }),
+  );
+  return results;
 }
 
 export default function WorkspacePage() {
@@ -103,7 +124,6 @@ export default function WorkspacePage() {
   const activityOpen = useUiStore((state) => state.workspace.activityOpen);
   const setActivityOpen = useUiStore((state) => state.setActivityOpen);
   const artifactsOpen = useUiStore((state) => state.workspace.artifactsOpen);
-  const artifactScope = useUiStore((state) => state.workspace.artifactView.scope);
   const openArtifacts = useUiStore((state) => state.openArtifacts);
   const closeArtifacts = useUiStore((state) => state.closeArtifacts);
   const setMobileTerminalFocus = useUiStore((state) => state.setMobileTerminalFocus);
@@ -118,6 +138,9 @@ export default function WorkspacePage() {
   const artifactsQuery = useArtifacts(projectId);
   const markActivityRead = useMarkActivityRead();
   useActivityEvents(projectId, true, preferencesQuery.data?.sounds === true);
+  const [terminalFocusRequest, setTerminalFocusRequest] = useState<{ terminalId: string; sequence: number } | null>(null);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const terminalFocusSequence = useRef(0);
 
   // Navigating to another project (or away) dismisses the temporary drawer.
   useEffect(() => {
@@ -139,6 +162,42 @@ export default function WorkspacePage() {
       ? null
       : `${projectId}|${deepLinkEventId ?? ''}|${deepLinkArtifact ?? ''}|${location.search}`;
   const processedDeepLink = useRef<string | null>(null);
+  const processedRailFocusIntent = useRef<string | null>(null);
+  const hasRailFocusIntent =
+    (location.state as { focusSelectedTerminal?: unknown } | null)?.focusSelectedTerminal === true;
+  useEffect(() => {
+    if (!hasRailFocusIntent || projectId === null) {
+      return;
+    }
+    if (detail.data === undefined && !detail.isError) {
+      return;
+    }
+    const intentKey = `${projectId}|${location.key}`;
+    if (processedRailFocusIntent.current === intentKey) {
+      return;
+    }
+    processedRailFocusIntent.current = intentKey;
+    const terminals = detail.data?.terminals ?? [];
+    const selectedId = detail.data?.project.selectedTerminalId;
+    const selectedTerminal = terminals.find((terminal) => terminal.id === selectedId) ?? terminals[0];
+    if (!isMobile && selectedTerminal !== undefined) {
+      terminalFocusSequence.current += 1;
+      setTerminalFocusRequest({
+        terminalId: selectedTerminal.id,
+        sequence: terminalFocusSequence.current,
+      });
+    }
+    navigate(location.pathname, { replace: true, state: null });
+  }, [
+    detail.data,
+    detail.isError,
+    hasRailFocusIntent,
+    isMobile,
+    location.key,
+    location.pathname,
+    navigate,
+    projectId,
+  ]);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -267,6 +326,8 @@ export default function WorkspacePage() {
   ]);
 
   const [terminalMenu, setTerminalMenu] = useState<TerminalMenuState | null>(null);
+  const [bulkTerminalAction, setBulkTerminalAction] = useState<BulkTerminalAction | null>(null);
+  const [bulkTerminalsRunning, setBulkTerminalsRunning] = useState(false);
   const [fontMenu, setFontMenu] = useState<FontMenuState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [rename, setRename] = useState<RenameState | null>(null);
@@ -313,7 +374,42 @@ export default function WorkspacePage() {
   const selected = terminals.find((terminal) => terminal.id === selectedId) ?? null;
   const working = terminals.filter((terminal) => terminal.activity === 'working').length;
 
-  const backLabel = isMobile && mobileTerminalFocus && selected !== null ? 'Project terminals' : 'All sessions';
+  async function executeBulkTerminalAction(): Promise<void> {
+    if (bulkTerminalAction === null || bulkTerminalsRunning) return;
+    const action = bulkTerminalAction;
+    const targets = action === 'stop'
+      ? terminals.filter((terminal) => terminal.process !== 'stopped')
+      : terminals;
+    const skipped = terminals.length - targets.length;
+    setBulkTerminalAction(null);
+    setBulkTerminalsRunning(true);
+    const results = await mapWithConcurrency(targets, 3, async (terminal) => {
+      try {
+        const variables = { projectId: project.id, terminalId: terminal.id };
+        if (action === 'stop') {
+          await stopTerminal.mutateAsync(variables);
+        } else {
+          await restartTerminal.mutateAsync(variables);
+        }
+        return { terminal, error: null as string | null };
+      } catch (error) {
+        return {
+          terminal,
+          error: error instanceof Error && error.message.length > 0 ? error.message : 'Request failed.',
+        };
+      }
+    });
+    const succeeded = results.filter((result) => result.error === null).length;
+    const failures = results.filter((result) => result.error !== null);
+    showToast(
+      `${action === 'stop' ? 'Stop all' : 'Restart all'} for ${project.name} finished: ` +
+        `${succeeded} succeeded, ${failures.length} failed, ${skipped} skipped.` +
+        (failures.length > 0
+          ? ` Failures: ${failures.map(({ terminal, error }) => `${terminal.name}: ${error}`).join('; ')}`
+          : ''),
+    );
+    setBulkTerminalsRunning(false);
+  }
 
   function handleBack(): void {
     if (artifactsOpen) {
@@ -329,6 +425,8 @@ export default function WorkspacePage() {
 
   function handleSelect(terminal: Terminal): void {
     closeArtifacts();
+    terminalFocusSequence.current += 1;
+    setTerminalFocusRequest({ terminalId: terminal.id, sequence: terminalFocusSequence.current });
     // Selecting enters terminal focus; the CSS gates it to ≤680px.
     setMobileTerminalFocus(true);
     if (terminal.id !== project.selectedTerminalId) {
@@ -340,6 +438,7 @@ export default function WorkspacePage() {
   }
 
   function handleActivitySelect(event: Activity): void {
+    setNotificationsOpen(false);
     if (event.kind === 'artifacts_available') {
       openArtifacts(event.terminalId ?? 'all');
       return;
@@ -358,11 +457,12 @@ export default function WorkspacePage() {
   }
 
   function handleHeaderArtifacts(): void {
-    if (artifactsOpen && artifactScope === 'all') {
+    setNotificationsOpen(false);
+    if (artifactsOpen) {
       closeArtifacts();
-      return;
+    } else {
+      openArtifacts('all');
     }
-    openArtifacts('all');
   }
 
   function handleOpenArtifactTerminal(terminalId: string): void {
@@ -500,11 +600,11 @@ export default function WorkspacePage() {
     <div className="layout">
       <header className="topbar">
         <div className="row grow">
-          <button type="button" className="icon ghost" aria-label={backLabel} title={backLabel} onClick={handleBack}>
-            <Icon name="back" />
+          <button type="button" className="icon ghost home-nav-button" aria-label="Home" title="Home" onClick={handleBack}>
+            <Icon name="home" />
           </button>
           <span className="desktop-only">
-            <Icon name="folder" />
+            <Icon name="terminal" className="workspace-terminal-icon" />
           </span>
           <span className="project-name">{project.name}</span>
         </div>
@@ -545,28 +645,51 @@ export default function WorkspacePage() {
               <Icon name="reset" />
             </button>
           ) : null}
-          <button
-            type="button"
-            className="ghost header-icon artifact-trigger"
-            title={`Artifacts · ${artifactCount}`}
-            aria-label={`Project artifacts, ${artifactCount} file${artifactCount === 1 ? '' : 's'}`}
-            aria-expanded={artifactsOpen}
-            onClick={handleHeaderArtifacts}
-          >
-            <Icon name="folder" />
-            {artifactCount > 0 ? <span className="header-count" aria-hidden="true">{headerCount(artifactCount)}</span> : null}
-          </button>
-          <button
-            type="button"
-            className="ghost header-icon activity-trigger"
-            title="Project activity"
-            aria-label={`Project activity, ${unread} unread`}
-            aria-expanded={activityOpen}
-            onClick={() => setActivityOpen(!activityOpen)}
-          >
-            <Icon name="bell" />
-            {unread > 0 ? <span className="header-count" aria-hidden="true">{headerCount(unread)}</span> : null}
-          </button>
+          <div className="artifacts-anchor">
+            <button
+              type="button"
+              className="ghost header-icon artifact-trigger"
+              title={`Artifacts · ${artifactCount}`}
+              aria-label={`Project artifacts, ${artifactCount} file${artifactCount === 1 ? '' : 's'}`}
+              aria-expanded={artifactsOpen}
+              aria-haspopup="dialog"
+              onClick={handleHeaderArtifacts}
+            >
+              <Icon name="folder" />
+              {artifactCount > 0 ? <span className="header-count" aria-hidden="true">{headerCount(artifactCount)}</span> : null}
+            </button>
+          </div>
+          <div className="notifications-anchor">
+            <button
+              type="button"
+              className="ghost header-icon activity-trigger"
+              title="Project activity"
+              aria-label={`Project activity, ${unread} unread`}
+              aria-expanded={notificationsOpen || activityOpen}
+              aria-haspopup="dialog"
+              onClick={() => {
+                if (activityOpen) setActivityOpen(false);
+                if (artifactsOpen) closeArtifacts();
+                setNotificationsOpen((open) => !open);
+              }}
+            >
+              <Icon name="bell" />
+              {unread > 0 ? <span className="header-count" aria-hidden="true">{headerCount(unread)}</span> : null}
+            </button>
+            {notificationsOpen ? (
+              <ActivityDrawer
+                projectId={project.id}
+                terminals={terminals}
+                mode="popover"
+                onClose={() => setNotificationsOpen(false)}
+                onOpenFullView={() => {
+                  setNotificationsOpen(false);
+                  setActivityOpen(true);
+                }}
+                onSelect={handleActivitySelect}
+              />
+            ) : null}
+          </div>
           <button
             type="button"
             className="icon ghost"
@@ -579,11 +702,43 @@ export default function WorkspacePage() {
         </div>
       </header>
       <main className={mobileTerminalFocus && selected !== null ? 'workspace mobile-terminal' : 'workspace'}>
+        {!isMobile ? <SessionsRail currentProjectId={project.id} /> : null}
         <aside className="sidebar">
-          <div className="sidebar-heading">
+          <div className="sidebar-heading sidebar-heading-with-actions">
             <span>TERMINALS</span>
-            <span>{terminals.length}</span>
+            <span className="sidebar-heading-actions">
+              <button
+                type="button"
+                className="sidebar-bulk-action sidebar-bulk-action-restart"
+                aria-label={`Restart all terminals in ${project.name}`}
+                title={`Restart all terminals in ${project.name}`}
+                disabled={terminals.length === 0 || bulkTerminalsRunning ||
+                  (project.host.kind === 'ssh' && project.host.connection !== 'connected')}
+                onClick={() => setBulkTerminalAction('restart')}
+              >
+                <Icon name="reset" />
+              </button>
+              <button
+                type="button"
+                className="sidebar-bulk-action sidebar-bulk-action-stop"
+                aria-label={`Stop all terminals in ${project.name}`}
+                title={`Stop all terminals in ${project.name}`}
+                disabled={terminals.length === 0 || bulkTerminalsRunning ||
+                  (project.host.kind === 'ssh' && project.host.connection !== 'connected')}
+                onClick={() => setBulkTerminalAction('stop')}
+              >
+                <Icon name="stop" />
+              </button>
+              <span
+                className="sidebar-terminal-count"
+                role="status"
+                aria-label={`${terminals.length} terminals`}
+              >
+                {terminals.length}
+              </span>
+            </span>
           </div>
+          {bulkTerminalsRunning ? <div className="sidebar-bulk-status" role="status">Applying action to {project.name} terminals…</div> : null}
           <button type="button" className="new-terminal primary" onClick={() => setNewTerminalOpen(true)}>
             <Icon name="plus" />
             New terminal
@@ -614,6 +769,7 @@ export default function WorkspacePage() {
           <TerminalPaneSection
             projectId={project.id}
             terminal={selected}
+            focusRequest={terminalFocusRequest}
             onExitMobileFocus={() => setMobileTerminalFocus(false)}
             onMenu={(anchorRect) => setTerminalMenu({ terminal: selected, anchorRect })}
             onFontMenu={(anchorRect) => setFontMenu({ anchorRect })}
@@ -770,6 +926,19 @@ export default function WorkspacePage() {
           }
           onConfirm={handleConfirm}
           onClose={() => setConfirm(null)}
+        />
+      ) : null}
+      {bulkTerminalAction !== null ? (
+        <ConfirmDialog
+          title={`${bulkTerminalAction === 'stop' ? 'Stop' : 'Restart'} all terminals in ${project.name}?`}
+          detail={
+            `This affects only ${terminals.length} terminal${terminals.length === 1 ? '' : 's'} in ${project.name}. ` +
+            'The action can interrupt work.' +
+            (bulkTerminalAction === 'stop' ? ' Already stopped terminals will be skipped.' : '')
+          }
+          confirmLabel={bulkTerminalAction === 'stop' ? 'Stop all' : 'Restart all'}
+          onConfirm={() => void executeBulkTerminalAction()}
+          onClose={() => setBulkTerminalAction(null)}
         />
       ) : null}
       {rename !== null ? (

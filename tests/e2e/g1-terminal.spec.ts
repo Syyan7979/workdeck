@@ -337,6 +337,17 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     await page.keyboard.press('Enter');
     await waitForBufferText(page, 'wd-g1-e2e-ok');
 
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: webOrigin });
+    await page.locator('.wd-term-host').dispatchEvent('mousedown');
+    const selectedText = await page.evaluate(() => {
+      const term = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm;
+      if (term === undefined) throw new Error('xterm is unavailable');
+      term.selectAll();
+      return term.getSelection();
+    });
+    await page.locator('.wd-term-host').dispatchEvent('mouseup');
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(selectedText);
+
     // ---- Resize: ResizeObserver → FitAddon → resize control frame, then
     // the shell still works at the new geometry.
     await page.setViewportSize({ width: 1000, height: 820 });
@@ -462,6 +473,8 @@ function waitForBufferText(page: Page, text: string): Promise<void> {
 
 /** Structural type of the dev-only window.__wdTerm hook (e2e assertions). */
 interface WdTestTerm {
+  selectAll(): void;
+  getSelection(): string;
   buffer: {
     active: {
       length: number;

@@ -468,6 +468,23 @@ describe('/terminal-stream', () => {
     await tracked.closeCode();
   }, 30_000);
 
+  it('publishes terminal.updated when attach observes the process running', async () => {
+    const terminalId = insertTerminal(`term-${randomUUID()}`);
+    const publishEvent = vi.spyOn(app.activityPublisher, 'publishEvent');
+    const tracked = await attachWith(await issueTicket(terminalId));
+
+    try {
+      await readyWriter(tracked);
+      expect(publishEvent).toHaveBeenCalledWith('terminal.updated', projectId, {
+        id: terminalId,
+        projectId,
+        process: 'running',
+      });
+    } finally {
+      publishEvent.mockRestore();
+    }
+  }, 30_000);
+
   it('never logs terminal input/output bytes (G6 secrets-in-logs audit)', async () => {
     const terminalId = insertTerminal(`term-${randomUUID()}`);
     const ticket = await issueTicket(terminalId);

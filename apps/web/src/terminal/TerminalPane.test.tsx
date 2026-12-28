@@ -23,6 +23,10 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     cleared = 0;
     disposed = false;
     focused = 0;
+    selection = '';
+    pasted: string[] = [];
+    keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+    textarea: HTMLTextAreaElement | null = null;
     options: Record<string, unknown>;
     addons: FakeFitAddon[] = [];
     private readonly dataHandlers = new Set<(data: string) => void>();
@@ -37,6 +41,22 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
       return { dispose: () => this.dataHandlers.delete(handler) };
     }
 
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
+      this.keyHandler = handler;
+    }
+
+    hasSelection() {
+      return this.selection.length > 0;
+    }
+
+    getSelection() {
+      return this.selection;
+    }
+
+    paste(text: string) {
+      this.pasted.push(text);
+    }
+
     write(data: string | Uint8Array) {
       this.written.push(data);
     }
@@ -45,7 +65,22 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
       this.cleared += 1;
     }
 
-    open() {}
+    open(host: HTMLElement) {
+      this.textarea = document.createElement('textarea');
+      this.textarea.className = 'xterm-helper-textarea';
+      this.textarea.addEventListener('keydown', (event) => {
+        if (this.keyHandler?.(event) === false) {
+          event.preventDefault();
+        }
+      });
+      this.textarea.addEventListener('paste', (event) => {
+        const text = (event as ClipboardEvent).clipboardData?.getData('text') ?? '';
+        if (text.length > 0) {
+          this.paste(text);
+        }
+      });
+      host.append(this.textarea);
+    }
 
     focus() {
       this.focused += 1;
@@ -68,6 +103,7 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
         handler(data);
       }
     }
+
   }
 
   class FakeFitAddon {
@@ -275,15 +311,28 @@ function currentTerm(): FakeTerminal {
   return term;
 }
 
+function dispatchTerminalKey(
+  term: FakeTerminal,
+  key: string,
+  modifiers: Partial<Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'metaKey'>> = {},
+): KeyboardEvent {
+  if (term.textarea === null) {
+    throw new Error('xterm textarea was not mounted');
+  }
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers });
+  term.textarea.dispatchEvent(event);
+  return event;
+}
+
 async function renderPane(
-  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process'] } = {},
+  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process']; focusRequest?: { terminalId: string; sequence: number } | null; terminalId?: string } = {},
 ): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    const { process = terminalFixture.process, ...props } = extra;
-    root?.render(<TerminalPane projectId="p1" terminal={{ ...terminalFixture, process }} {...props} />);
+    const { process = terminalFixture.process, terminalId = terminalFixture.id, ...props } = extra;
+    root?.render(<TerminalPane projectId="p1" terminal={{ ...terminalFixture, id: terminalId, process }} {...props} />);
   });
 }
 
@@ -314,7 +363,7 @@ beforeEach(() => {
   FakeWebSocketClass.instances.length = 0;
   FakeResizeObserverClass.instances.length = 0;
   fetchMock = vi.fn(async (url: string) => {
-    if (url === '/api/v1/projects/p1/terminals/t1/attach-ticket') {
+    if (/^\/api\/v1\/projects\/p1\/terminals\/t[12]\/attach-ticket$/.test(url)) {
       ticketCounter += 1;
       return new Response(
         JSON.stringify({
@@ -682,6 +731,135 @@ it('does not auto-focus or intercept desktop ready', async () => {
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
   expect(currentTerm().focused).toBe(0);
+});
+
+it('copies the exact selection and lets native paste events deliver clipboard text through xterm', async () => {
+  let systemClipboard = '';
+  const writeText = vi.fn(async (text: string) => {
+    systemClipboard = text;
+  });
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const term = currentTerm();
+  term.selection = '  exact selected terminal\r\ntext  ';
+  await act(async () => {
+    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(true);
+    await Promise.resolve();
+  });
+  expect(writeText).toHaveBeenCalledWith('  exact selected terminal\r\ntext  ');
+  expect(dispatchTerminalKey(term, 'v', { ctrlKey: true }).defaultPrevented).toBe(false);
+  const nativePaste = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(nativePaste, 'clipboardData', {
+    value: { getData: (type: string) => (type === 'text' ? systemClipboard : '') },
+  });
+  term.textarea?.dispatchEvent(nativePaste);
+  expect(term.pasted).toEqual(['  exact selected terminal\r\ntext  ']);
+
+  expect(dispatchTerminalKey(term, 'c', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
+  expect(dispatchTerminalKey(term, 'c', { metaKey: true }).defaultPrevented).toBe(true);
+  expect(dispatchTerminalKey(term, 'v', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+  expect(dispatchTerminalKey(term, 'v', { metaKey: true }).defaultPrevented).toBe(false);
+  term.selection = '';
+  expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(false);
+  term.emitData('\x03');
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x03'));
+});
+
+it('copies selected xterm text automatically when a drag selection is released', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  let frameCallback: FrameRequestCallback | null = null;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frameCallback = callback;
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const term = currentTerm();
+  await act(async () => {
+    term.textarea?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    const release = new MouseEvent('mouseup', { bubbles: true });
+    term.textarea?.addEventListener(
+      'mouseup',
+      (event) => {
+        term.selection = 'drag-selected text';
+        event.stopPropagation();
+      },
+      { once: true },
+    );
+    term.textarea?.dispatchEvent(release);
+    expect(writeText).not.toHaveBeenCalled();
+    frameCallback?.(0);
+    await Promise.resolve();
+  });
+  expect(writeText).toHaveBeenCalledWith('drag-selected text');
+});
+
+it('suppresses the native terminal context menu and reports clipboard write rejection', async () => {
+  const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const term = currentTerm();
+  const contextMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  term.textarea?.dispatchEvent(contextMenu);
+  expect(contextMenu.defaultPrevented).toBe(true);
+
+  term.selection = 'selected';
+  await act(async () => {
+    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(document.getElementById('toast')?.textContent).toBe('Clipboard access denied.');
+});
+
+it('focuses desktop xterm after ready only for an explicit selection request', async () => {
+  setMobileMatchMedia(false);
+  await renderPane({ focusRequest: { terminalId: 't1', sequence: 1 } });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  expect(currentTerm().focused).toBe(0);
+  await driveReady(ws);
+  expect(currentTerm().focused).toBe(1);
+});
+
+it('does not steal focus from a dialog/control opened while desktop attach is pending', async () => {
+  setMobileMatchMedia(false);
+  await renderPane({ focusRequest: { terminalId: 't1', sequence: 1 } });
+  const control = document.createElement('button');
+  document.body.append(control);
+  control.focus();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  expect(document.activeElement).toBe(control);
+  expect(currentTerm().focused).toBe(0);
+  control.remove();
+});
+
+it('keeps a first selection focus request for the newly selected terminal instead of the previously attached one', async () => {
+  setMobileMatchMedia(false);
+  await renderPane();
+  const initialSocket = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(initialSocket);
+  const previouslySelectedTerm = currentTerm();
+
+  await act(async () => {
+    root?.render(
+      <TerminalPane
+        projectId="p1"
+        terminal={{ ...terminalFixture, id: 't2' }}
+        focusRequest={{ terminalId: 't2', sequence: 1 }}
+      />,
+    );
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(previouslySelectedTerm.focused).toBe(0);
+  const newlySelectedSocket = FakeWebSocketClass.instances[1] as FakeWebSocket;
+  await driveReady(newlySelectedSocket);
+  expect(currentTerm().focused).toBe(1);
 });
 
 it('does not offer a reconnect CTA for non-stopped terminal errors', async () => {

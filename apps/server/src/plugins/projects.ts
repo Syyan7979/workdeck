@@ -161,22 +161,38 @@ export const projectsPlugin: FastifyPluginAsync<ProjectsPluginOptions> = async (
       hostRow.kind === 'local'
         ? toHostDTO(hostRow, 'connected')
         : toSshHostDTO(hostRow, await options.hostStatus.statusOf(hostRow, options.dataDir));
-    const state = await inspectGit(targetHostOf(hostRow), options.dataDir, row.rootPath);
-    const worktreeEnabled = state.available && state.isRepo && state.head !== null;
-    const git: GitInfo = {
-      available: state.available,
-      isRepo: state.isRepo,
-      currentBranch: state.currentBranch,
-      head: state.head,
-      worktreeEnabled,
-      ...(!state.available
-        ? { reason: 'Git is not installed on the target.' }
-        : !state.isRepo
-          ? { reason: 'The session directory is not a Git repository.' }
-          : state.head === null
-            ? { reason: 'The repository has no commit yet (unborn HEAD).' }
-            : {}),
-    };
+    if (hostRow.kind === 'ssh' && !hostRow.workdeckAccessEnabled) {
+      host.workdeckAccessEnabled = false;
+    }
+    const state =
+      hostRow.kind === 'ssh' && !hostRow.workdeckAccessEnabled
+        ? null
+        : await inspectGit(targetHostOf(hostRow), options.dataDir, row.rootPath);
+    const worktreeEnabled = state !== null && state.available && state.isRepo && state.head !== null;
+    const git: GitInfo =
+      state === null
+        ? {
+            available: false,
+            isRepo: false,
+            currentBranch: null,
+            head: null,
+            worktreeEnabled: false,
+            reason: 'Workdeck access to the host is disabled.',
+          }
+        : {
+            available: state.available,
+            isRepo: state.isRepo,
+            currentBranch: state.currentBranch,
+            head: state.head,
+            worktreeEnabled,
+            ...(!state.available
+              ? { reason: 'Git is not installed on the target.' }
+              : !state.isRepo
+                ? { reason: 'The session directory is not a Git repository.' }
+                : state.head === null
+                  ? { reason: 'The repository has no commit yet (unborn HEAD).' }
+                  : {}),
+          };
     return toProjectDTO(row, host, git, projectCountsOf(options, row.id));
   }
 

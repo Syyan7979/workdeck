@@ -2,14 +2,23 @@
  * Presentation mapping from REAL server observations to the reference's
  * status color semantics (design/reference/v1.1/frontend/app.js `S()`).
  *
- * Colors are only the original.css classes (green/blue/yellow/red/gray);
+ * Colors use the original.css semantic classes plus distinct status tints;
  * labels stay honest — `Unknown` is a distinct visible outcome, never a
  * fabricated "Running". The server's process/activity fields are the truth;
  * nothing here infers state from inactivity.
  */
 import type { Host, Terminal } from '@workdeck/shared';
 
-export type StatusColor = 'green' | 'blue' | 'yellow' | 'red' | 'gray';
+export type StatusColor =
+  | 'green'
+  | 'blue'
+  | 'yellow'
+  | 'red'
+  | 'gray'
+  | 'orange'
+  | 'cyan'
+  | 'teal'
+  | 'purple';
 
 export interface TerminalStatusView {
   color: StatusColor;
@@ -29,7 +38,7 @@ export function terminalStatus(terminal: Terminal): TerminalStatusView {
     return { color: 'yellow', label: 'Needs input' };
   }
   if (terminal.activity === 'permission_required') {
-    return { color: 'yellow', label: 'Permission required' };
+    return { color: 'orange', label: 'Permission required' };
   }
   if (terminal.activity === 'working') {
     return { color: 'green', label: 'Working' };
@@ -41,12 +50,12 @@ export function terminalStatus(terminal: Terminal): TerminalStatusView {
     return { color: 'gray', label: 'Stopped' };
   }
   if (terminal.process === 'starting') {
-    return { color: 'gray', label: 'Starting' };
+    return { color: 'cyan', label: 'Starting' };
   }
   if (terminal.process === 'running') {
-    return { color: 'gray', label: 'Running' };
+    return { color: 'teal', label: 'Running' };
   }
-  return { color: 'gray', label: 'Unknown' };
+  return { color: 'purple', label: 'Unknown' };
 }
 
 /** The reference's `short()`: /home/<user> collapses to `~`. */

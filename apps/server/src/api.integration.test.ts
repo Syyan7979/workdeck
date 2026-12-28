@@ -11,9 +11,16 @@
  * TERMINAL_NOT_FOUND, anonymous access → 401).
  */
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  createDatabase,
+  hosts as hostsTable,
+  projects as projectsTable,
+  terminals as terminalsTable,
+} from '@workdeck/database';
 import type { FastifyInstance } from 'fastify';
 import type { LightMyRequestResponse } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -874,6 +881,101 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     const body = response.json() as { project: Project; terminals: Terminal[] };
     expect(body.project.terminalCount).toBeGreaterThanOrEqual(2);
     expect(body.terminals.map((t) => t.name)).toContain('Main shell');
+  });
+
+  it('loads projects for a disabled SSH host without probing the target', async () => {
+    const fixtureDb = createDatabase(test.dbPath);
+    const now = new Date().toISOString();
+    const hostId = randomUUID();
+    const projectId = randomUUID();
+    fixtureDb.db.insert(hostsTable).values({
+      id: hostId,
+      kind: 'ssh',
+      label: 'Disabled fixture',
+      hostname: 'disabled.invalid',
+      port: 22,
+      username: 'workdeck',
+      authKind: 'key',
+      credentialRef: 'fixture-key',
+      trustedHostKeyRef: 'fixture-host-key',
+      workdeckAccessEnabled: false,
+      workdeckAccessGeneration: 1,
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    fixtureDb.db.insert(projectsTable).values({
+      id: projectId,
+      hostId,
+      name: 'Disabled host project',
+      rootPath: '/workspace/project',
+      tmuxNamespace: `workdeck-${projectId}`,
+      lifecycle: 'active',
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    const terminalId = randomUUID();
+    fixtureDb.db.insert(terminalsTable).values({
+      id: terminalId,
+      projectId,
+      name: 'Persisted shell',
+      directoryMode: 'root',
+      cwd: '/workspace/project',
+      worktreeId: null,
+      branch: null,
+      baseRef: null,
+      runtime: 'shell',
+      startupCommand: null,
+      tmuxSessionName: `${projectId}-terminal`,
+      fontPx: 14,
+      desiredState: 'stopped',
+      lifecycle: 'active',
+      createdAt: now,
+      updatedAt: now,
+      exitedAt: null,
+    }).run();
+    fixtureDb.sqlite.close();
+
+    const expectAvailableMetadata = (project: Project): void => {
+      expect(project.host).toMatchObject({
+        connection: 'disconnected',
+        workdeckAccessEnabled: false,
+      });
+      expect(project.git).toMatchObject({
+        available: false,
+        isRepo: false,
+        currentBranch: null,
+        head: null,
+        worktreeEnabled: false,
+      });
+      expect(project.git.reason).toBeTypeOf('string');
+    };
+    const headers = { cookie: session.jar.header() };
+    const detail = await test.app.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}`,
+      headers,
+    });
+    expect(detail.statusCode).toBe(200);
+    const detailBody = detail.json() as { project: Project; terminals: Terminal[] };
+    expectAvailableMetadata(detailBody.project);
+    expect(detailBody.terminals).toMatchObject([{ id: terminalId, name: 'Persisted shell' }]);
+    expect(detailBody.project.terminalCount).toBe(1);
+
+    const listing = await test.app.inject({ method: 'GET', url: '/api/v1/projects', headers });
+    expect(listing.statusCode).toBe(200);
+    const listedProject = (listing.json() as Project[]).find((project) => project.id === projectId);
+    expect(listedProject).toBeDefined();
+    expectAvailableMetadata(listedProject!);
+
+    const opened = await test.app.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/open`,
+      headers: authHeaders(session),
+    });
+    expect(opened.statusCode).toBe(200);
+    const openedBody = opened.json() as { project: Project; terminals: Terminal[] };
+    expectAvailableMetadata(openedBody.project);
+    expect(openedBody.terminals).toMatchObject([{ id: terminalId, name: 'Persisted shell' }]);
   });
 
   it('rejects directory mode auto without a valid plan', async () => {

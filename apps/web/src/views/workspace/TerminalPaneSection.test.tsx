@@ -2,7 +2,7 @@
  * TerminalPaneSection mobile helper-key tests (G5): the reference key set,
  * byte sequences, armed Ctrl/Alt + physical keyboard modifier combinations
  * (including combined CSI modifier 7), mousedown blur prevention/refocus,
- * honest Paste clipboard fallback, and non-interference with physical keys.
+ * absence of clipboard helper UI, and non-interference with physical keys.
  * TerminalPane is a test-local stub exposing send/focus spies.
  */
 import { act } from 'react';
@@ -138,12 +138,6 @@ function toastText(): string {
   return document.getElementById('toast')?.textContent ?? '';
 }
 
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
-
 beforeEach(() => {
   pane.send.mockReset();
   pane.focus.mockReset();
@@ -151,13 +145,6 @@ beforeEach(() => {
   pane.unmounts = 0;
   pane.props.length = 0;
   document.getElementById('toast')?.remove();
-  Object.defineProperty(navigator, 'clipboard', {
-    configurable: true,
-    value: {
-      readText: async () => 'pasted-text',
-      writeText: async () => undefined,
-    },
-  });
 });
 
 afterEach(async () => {
@@ -186,8 +173,8 @@ describe('mobile helper keys', () => {
       '↓',
       '←',
       '→',
-      'Paste',
     ]);
+    expect(container?.querySelector('.kbd-bar')?.textContent).not.toContain('Paste');
     const ctrl = helper('Ctrl');
     const alt = helper('Alt');
     expect(ctrl.getAttribute('aria-pressed')).toBe('false');
@@ -313,32 +300,6 @@ describe('mobile helper keys', () => {
     expect(pane.send.mock.calls.at(-1)?.[0]).toBe('\x1b[A');
   });
 
-  it('pastes clipboard text through the terminal send path and focuses the input', async () => {
-    renderSection();
-    clickKey('Paste');
-    await settle();
-    expect(pane.send).toHaveBeenCalledWith('pasted-text');
-    expect(pane.focus).toHaveBeenCalled();
-  });
-
-  it('falls back honestly when clipboard readText is denied or unavailable', async () => {
-    renderSection();
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { readText: async () => Promise.reject(new Error('denied')) },
-    });
-    clickKey('Paste');
-    await settle();
-    expect(pane.send).not.toHaveBeenCalled();
-    expect(toastText()).toBe("Use your keyboard's paste action.");
-    expect(pane.focus).toHaveBeenCalled();
-
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
-    clickKey('Paste');
-    await settle();
-    expect(pane.send).not.toHaveBeenCalled();
-    expect(toastText()).toBe("Use your keyboard's paste action.");
-  });
 });
 
 describe('terminal restart affordance wiring', () => {

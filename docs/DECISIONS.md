@@ -77,3 +77,12 @@ G6 implementation choices for the deploy/reliability gate, appended per the poli
 - **Bounded graceful shutdown.** SIGTERM/SIGINT run `registerGracefulShutdown(app)`, draining connections/SSE/WS within `WORKDECK_SHUTDOWN_TIMEOUT_MS` (default `10000`, capped `60000`, invalid values fall back to the default; keep it below the unit's `TimeoutStopSec`). Clean drain exits 0; a failure or a hang past the bound exits 1 — truthful status, never a hung stop — so systemd restarts and host reboots report honestly.
 - **Online SQLite backup/restore.** Backups use better-sqlite3's online `.backup()` (consistent snapshot without stopping the service) plus a SHA-256 checksum sidecar, exposed as `pnpm backup`/`pnpm restore` from the workspace root and the scripts package. Restore re-runs migrations, verifies integrity, removes stale WAL/SHM files, and atomically replaces the database file.
 - **Native systemd + tailnet HTTPS front (per D3).** Hardened non-root systemd system/user units with a backup timer, a Caddy tailnet reverse-proxy sample (Tailscale Serve also documented), and DEPLOYMENT.md/RECOVERY.md runbooks covering the exact `WORKDECK_TRUST_PROXY`/`WORKDECK_COOKIE_SECURE`/`WORKDECK_SHUTDOWN_TIMEOUT_MS` values that prevent SSE 403s and non-Secure cookies. Compose packaging remains unnecessary for the native-first target.
+
+## D7 — Explicit SSH host disconnect (2026-12-25)
+
+An explicit Workdeck host Disconnect closes active Workdeck SSH terminal attachments
+and blocks future host-backed work and probes until the user explicitly Connects.
+It does not kill remote tmux sessions. Successful reconnect finalization re-enables
+host access; generation changes invalidate stale attach tickets. The API contract is
+recorded in `docs/API-CONTRACTS.md`. Implementation and verification evidence are in
+`docs/WORKLOG.md` under 2026-12-25.

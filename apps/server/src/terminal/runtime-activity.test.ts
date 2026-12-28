@@ -29,8 +29,18 @@ describe('runtime activity bridge', () => {
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
     const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash');
     expect(launch?.command).toContain('claude --settings');
+    expect(launch?.command).toContain('--plugin-dir');
+    expect(launch?.command).toContain('--append-system-prompt-file');
     expect(launch?.command).toContain(launch?.generation);
     expect(fs.statSync(launch!.spool).mode & 0o777).toBe(0o700);
+    const generationRoot = path.dirname(launch!.spool);
+    const claudeSkill = path.join(generationRoot, 'plugin', 'skills', 'workdeck-artifact', 'SKILL.md');
+    const claudeInstructions = path.join(generationRoot, 'artifact-instructions.md');
+    expect(fs.readFileSync(claudeSkill, 'utf8')).toContain('intentional final deliverable files or ZIPs');
+    expect(fs.readFileSync(claudeSkill, 'utf8')).toContain('workdeck artifact add <path...>');
+    expect(fs.readFileSync(claudeInstructions, 'utf8')).toContain('invoke the Workdeck artifact skill');
+    expect(fs.existsSync(path.join(dataDir, '.claude'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'CLAUDE.md'))).toBe(false);
     bridge.started(host, 'project-1', terminal, launch!);
     expect(service.registerInstance).toHaveBeenCalledWith({
       projectId: 'project-1', terminalId: 'terminal-1', runtime: 'claude', generation: launch?.generation,
@@ -50,7 +60,6 @@ describe('runtime activity bridge', () => {
     await bridge.pollOnce(); // polling continues without a browser/PTY connection
     expect(ingested).toEqual([event]);
     expect(fs.existsSync(eventFile)).toBe(false);
-    const generationRoot = path.dirname(launch!.spool);
     await bridge.dispose();
     expect(fs.existsSync(generationRoot)).toBe(false);
     expect(service.revokeInstance).toHaveBeenCalledWith({
@@ -71,12 +80,23 @@ describe('runtime activity bridge', () => {
     bridge.setService(service);
     const terminal = { id: 'terminal-2', cwd: dataDir, runtime: 'opencode' as const };
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
-    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash');
+    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash', '/private/bin/workdeck');
     expect(launch?.command).toContain('OPENCODE_CONFIG_DIR=');
     const config = JSON.parse(fs.readFileSync(path.join(path.dirname(launch!.spool), 'config', 'opencode.json'), 'utf8')) as {
-      plugins: string[];
+      plugin: string[];
+      instructions: string[];
+      skills: { paths: string[] };
     };
-    expect(config.plugins).toEqual([path.join(path.dirname(launch!.spool), 'plugin.js')]);
+    const generationRoot = path.dirname(launch!.spool);
+    expect(config.plugin).toEqual([path.join(generationRoot, 'plugin.js')]);
+    expect(config.instructions).toEqual([path.join(generationRoot, 'artifact-instructions.md')]);
+    expect(config.skills.paths).toEqual([path.join(generationRoot, 'config', 'skills')]);
+    const skillPath = path.join(generationRoot, 'config', 'skills', 'workdeck-artifact', 'SKILL.md');
+    expect(fs.readFileSync(skillPath, 'utf8')).toContain('intentional final deliverable files or ZIPs');
+    expect(fs.readFileSync(skillPath, 'utf8')).toContain('/private/bin/workdeck artifact add <path...>');
+    expect(fs.readFileSync(config.instructions[0]!, 'utf8')).toContain('/private/bin/workdeck artifact add <path...>');
+    expect(fs.existsSync(path.join(dataDir, 'opencode.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'AGENTS.md'))).toBe(false);
     bridge.started(host, 'project-1', terminal, launch!);
     const malformed = path.join(launch!.spool, '5a2a44b8-a678-4a30-b531-fb84174ab619.json');
     fs.writeFileSync(malformed, '{not-json');

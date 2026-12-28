@@ -26,6 +26,7 @@ import {
 } from '../../api/client';
 import Icon from '../../components/Icon';
 import ModalShell from '../../components/ModalShell';
+import SecretInput from '../../components/SecretInput';
 import { showToast } from '../../components/toast';
 
 export interface HostReconnectDialogProps {
@@ -566,6 +567,10 @@ export default function HostReconnectDialog({
         return;
       }
       secretValue = secret;
+      const input = document.getElementById('wd-reconnect-secret');
+      if (input instanceof HTMLInputElement) {
+        input.value = '';
+      }
       setSecret('');
     }
 
@@ -656,7 +661,11 @@ export default function HostReconnectDialog({
           <button type="button" className="ghost" onClick={handleClose}>
             Cancel
           </button>
-          {activeChallenge === null ? (
+          {secretChallenge && !busy ? (
+            <button type="submit" form="wd-reconnect-challenge-form" className="primary" disabled={busy}>
+              Submit
+            </button>
+          ) : activeChallenge === null ? (
             formOpen ? (
               <button
                 type="button"
@@ -818,7 +827,7 @@ export default function HostReconnectDialog({
           </div>
         </div>
       ) : null}
-      {activeChallenge !== null ? (
+      {activeChallenge !== null && !busy ? (
         <div className="field" role="group" aria-label="SSH verification challenge">
           <div className="label">{challengeHeading(activeChallenge.kind)}</div>
           {activeChallenge.kind === 'host_key_changed' ? (
@@ -837,20 +846,25 @@ export default function HostReconnectDialog({
             <div className="hint">{activeChallenge.prompt}</div>
           ) : null}
           {secretChallenge ? (
-            <>
+            <form
+              id="wd-reconnect-challenge-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                respondChallenge(true);
+              }}
+            >
               <label htmlFor="wd-reconnect-secret">
                 {activeChallenge.kind === 'password' ? 'SSH password' : 'Key passphrase'}
               </label>
-              <input
+              <SecretInput
+                key={activeChallenge.challengeId}
                 id="wd-reconnect-secret"
-                type="password"
-                autoComplete="new-password"
-                aria-label="SSH secret"
+                label={activeChallenge.kind === 'password' ? 'SSH password' : 'Key passphrase'}
                 value={secret}
                 disabled={busy}
-                onChange={(event) => setSecret(event.target.value)}
+                onChange={setSecret}
               />
-            </>
+            </form>
           ) : null}
           {hostKeyChallenge ? (
             <div className="row">
@@ -871,18 +885,7 @@ export default function HostReconnectDialog({
                 Reject
               </button>
             </div>
-          ) : (
-            <div className="row">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy}
-                onClick={() => respondChallenge(true)}
-              >
-                Submit securely
-              </button>
-            </div>
-          )}
+          ) : null}
         </div>
       ) : null}
     </ModalShell>

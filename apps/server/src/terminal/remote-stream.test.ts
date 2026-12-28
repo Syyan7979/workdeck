@@ -216,6 +216,16 @@ describe('real SSH terminal stream', () => {
     try {
       launch = await bridge.prepare(host, projectId, terminal, '/bin/bash');
       expect(launch).not.toBeNull();
+      expect(launch!.command).toContain('--plugin-dir');
+      expect(launch!.command).toContain('--append-system-prompt-file');
+      const remoteSkill = await runTarget(host, [
+        'cat', '--', `${path.posix.dirname(launch!.spool)}/plugin/skills/workdeck-artifact/SKILL.md`,
+      ], { dataDir: harness.dataDir });
+      expect(remoteSkill.stdout).toContain('workdeck artifact add <path...>');
+      const remoteInstructions = await runTarget(host, [
+        'cat', '--', `${path.posix.dirname(launch!.spool)}/artifact-instructions.md`,
+      ], { dataDir: harness.dataDir });
+      expect(remoteInstructions.stdout).toContain('intentional final deliverable files or ZIPs');
       bridge.started(host, projectId, terminal, launch!);
       const event = {
         schemaVersion: 1 as const,
@@ -238,6 +248,21 @@ describe('real SSH terminal stream', () => {
       const stored = database.sqlite.prepare('SELECT kind FROM activity WHERE terminal_id = ?')
         .all(terminal.id) as Array<{ kind: string }>;
       expect(stored).toEqual([{ kind: 'needs_input' }]);
+      const opencodeTerminal = { id: `${activityTerminalId}-opencode`, cwd, runtime: 'opencode' as const };
+      const opencodeLaunch = await bridge.prepare(host, projectId, opencodeTerminal, '/bin/bash');
+      expect(opencodeLaunch?.command).toContain('OPENCODE_CONFIG_DIR=');
+      const remoteConfig = await runTarget(host, [
+        'cat', '--', `${path.posix.dirname(opencodeLaunch!.spool)}/config/opencode.json`,
+      ], { dataDir: harness.dataDir });
+      const config = JSON.parse(remoteConfig.stdout) as { plugin: string[]; instructions: string[]; skills: { paths: string[] } };
+      expect(config.plugin).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/plugin.js`]);
+      expect(config.instructions).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/artifact-instructions.md`]);
+      expect(config.skills.paths).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/config/skills`]);
+      const remoteOpenCodeSkill = await runTarget(host, [
+        'cat', '--', `${path.posix.dirname(opencodeLaunch!.spool)}/config/skills/workdeck-artifact/SKILL.md`,
+      ], { dataDir: harness.dataDir });
+      expect(remoteOpenCodeSkill.stdout).toContain('workdeck artifact add <path...>');
+      await bridge.discard(host, opencodeLaunch!.spool);
       const remains = await runTarget(host, ['test', '-e', `${launch!.spool}/${event.eventId}.json`], {
         dataDir: harness.dataDir,
       });

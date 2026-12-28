@@ -101,6 +101,8 @@ named as limitations in docs/WORKLOG.md.
 - `7c74488` — login CSRF dead-end from transient session probe failures.
 - `6d8b451`/`eda4a6d` — explicit SSH host reconnect backend and web flow.
 - `0543e71`/`b970313` — SSH target re-setup: persisted `PATCH /api/v1/hosts/:id` and reconnect dialog edit flow with explicit re-trust.
+- `95ea45a54f041bbc7e54603c4685dcb304edec3a` — host-level SSH Disconnect: explicit disconnect closes Workdeck SSH terminal attachments and blocks host-backed operations/probes until explicit Connect, preserving remote tmux; successful reconnect finalization restores access and access-generation changes invalidate stale attach tickets. API contract is in `docs/API-CONTRACTS.md`. Focused and combined verification, plus the `pnpm db:generate` failure/manual migration note, are recorded in `docs/WORKLOG.md`.
+- Follow-up project-load regression fix: with SSH host access disabled, project list/detail/open return DB-backed project and terminal data with Git unavailable, without Git inspection or SSH probes; target operations remain blocked. Verification and limitations are recorded in `docs/WORKLOG.md`.
 
 These are runtime fixes/features on top of the G6 code-ready baseline. G6 remains
 **CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** (not COMPLETE), and all paused

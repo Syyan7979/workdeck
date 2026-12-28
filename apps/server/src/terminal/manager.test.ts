@@ -196,13 +196,15 @@ describe('TmuxManager', () => {
 
   it('revokes an exited Claude generation while tmux shell survives, then restarts with a fresh generation', async () => {
     const terminalId = `term-${randomUUID()}`;
-    const fakeBin = path.join(dataDir, 'fake-bin');
+    const fakeBin = path.join(dataDir, '.opencode', 'bin');
     const argFile = path.join(dataDir, 'claude-args');
-    fs.mkdirSync(fakeBin);
+    fs.mkdirSync(fakeBin, { recursive: true });
     const claude = path.join(fakeBin, 'claude');
     fs.writeFileSync(claude, '#!/bin/sh\nprintf "%s\\n" "$@" > "$WORKDECK_TEST_ARGS"\nexit 7\n', { mode: 0o700 });
     const previousPath = process.env['PATH'];
+    const previousHome = process.env['HOME'];
     const previousArgs = process.env['WORKDECK_TEST_ARGS'];
+    process.env['HOME'] = dataDir;
     process.env['PATH'] = `${fakeBin}:${previousPath ?? ''}`;
     process.env['WORKDECK_TEST_ARGS'] = argFile;
     const registered: Array<{ generation: string; terminalId: string }> = [];
@@ -252,6 +254,8 @@ describe('TmuxManager', () => {
     } finally {
       if (previousPath === undefined) delete process.env['PATH'];
       else process.env['PATH'] = previousPath;
+      if (previousHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = previousHome;
       if (previousArgs === undefined) delete process.env['WORKDECK_TEST_ARGS'];
       else process.env['WORKDECK_TEST_ARGS'] = previousArgs;
     }

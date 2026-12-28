@@ -2,15 +2,13 @@
  * Right-hand terminal pane chrome (reference `workspace()`): mobile-only
  * list button, terminal name, short cwd and the ⋮ terminal options menu
  * trigger in the header; the G1 TerminalPane for the selected terminal; the
- * mobile `.kbd-bar` (Esc/Tab/Ctrl/Alt/arrows/Paste) wired through the
+ * mobile `.kbd-bar` (Esc/Tab/Ctrl/Alt/arrows) wired through the
  * pane's imperative send path; and the terminal-only footer (branch,
  * UTF-8, xterm, font-size selector).
  *
  * G5 mobile input: Ctrl/Alt helper toggles arm the next helper key and
  * combine with physical Ctrl/Alt state (tracked read-only from key events);
- * helper taps prevent mouse focus loss and refocus xterm's textarea; Paste
- * uses the Clipboard API with an honest native-paste fallback when it is
- * unavailable or denied.
+ * helper taps prevent mouse focus loss and refocus xterm's textarea.
  */
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import type { Terminal } from '@workdeck/shared';
@@ -23,6 +21,8 @@ import type { CardAnchorRect } from './TerminalCard';
 export interface TerminalPaneSectionProps {
   projectId: string;
   terminal: Terminal;
+  /** Incremented only for explicit terminal selection. */
+  focusRequest?: { terminalId: string; sequence: number } | null | undefined;
   /** Mobile: the list button leaves terminal focus for the card list. */
   onExitMobileFocus: () => void;
   onMenu: (anchorRect: CardAnchorRect) => void;
@@ -37,7 +37,7 @@ export interface TerminalPaneSectionProps {
 }
 
 /** Reference key set, in the reference's order. */
-const KBD_KEYS = ['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→', 'Paste'] as const;
+const KBD_KEYS = ['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→'] as const;
 type KbdKey = (typeof KBD_KEYS)[number];
 
 const ARROW_LETTERS: Record<'↑' | '↓' | '←' | '→', string> = {
@@ -57,6 +57,7 @@ const NO_MODIFIERS: ModifierState = { ctrl: false, alt: false };
 export default function TerminalPaneSection({
   projectId,
   terminal,
+  focusRequest = null,
   onExitMobileFocus,
   onMenu,
   onFontMenu,
@@ -129,29 +130,6 @@ export default function TerminalPaneSection({
     }
 
     const handle = inputHandle.current;
-    if (key === 'Paste') {
-      consumeArmed();
-      const clipboard = navigator.clipboard;
-      if (clipboard !== undefined && clipboard !== null && typeof clipboard.readText === 'function') {
-        clipboard
-          .readText()
-          .then((text) => {
-            if (text.length > 0) {
-              inputHandle.current?.send(text);
-            }
-            focusTerminal();
-          })
-          .catch(() => {
-            showToast("Use your keyboard's paste action.");
-            focusTerminal();
-          });
-      } else {
-        showToast("Use your keyboard's paste action.");
-        focusTerminal();
-      }
-      return;
-    }
-
     if (handle === null) {
       consumeArmed();
       return;
@@ -214,6 +192,7 @@ export default function TerminalPaneSection({
         key={reconnectEpoch ?? 0}
         projectId={projectId}
         terminal={terminal}
+        focusRequest={focusRequest}
         inputHandle={inputHandle}
         onRestartTerminal={onRestartTerminal}
         hostConnected={hostConnected}

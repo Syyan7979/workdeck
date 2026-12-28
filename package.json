@@ -11,7 +11,7 @@
     "lint": "eslint .",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --if-present test",
-    "dev:server": "pnpm --filter @workdeck/shared build && pnpm --filter @workdeck/server dev",
+    "dev:server": "pnpm --filter @workdeck/shared build && pnpm --filter @workdeck/database build && pnpm --filter @workdeck/server dev",
     "dev:web": "pnpm --filter @workdeck/web dev",
     "test:e2e": "playwright test --config tests/e2e/playwright.config.ts",
     "db:generate": "pnpm --filter @workdeck/database generate",

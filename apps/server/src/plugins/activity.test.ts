@@ -115,7 +115,9 @@ describe('activity API and normalized ingestion', () => {
     const unread = await app.inject({ method: 'GET', url: `/api/v1/projects/${projectId}/activity?unread=true`, headers });
     expect(unread.json().items.map((item: { title: string }) => item.title)).toEqual(['c']);
     const readItems = await app.inject({ method: 'GET', url: `/api/v1/projects/${projectId}/activity?unread=false`, headers });
-    expect(readItems.json().items.map((item: { title: string }) => item.title)).toEqual(['a']);
+    expect(readItems.json().items.map((item: { title: string }) => item.title)).toEqual(['c', 'a']);
+    const allItems = await app.inject({ method: 'GET', url: `/api/v1/projects/${projectId}/activity`, headers });
+    expect(allItems.json().items.map((item: { title: string }) => item.title)).toEqual(['c', 'a']);
     const unreadItem = unread.json().items[0] as { id: string };
     const markRead = await app.inject({
       method: 'PATCH', url: `/api/v1/projects/${projectId}/activity/${unreadItem.id}`,

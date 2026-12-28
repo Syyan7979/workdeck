@@ -309,6 +309,8 @@ describe('G3 host connections against a real sshd', () => {
         auth_kind: string;
         credential_ref: string | null;
         trusted_host_key_ref: string;
+        workdeck_access_enabled: number;
+        workdeck_access_generation: number;
       };
       database.sqlite.close();
       expect(row.id).toBe(sshHostId);
@@ -318,6 +320,8 @@ describe('G3 host connections against a real sshd', () => {
       expect(row.auth_kind).toBe('key');
       expect(row.credential_ref).toBeNull();
       expect(row.trusted_host_key_ref).toBe(hostFingerprint);
+      expect(row.workdeck_access_enabled).toBe(1);
+      expect(row.workdeck_access_generation).toBe(0);
     });
 
     it('treats answered challenges as one-use', async () => {

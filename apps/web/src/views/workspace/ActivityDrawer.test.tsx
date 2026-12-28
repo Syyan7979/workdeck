@@ -14,6 +14,7 @@ import ActivityDrawer from './ActivityDrawer';
 
 const api = vi.hoisted(() => {
   const calls: Array<{ name: string; vars: unknown }> = [];
+  const queryFilters: boolean[] = [];
   const state: {
     activities: Activity[];
   } = { activities: [] };
@@ -23,19 +24,22 @@ const api = vi.hoisted(() => {
     },
     isPending: false,
   });
-  return { calls, state, mutation };
+  return { calls, queryFilters, state, mutation };
 });
 
 vi.mock('../../api/hooks', () => ({
-  useActivity: (_projectId: string, unread: boolean) => ({
-    data: {
-      items: api.state.activities.filter((item) => !unread || item.readAt === null),
-      unreadCount: api.state.activities.filter((item) => item.readAt === null).length,
-      nextCursor: null,
-    },
-    isPending: false,
-    isError: false,
-  }),
+  useActivity: (_projectId: string, unread: boolean) => {
+    api.queryFilters.push(unread);
+    return {
+      data: {
+        items: api.state.activities.filter((item) => !unread || item.readAt === null),
+        unreadCount: api.state.activities.filter((item) => item.readAt === null).length,
+        nextCursor: null,
+      },
+      isPending: false,
+      isError: false,
+    };
+  },
   useMarkActivityRead: () => api.mutation('markActivityRead'),
   useMarkAllActivityRead: () => api.mutation('markAllActivityRead'),
 }));
@@ -91,7 +95,7 @@ let root: Root | null = null;
 let onSelect: Mock;
 let onClose: Mock;
 
-function renderDrawer(): void {
+function renderDrawer(mode: 'drawer' | 'popover' = 'drawer'): void {
   onSelect = vi.fn();
   onClose = vi.fn();
   container = document.createElement('div');
@@ -102,10 +106,17 @@ function renderDrawer(): void {
       <ActivityDrawer
         projectId="p1"
         terminals={[makeTerminal(), makeTerminal({ id: 't2', name: 'Props' })]}
+        mode={mode}
         onClose={() => onClose()}
         onSelect={(activity) => onSelect(activity)}
       />,
     );
+  });
+}
+
+function pointerDown(target: EventTarget): void {
+  act(() => {
+    target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
   });
 }
 
@@ -120,6 +131,7 @@ function click(element: Element | null | undefined): void {
 
 beforeEach(() => {
   api.calls.length = 0;
+  api.queryFilters.length = 0;
   api.state.activities = [];
 });
 
@@ -136,6 +148,37 @@ afterEach(async () => {
 });
 
 describe('ActivityDrawer artifact routing', () => {
+  it.each(['popover', 'drawer'] as const)('dismisses the %s only on outside pointer down', (mode) => {
+    renderDrawer(mode);
+    pointerDown(container!.querySelector('.activity-panel')!);
+    expect(onClose).not.toHaveBeenCalled();
+    pointerDown(document.body);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches between all and unread query filters', () => {
+    api.state.activities = [artifactActivity, { ...runtimeActivity, readAt: '2026-12-19T07:01:00.000Z' }];
+    renderDrawer();
+    expect(container?.querySelectorAll('.activity-event')).toHaveLength(2);
+    click(container?.querySelectorAll('[role="tab"]')[1]);
+    expect(api.queryFilters.at(-1)).toBe(true);
+    expect(container?.querySelectorAll('.activity-event')).toHaveLength(1);
+    click(container?.querySelectorAll('[role="tab"]')[0]);
+    expect(api.queryFilters.at(-1)).toBe(false);
+    expect(container?.querySelectorAll('.activity-event')).toHaveLength(2);
+  });
+
+  it('keeps long artifact details intact and marks them for wrapping inside the card', () => {
+    const detail = `Artifact: ${'very-long-filename-without-spaces-'.repeat(12)}.json`;
+    api.state.activities = [{ ...artifactActivity, title: detail, detail }];
+    renderDrawer();
+    const event = container?.querySelector<HTMLButtonElement>('.activity-event');
+    expect(event?.textContent).toContain(detail);
+    expect(event?.getAttribute('aria-label')).toContain(detail);
+    expect(event?.querySelector('h3')?.classList.contains('activity-event-text')).toBe(true);
+    expect(event?.querySelector('p')?.classList.contains('activity-event-text')).toBe(true);
+  });
+
   it('marks artifact activity read and delivers the event without treating it as a shell target', () => {
     api.state.activities = [artifactActivity];
     renderDrawer();

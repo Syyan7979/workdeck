@@ -279,7 +279,13 @@ async function handleConnection(
         );
       }
       // Keep observation ordering within the same stop/attach critical section.
-      noteProcessState(record.terminalId, 'running');
+      if (noteProcessState(record.terminalId, 'running')) {
+        request.server.activityPublisher.publishEvent('terminal.updated', record.projectId, {
+          id: record.terminalId,
+          projectId: record.projectId,
+          process: 'running',
+        });
+      }
     });
   } catch (error) {
     if (isAppError(error)) {

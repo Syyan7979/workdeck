@@ -333,6 +333,14 @@ describe('TmuxManager artifact context injection (real tmux)', () => {
     const fileName = 'HANDOFF é space.md';
     const filePath = path.join(workingDir, fileName);
     fs.writeFileSync(filePath, '# Handoff\n\nUnicode ✓\n');
+    const childEnv = { PATH: '/usr/bin:/bin' };
+    const childResult = await execFileAsync(
+      process.execPath,
+      [path.join(genDir, 'bin', 'workdeck'), 'artifact', 'add', `./${fileName}`],
+      { cwd: workingDir, env: childEnv, timeout: 15_000 },
+    );
+    expect(childResult.stdout).toContain(`registered: ${fileName}`);
+    expect(childResult.stdout).not.toContain(context.token);
     const resultPath = path.join(fixture.root, `cli-result-${randomUUID()}.txt`);
     await sendShellCommand(
       fixture.projectId,
@@ -370,7 +378,7 @@ describe('TmuxManager artifact context injection (real tmux)', () => {
     const artifactEvents = (activityResponse.json() as {
       items: Array<{ kind: string; terminalId: string | null; title: string }>;
     }).items.filter((entry) => entry.kind === 'artifacts_available');
-    expect(artifactEvents).toHaveLength(1);
+    expect(artifactEvents).toHaveLength(2);
     expect(artifactEvents[0]?.terminalId).toBe(fixture.terminalId);
     expect(artifactEvents[0]?.title).toBe('Artifacts available');
   }, 30_000);
@@ -482,67 +490,78 @@ describe('TmuxManager artifact context injection (real tmux)', () => {
     cleanups.push(async () => {
       await manager.dispose();
     });
-    const fakeBin = path.join(fixture.rootBase, 'fake-runtime-bin');
-    fs.mkdirSync(fakeBin);
-    const previousPath = process.env['PATH'];
-    for (const runtime of ['claude', 'opencode'] as const) {
-      const scriptPath = path.join(fakeBin, runtime);
-      const marker = path.join(fixture.root, `${runtime}-marker-${randomUUID()}.txt`);
-      fs.writeFileSync(
-        scriptPath,
-        `#!/bin/sh\nprintf 'CTX:%s\\nBIN:%s\\n' "$WORKDECK_ARTIFACT_CONTEXT" "$(command -v workdeck)" > ${sq(marker)}\nexit 0\n`,
-        { mode: 0o755 },
-      );
-      process.env['PATH'] = `${fakeBin}:${previousPath ?? ''}`;
-      const terminalId = insertRuntimeTerminal(fixture.test, fixture.projectId, fixture.root, runtime, null);
-      await manager.ensureSession(
-        { id: fixture.projectId },
-        { id: terminalId, cwd: fixture.root, runtime },
-        80,
-        24,
-      );
-      await waitForFile(marker);
-      const terminalBase = terminalContextBase(fixture.test.dataDir, fixture.projectId, terminalId);
-      expect(fs.readdirSync(terminalBase)).toHaveLength(1);
-      const genDir = path.join(terminalBase, fs.readdirSync(terminalBase)[0]!);
-      const context = readContext(genDir);
-      expect(fs.readFileSync(marker, 'utf8')).toBe(
-        `CTX:${path.join(genDir, 'context.json')}\nBIN:${path.join(genDir, 'bin', 'workdeck')}\n`,
-      );
-      expect(fs.readFileSync(marker, 'utf8')).not.toContain(context.token);
+    const fakeHome = path.join(fixture.rootBase, 'fake-runtime-home');
+    const fakeBin = path.join(fakeHome, '.opencode', 'bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const previousHome = process.env['HOME'];
+    const previousShell = process.env['SHELL'];
+    try {
+      // Runtime launch deliberately prioritizes ~/.opencode/bin. Put fakes
+      // there so a real installed CLI cannot shadow them during this test.
+      // Use a deterministic shell: this test covers context handoff, not the
+      // host user's shell startup configuration.
+      process.env['HOME'] = fakeHome;
+      process.env['SHELL'] = '/bin/bash';
+      for (const runtime of ['claude', 'opencode'] as const) {
+        const scriptPath = path.join(fakeBin, runtime);
+        const marker = path.join(fixture.root, `${runtime}-marker-${randomUUID()}.txt`);
+        fs.writeFileSync(
+          scriptPath,
+          `#!/bin/sh\nprintf 'CTX:%s\\nBIN:%s\\n' "$WORKDECK_ARTIFACT_CONTEXT" "$(command -v workdeck)" > ${sq(marker)}\nexit 0\n`,
+          { mode: 0o755 },
+        );
+        const terminalId = insertRuntimeTerminal(fixture.test, fixture.projectId, fixture.root, runtime, null);
+        await manager.ensureSession(
+          { id: fixture.projectId },
+          { id: terminalId, cwd: fixture.root, runtime },
+          80,
+          24,
+        );
+        await waitForFile(marker);
+        const terminalBase = terminalContextBase(fixture.test.dataDir, fixture.projectId, terminalId);
+        expect(fs.readdirSync(terminalBase)).toHaveLength(1);
+        const genDir = path.join(terminalBase, fs.readdirSync(terminalBase)[0]!);
+        const context = readContext(genDir);
+        expect(fs.readFileSync(marker, 'utf8')).toBe(
+          `CTX:${path.join(genDir, 'context.json')}\nBIN:${path.join(genDir, 'bin', 'workdeck')}\n`,
+        );
+        expect(fs.readFileSync(marker, 'utf8')).not.toContain(context.token);
 
-      // Wait for the runtime activity generation to be revoked on runtime
-      // exit; the artifact context must remain because the shell survives.
-      const runtimeGenerationBase = path.join(
-        fixture.test.dataDir,
-        'runtime-activity',
-        fixture.projectId,
-        terminalId,
-      );
-      const deadline = Date.now() + 8_000;
-      while (
-        fs.existsSync(runtimeGenerationBase) &&
-        fs.readdirSync(runtimeGenerationBase).length > 0 &&
-        Date.now() < deadline
-      ) {
-        await sleep(50);
+        // Wait for runtime activity revocation; artifact context remains because the shell survives.
+        const runtimeGenerationBase = path.join(
+          fixture.test.dataDir,
+          'runtime-activity',
+          fixture.projectId,
+          terminalId,
+        );
+        const deadline = Date.now() + 8_000;
+        while (
+          fs.existsSync(runtimeGenerationBase) &&
+          fs.readdirSync(runtimeGenerationBase).length > 0 &&
+          Date.now() < deadline
+        ) {
+          await sleep(50);
+        }
+        expect(await manager.hasSession(fixture.projectId, terminalId)).toBe(true);
+        expect(fs.existsSync(path.join(genDir, 'context.json'))).toBe(true);
+        expect(fixture.test.app.artifactRegistration.validateToken(context.token)?.terminalId).toBe(terminalId);
+
+        const afterMarker = path.join(fixture.root, `${runtime}-after-${randomUUID()}.txt`);
+        await sendShellCommand(
+          fixture.projectId,
+          fixture.test.dataDir,
+          terminalId,
+          `printf 'AFTER:%s\\n' "$WORKDECK_ARTIFACT_CONTEXT" > ${sq(afterMarker)}`,
+        );
+        await waitForFile(afterMarker);
+        expect(fs.readFileSync(afterMarker, 'utf8')).toBe(`AFTER:${path.join(genDir, 'context.json')}\n`);
       }
-      expect(await manager.hasSession(fixture.projectId, terminalId)).toBe(true);
-      expect(fs.existsSync(path.join(genDir, 'context.json'))).toBe(true);
-      expect(fixture.test.app.artifactRegistration.validateToken(context.token)?.terminalId).toBe(terminalId);
-
-      const afterMarker = path.join(fixture.root, `${runtime}-after-${randomUUID()}.txt`);
-      await sendShellCommand(
-        fixture.projectId,
-        fixture.test.dataDir,
-        terminalId,
-        `printf 'AFTER:%s\\n' "$WORKDECK_ARTIFACT_CONTEXT" > ${sq(afterMarker)}`,
-      );
-      await waitForFile(afterMarker);
-      expect(fs.readFileSync(afterMarker, 'utf8')).toBe(`AFTER:${path.join(genDir, 'context.json')}\n`);
+    } finally {
+      if (previousHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = previousHome;
+      if (previousShell === undefined) delete process.env['SHELL'];
+      else process.env['SHELL'] = previousShell;
     }
-    if (previousPath === undefined) delete process.env['PATH'];
-    else process.env['PATH'] = previousPath;
   }, 45_000);
 
   it('keeps the artifact context across a real browser WebSocket detach and revokes on stop', async () => {

@@ -202,10 +202,21 @@ describe('HostReconnectDialog', () => {
     await settle();
     expect(api.answerHostChallenge).toHaveBeenCalledWith('draft-1', 'fp-1', { accepted: true });
 
-    const passwordInput = container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]');
+    const passwordInput = container?.querySelector<HTMLInputElement>('#wd-reconnect-secret');
     expect(passwordInput?.type).toBe('password');
     typeInto(passwordInput, 'super-secret-password');
-    click(buttonWithText('Submit securely'));
+    expect(container?.querySelector('.dialog-foot .host-reconnect-dialog-actions button')?.textContent?.trim()).toBe('Cancel');
+    expect(container?.querySelector('.dialog-foot button[type="submit"]')?.textContent?.trim()).toBe('Submit');
+    const revealButton = container?.querySelector<HTMLButtonElement>('button[aria-label="Show password"]');
+    expect(revealButton?.type).toBe('button');
+    expect(revealButton?.getAttribute('aria-pressed')).toBe('false');
+    expect(revealButton?.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    click(revealButton);
+    expect(passwordInput?.type).toBe('text');
+    expect(container?.querySelector('button[aria-label="Hide password"]')?.getAttribute('aria-pressed')).toBe('true');
+    click(container?.querySelector('button[aria-label="Hide password"]'));
+    expect(passwordInput?.type).toBe('password');
+    click(buttonWithText('Submit'));
     await settle();
 
     expect(api.answerHostChallenge).toHaveBeenLastCalledWith('draft-1', 'pw-1', {
@@ -236,13 +247,13 @@ describe('HostReconnectDialog', () => {
     renderDialog();
     click(buttonWithText('Reconnect'));
     await settle();
-    click(buttonWithText('Submit securely'));
+    click(buttonWithText('Submit'));
     expect(api.answerHostChallenge).not.toHaveBeenCalled();
     expect(container?.textContent).toContain('Enter the key passphrase.');
 
-    const input = container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]');
+    const input = container?.querySelector<HTMLInputElement>('#wd-reconnect-secret');
     typeInto(input, 'passphrase-only');
-    click(buttonWithText('Submit securely'));
+    click(buttonWithText('Submit'));
     await settle();
     expect(api.answerHostChallenge).toHaveBeenCalledWith('draft-key', 'pass-1', {
       accepted: true,
@@ -250,6 +261,56 @@ describe('HostReconnectDialog', () => {
     });
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('hides a submitted password challenge while waiting and shows the returned sequential challenge', async () => {
+    api.reconnectHost.mockResolvedValue({
+      connectionId: 'draft-sequential',
+      kind: 'ssh',
+      state: 'challenges',
+      challenges: [{ challengeId: 'password-1', kind: 'password', prompt: 'Enter the old password' }],
+    });
+    let resolveAnswer!: (draft: {
+      connectionId: string;
+      kind: 'ssh';
+      state: 'challenges';
+      challenges: { challengeId: string; kind: 'key_passphrase'; prompt: string }[];
+    }) => void;
+    api.answerHostChallenge.mockReturnValue(
+      new Promise((resolve) => {
+        resolveAnswer = resolve;
+      }),
+    );
+
+    renderDialog();
+    click(buttonWithText('Reconnect'));
+    await settle();
+    expect(container?.textContent).toContain('Enter the old password');
+
+    typeInto(container?.querySelector('#wd-reconnect-secret'), 'submitted-password');
+    click(buttonWithText('Submit'));
+
+    expect(api.answerHostChallenge).toHaveBeenCalledWith('draft-sequential', 'password-1', {
+      accepted: true,
+      value: 'submitted-password',
+    });
+    expect(container?.querySelector('[role="status"]')?.textContent).toContain('Connecting to');
+    expect(container?.textContent).not.toContain('Enter the old password');
+    expect(container?.querySelector('#wd-reconnect-secret')).toBeNull();
+    expect(buttonWithText('Submit')).toBeUndefined();
+
+    await act(async () => {
+      resolveAnswer({
+        connectionId: 'draft-sequential',
+        kind: 'ssh',
+        state: 'challenges',
+        challenges: [{ challengeId: 'passphrase-2', kind: 'key_passphrase', prompt: 'Enter the next passphrase' }],
+      });
+    });
+
+    expect(container?.textContent).toContain('Enter the next passphrase');
+    expect(container?.querySelector('#wd-reconnect-secret')).not.toBeNull();
+    expect(container?.querySelector('[role="status"]')).toBeNull();
   });
 
   it('rejects a changed host key explicitly, deletes the draft and closes honestly', async () => {
@@ -381,7 +442,7 @@ describe('HostReconnectDialog', () => {
     renderDialog();
     click(buttonWithText('Reconnect'));
     await settle();
-    const input = container?.querySelector<HTMLInputElement>('input[aria-label="SSH secret"]');
+    const input = container?.querySelector<HTMLInputElement>('#wd-reconnect-secret');
     typeInto(input, 'never-persisted');
     expect(container?.textContent).toContain('SSH password');
 
@@ -389,7 +450,7 @@ describe('HostReconnectDialog', () => {
 
     expect(api.deleteHostConnection).toHaveBeenCalledWith('draft-cancel');
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(container?.querySelector('input[aria-label="SSH secret"]')).toBeNull();
+    expect(container?.querySelector('#wd-reconnect-secret')).toBeNull();
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
   });

@@ -71,6 +71,7 @@ export class RuntimeActivityBridge {
     projectId: string,
     terminal: TmuxTerminalRef,
     fallbackShell: string,
+    artifactCliPath?: string,
   ): Promise<RuntimeLaunch | null> {
     if (terminal.runtime !== 'claude' && terminal.runtime !== 'opencode') return null;
     if (!this.service) throw new Error('Runtime activity service is not initialized.');
@@ -85,7 +86,7 @@ export class RuntimeActivityBridge {
       ? path.resolve(this.dataDir, 'runtime-activity', projectId, terminal.id, generation)
       : await this.remoteRoot(host, projectId, terminal.id, generation);
     const spool = path.join(terminalRoot, 'spool');
-    const runtimeCommand = await this.writeAdapter(host, terminal.runtime, terminalRoot, spool);
+    const runtimeCommand = await this.writeAdapter(host, terminal.runtime, terminalRoot, spool, artifactCliPath);
     const wrapperPath = path.join(terminalRoot, 'runtime-wrapper.sh');
     const wrapper = [
       '#!/bin/sh',
@@ -163,6 +164,7 @@ export class RuntimeActivityBridge {
     runtime: 'claude' | 'opencode',
     root: string,
     spool: string,
+    artifactCliPath?: string,
   ): Promise<string> {
     const node = host.kind === 'local' ? process.execPath : 'node';
     if (runtime === 'claude') {
@@ -170,6 +172,8 @@ export class RuntimeActivityBridge {
       const hookPath = path.join(root, 'hook.cjs');
       const command = `${shSingleQuote(node)} ${shSingleQuote(hookPath)}`;
       const settingsPath = path.join(root, 'settings.json');
+      const instructionsPath = path.join(root, 'artifact-instructions.md');
+      const pluginRoot = path.join(root, 'plugin');
       const settings = {
         hooks: Object.fromEntries(['Stop', 'StopFailure', 'Notification'].map((event) => [
           event,
@@ -179,16 +183,36 @@ export class RuntimeActivityBridge {
       await this.writeFiles(host, root, spool, new Map([
         [hookPath, fs.readFileSync(hook, 'utf8')],
         [settingsPath, JSON.stringify(settings)],
+        [instructionsPath, fs.readFileSync(integrationFile(runtime, 'artifact-instructions.md'), 'utf8')
+          .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
+        [path.join(pluginRoot, '.claude-plugin', 'plugin.json'), JSON.stringify({
+          name: 'workdeck-artifacts',
+          description: 'Register intentional final deliverables with Workdeck.',
+        })],
+        [path.join(pluginRoot, 'skills', 'workdeck-artifact', 'SKILL.md'),
+          fs.readFileSync(integrationFile(runtime, 'artifact-skill/SKILL.md'), 'utf8')
+            .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
       ]));
-      return `claude --settings ${shSingleQuote(settingsPath)}`;
+      return `claude --settings ${shSingleQuote(settingsPath)} --plugin-dir ${shSingleQuote(pluginRoot)} --append-system-prompt-file ${shSingleQuote(instructionsPath)}`;
     }
     const plugin = integrationFile(runtime, 'plugin.js');
     const pluginPath = path.join(root, 'plugin.js');
     const configDir = path.join(root, 'config');
     const configPath = path.join(configDir, 'opencode.json');
+    const skillsPath = path.join(configDir, 'skills', 'workdeck-artifact', 'SKILL.md');
+    const instructionsPath = path.join(root, 'artifact-instructions.md');
     await this.writeFiles(host, root, spool, new Map([
       [pluginPath, fs.readFileSync(plugin, 'utf8')],
-      [configPath, JSON.stringify({ $schema: 'https://opencode.ai/config.json', plugins: [pluginPath] })],
+      [skillsPath, fs.readFileSync(integrationFile(runtime, 'artifact-skill/SKILL.md'), 'utf8')
+        .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
+      [instructionsPath, fs.readFileSync(integrationFile(runtime, 'artifact-instructions.md'), 'utf8')
+        .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
+      [configPath, JSON.stringify({
+        $schema: 'https://opencode.ai/config.json',
+        plugin: [pluginPath],
+        instructions: [instructionsPath],
+        skills: { paths: [path.join(configDir, 'skills')] },
+      })],
     ]));
     return 'opencode';
   }

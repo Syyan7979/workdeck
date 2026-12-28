@@ -91,14 +91,18 @@ describe('PWA manifest and icons', () => {
 describe('index.html PWA metadata', () => {
   const html = readFileSync(path.join(webDir, 'index.html'), 'utf8');
 
-  it('links the manifest, theme color, icons and apple metadata while keeping viewport-fit=cover', () => {
+  it('links the manifest, theme color, terminal favicon and apple metadata while keeping viewport-fit=cover', () => {
     expect(html).toContain('<link rel="manifest" href="/manifest.webmanifest">');
     expect(html).toContain('<meta name="theme-color" content="#111318">');
     expect(html).toContain('viewport-fit=cover');
     expect(html).toContain('<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">');
     expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes">');
     expect(html).toContain('<meta name="apple-mobile-web-app-title" content="Workdeck">');
-    expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">');
+    expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/terminal.svg">');
+    expect(existsSync(path.join(publicDir, 'terminal.svg'))).toBe(true);
+    expect(readFileSync(path.join(publicDir, 'terminal.svg'), 'utf8')).toContain(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg>',
+    );
   });
 });
 

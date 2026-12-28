@@ -155,10 +155,14 @@ function parseArgs(argv) {
 }
 
 function readContext() {
-  const contextPath = process.env['WORKDECK_ARTIFACT_CONTEXT'];
+  const executablePath = process.argv[1];
+  const bundledContextPath = typeof executablePath === 'string'
+    ? path.resolve(path.dirname(executablePath), '..', 'context.json')
+    : '';
+  const contextPath = process.env['WORKDECK_ARTIFACT_CONTEXT'] || bundledContextPath;
   if (typeof contextPath !== 'string' || contextPath.trim() === '') {
     throw new CliError(
-      'WORKDECK_ARTIFACT_CONTEXT is not set; run this command inside a Workdeck terminal context.',
+      'No Workdeck artifact context was found; run this command from its generation-scoped executable inside a managed terminal.',
     );
   }
   let stat;

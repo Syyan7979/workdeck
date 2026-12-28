@@ -12,6 +12,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Host, Project, Terminal } from '@workdeck/shared';
 import { ApiError } from '../../api/client';
+import { ICON_PATHS } from '../../components/Icon';
 import { useUiStore } from '../../store/ui';
 import WorkspacePage from './WorkspacePage';
 import { runtimeLabel, terminalStatus } from './status';
@@ -89,10 +90,17 @@ const api = vi.hoisted(() => {
     detailIsError: boolean;
     detailError: unknown;
     paneMounts: number;
-  } = { paneMounts: 0, project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null, detailIsError: false, detailError: null };
+    terminalActionFailures: string[];
+  } = { paneMounts: 0, project: null, terminals: [], createResult: null, directories: null, createFails: false, planAction:'create', planId:0, planError:null, planStaleOnce:false, runtimeMissingOnce:false, operationFailure:null, activities: [], artifacts: [], artifactCounts: {}, artifactTotalOverride: null, artifactPreview: null, activityReadError: null, detailIsError: false, detailError: null, terminalActionFailures: [] };
 
   function record(name: string, vars: unknown): Promise<unknown> {
     calls.push({ name, vars });
+    if (name === 'stopTerminal' || name === 'restartTerminal') {
+      const { terminalId } = vars as { terminalId: string };
+      if (state.terminalActionFailures.includes(terminalId)) {
+        return Promise.reject(new Error(`Could not ${name === 'stopTerminal' ? 'stop' : 'restart'} ${terminalId}`));
+      }
+    }
     if (name === 'updateTerminal') {
       // Apply the patch to the fixture so the re-render shows it live.
       const { terminalId, body } = vars as { terminalId: string; body: Record<string, unknown> };
@@ -154,6 +162,15 @@ vi.mock('../../api/hooks', async () => {
     isError: api.state.detailIsError,
     error: api.state.detailError,
   }),
+  useProjects: () => ({
+    data: [
+      api.state.project,
+      makeProject({ id: 'p2', name: 'Second session', rootPath: '/srv/second', host: { ...host, hostname: 'remote.example' } }),
+    ],
+    isPending: false,
+    isError: false,
+  }),
+  useOpenProject: () => api.mutation('openProject'),
   useUpdateProject: () => api.mutation('updateProject'),
   useCreateTerminal: () => ({
     mutate: (vars: unknown) => {
@@ -263,6 +280,7 @@ vi.mock('../../terminal/TerminalPane', async () => {
   const Stub = (props: {
     projectId: string;
     terminal: { id: string; fontPx: number };
+    focusRequest?: { terminalId: string; sequence: number } | null;
     inputHandle?: { current: { send: (data: string) => void } | null };
     onRestartTerminal?: (() => void) | undefined;
     hostConnected?: boolean | undefined;
@@ -290,6 +308,7 @@ vi.mock('../../terminal/TerminalPane', async () => {
         className: 'wd-term-pane',
         'data-wd-status': 'attached',
         'data-wd-terminal-id': props.terminal.id,
+        'data-focus-request-terminal': props.focusRequest?.terminalId ?? '',
       },
       props.onRestartTerminal !== undefined
         ? createElement(
@@ -528,6 +547,7 @@ beforeEach(() => {
   api.state.activityReadError = null;
   api.state.detailIsError = false;
   api.state.detailError = null;
+  api.state.terminalActionFailures = [];
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
     matches: api.env.mobile && query === '(max-width: 680px)',
@@ -545,7 +565,6 @@ beforeEach(() => {
       writeText: async (text: string) => {
         api.clipboardWrites.push(text);
       },
-      readText: async () => 'pasted-text',
     },
   });
 });
@@ -566,10 +585,195 @@ afterEach(async () => {
   delete (window as unknown as Record<string, unknown>)['matchMedia'];
 });
 
+describe('desktop sessions rail', () => {
+  it('supports pointer and keyboard focus and opens another project through the project API', async () => {
+    renderWorkspace();
+    const rail = container?.querySelector<HTMLElement>('.sessions-rail');
+    expect(rail).not.toBeNull();
+    expect(rail?.getAttribute('aria-label')).toBe('Sessions');
+    expect(rail?.classList.contains('expanded')).toBe(false);
+    expect(rail?.getAttribute('data-layout-state')).toBe('column');
+    expect(rail?.getAttribute('data-collapsed-width')).toBe('44');
+    expect(rail?.querySelector('.sessions-rail-header')?.classList.contains('expanded')).toBe(false);
+    const sessionsLabel = rail?.querySelector('.sessions-rail-label');
+    expect(sessionsLabel?.tagName).toBe('H2');
+    expect(sessionsLabel?.getAttribute('role')).not.toBe('button');
+    expect(rail?.querySelector('button.sessions-rail-icon-button[aria-label="Search sessions"]')).not.toBeNull();
+    expect(rail?.querySelector('button.sessions-rail-icon-button[aria-label="Open session The Life Archives"]')).not.toBeNull();
+    expect([...rail!.querySelectorAll('.sessions-rail-icon-button')].every((row) => row.classList.contains('sessions-rail-row'))).toBe(true);
+    expect(rail?.style.width).toBe('');
+    expect(rail?.className).toContain('sessions-rail');
+    act(() => {
+      rail?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(rail?.classList.contains('expanded')).toBe(true);
+    expect(rail?.querySelector('.sessions-rail-header')?.classList.contains('expanded')).toBe(true);
+    expect(rail?.getAttribute('data-layout-state')).toBe('sidebar-overlay');
+    expect(rail?.getAttribute('data-overlay-scope')).toBe('rail-and-terminal-sidebar');
+    expect(rail?.getAttribute('data-expanded-left')).toBe('0');
+    expect(rail?.getAttribute('data-expanded-width')).toBe('302');
+    expect(rail?.style.width).toBe('');
+    const projectRow = rail?.querySelector('.sessions-rail-project');
+    expect(projectRow?.className).toContain('sessions-rail-project');
+    expect(projectRow?.classList.contains('sessions-rail-row')).toBe(true);
+    expect(projectRow?.className).toContain('current');
+    const focusTarget = rail?.querySelector('button');
+    act(() => focusTarget?.dispatchEvent(new FocusEvent('focus', { bubbles: true })));
+    expect(rail?.classList.contains('expanded')).toBe(true);
+    expect(rail?.getAttribute('data-layout-state')).toBe('sidebar-overlay');
+    const current = rail?.querySelector('.sessions-rail-project[aria-current="page"]');
+    expect(current?.textContent).toContain('The Life Archives');
+    const second = [...(rail?.querySelectorAll('button') ?? [])].find((button) => button.textContent?.includes('Second session'));
+    click(second);
+    await settle();
+    expect(api.calls).toContainEqual({ name: 'openProject', vars: 'p2' });
+    expect(text('[data-testid="wd-location"]')).toBe('/projects/p2');
+    expect(container?.querySelector('.wd-term-pane')?.getAttribute('data-focus-request-terminal')).toBe('t1');
+  });
+
+  it('filters projects by name, root path, and host with an accessible search field', () => {
+    renderWorkspace();
+    const search = container?.querySelector<HTMLInputElement>('#sessions-rail-search');
+    expect(search).not.toBeNull();
+    expect(search?.getAttribute('aria-label')).toBe('Search sessions');
+    expect(search?.getAttribute('placeholder')).toBeNull();
+    expect(container?.querySelector('label[for="sessions-rail-search"]')?.textContent).toBe('Search sessions');
+    expect(container?.querySelector('.sessions-rail')?.textContent).not.toContain('Search projects');
+    expect(container?.querySelector('.sessions-rail-search-wrap .ico')).not.toBeNull();
+    const rows = () => [...(container?.querySelectorAll('.sessions-rail-project') ?? [])];
+    expect(rows()).toHaveLength(2);
+    type(search, 'second');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.textContent).toContain('Second session');
+    type(search, '/home/dev/project');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.textContent).toContain('The Life Archives');
+    type(search, 'remote.example');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.textContent).toContain('Second session');
+    type(search, 'no-match');
+    expect(rows()).toHaveLength(0);
+    expect(container?.textContent).toContain('No matching projects.');
+  });
+
+  it('does not render or interfere with the mobile sessions-to-terminal flow', () => {
+    api.env.mobile = true;
+    renderWorkspace();
+    expect(container?.querySelector('.sessions-rail')).toBeNull();
+    expect(container?.querySelector('.sidebar')).not.toBeNull();
+    expect(container?.querySelector('.terminal-pane')).not.toBeNull();
+  });
+
+  it('opens a rail project with no terminals without issuing a terminal focus request', async () => {
+    api.state.terminals = [];
+    api.state.project = makeProject({ selectedTerminalId: null, terminalCount: 0 });
+    renderWorkspace();
+    const second = [...(container?.querySelectorAll('.sessions-rail-icon-button') ?? [])]
+      .find((button) => button.getAttribute('aria-label') === 'Open session Second session');
+    click(second);
+    await settle();
+    expect(text('[data-testid="wd-location"]')).toBe('/projects/p2');
+    expect(container?.querySelector('.wd-term-pane')).toBeNull();
+  });
+
+  it('shows collapsed search and session icons without a duplicate heading or All sessions rail item; Home goes to landing', () => {
+    renderWorkspace();
+    const rail = container?.querySelector('.sessions-rail');
+    expect(rail?.querySelector('.sessions-rail-heading')).toBeNull();
+    expect(rail?.querySelector('.sessions-rail-icon-button[aria-label="Search sessions"]')).not.toBeNull();
+    expect(rail?.querySelector('.sessions-rail-icon-button[aria-label="Open session The Life Archives"]')).not.toBeNull();
+    expect(rail?.querySelector('.sessions-rail-icon-button[aria-label="Open session Second session"]')).not.toBeNull();
+    expect(rail?.querySelector('.sessions-rail-icon-button .sessions-rail-avatar')).not.toBeNull();
+    expect(rail?.querySelector('.sessions-rail-search-wrap > .ico')).not.toBeNull();
+    expect(rail?.querySelector('.sessions-rail-project .sessions-rail-leading-icon')).not.toBeNull();
+    expect(rail?.textContent).not.toContain('All sessions');
+    click(container?.querySelector('.topbar button[aria-label="Home"]'));
+    expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
+  });
+
+  it('does no terminal work before confirmation and scopes confirmation to the current project', () => {
+    renderWorkspace();
+    click(container?.querySelector('button[aria-label="Restart all terminals in The Life Archives"]'));
+    expect(container?.querySelector('[role="dialog"]')?.textContent).toContain('2 terminals in The Life Archives');
+    expect(container?.querySelector('[role="dialog"]')?.textContent).toContain('can interrupt work');
+    expect(api.calls.some((call) => call.name === 'restartTerminal' || call.name === 'stopTerminal')).toBe(false);
+    click([... (container?.querySelectorAll('[role="dialog"] button') ?? [])].find((button) => button.textContent === 'Cancel'));
+    expect(api.calls.some((call) => call.name === 'restartTerminal' || call.name === 'stopTerminal')).toBe(false);
+  });
+
+  it('stops only current-project non-stopped terminals and reports skipped terminals', async () => {
+    api.state.terminals = [
+      makeTerminal({ id: 'p1-running' }),
+      makeTerminal({ id: 'p1-stopped', process: 'stopped' }),
+    ];
+    renderWorkspace();
+    click(container?.querySelector('button[aria-label="Stop all terminals in The Life Archives"]'));
+    const dialog = container?.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('2 terminals in The Life Archives');
+    expect(dialog?.textContent).toContain('can interrupt work');
+    click([... (dialog?.querySelectorAll('button') ?? [])].find((button) => button.textContent === 'Stop all'));
+    await settle();
+    const stops = api.calls.filter((call) => call.name === 'stopTerminal').map((call) => call.vars as { projectId: string; terminalId: string });
+    expect(stops).toEqual([
+      { projectId: 'p1', terminalId: 'p1-running' },
+    ]);
+    expect(toastText()).toContain('1 succeeded, 0 failed, 1 skipped');
+    expect(api.calls.some((call) => (call.vars as { projectId?: string } | null)?.projectId === 'p2')).toBe(false);
+  });
+
+  it('restarts all current-project terminals and reports partial failures', async () => {
+    api.state.terminals = [
+      makeTerminal({ id: 'p1-one' }),
+      makeTerminal({ id: 'p1-two', process: 'stopped' }),
+    ];
+    api.state.terminalActionFailures = ['p1-two'];
+    renderWorkspace();
+    click(container?.querySelector('button[aria-label="Restart all terminals in The Life Archives"]'));
+    click([... (container?.querySelectorAll('[role="dialog"] button') ?? [])].find((button) => button.textContent === 'Restart all'));
+    await settle();
+    const restarts = api.calls.filter((call) => call.name === 'restartTerminal').map((call) => call.vars as { projectId: string; terminalId: string });
+    expect(restarts).toEqual([
+      { projectId: 'p1', terminalId: 'p1-one' },
+      { projectId: 'p1', terminalId: 'p1-two' },
+    ]);
+    expect(toastText()).toContain('1 succeeded, 1 failed, 0 skipped');
+    expect(toastText()).toContain('p1-two');
+  });
+
+  it('disables both bulk actions unless an SSH host is exactly connected, but keeps local actions enabled', () => {
+    const restart = () => container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Restart all terminals in The Life Archives"]',
+    );
+    const stop = () => container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop all terminals in The Life Archives"]',
+    );
+    for (const connection of ['disconnected', 'unknown'] as const) {
+      api.state.project = makeProject({
+        host: { ...sshHost, connection },
+      });
+      renderWorkspace();
+      expect(restart()?.disabled).toBe(true);
+      expect(stop()?.disabled).toBe(true);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    api.state.project = makeProject({ host: { ...sshHost, connection: 'connected' } });
+    renderWorkspace();
+    expect(restart()?.disabled).toBe(false);
+    expect(stop()?.disabled).toBe(false);
+    act(() => root?.unmount());
+    container?.remove();
+    api.state.project = makeProject({ host });
+    renderWorkspace();
+    expect(restart()?.disabled).toBe(false);
+    expect(stop()?.disabled).toBe(false);
+  });
+});
+
 // --- pure status mapping -----------------------------------------------------
 
 describe('terminalStatus', () => {
-  it('maps real observations to the reference color semantics', () => {
+  it('maps every displayed status to a distinct color while preserving precedence', () => {
     expect(terminalStatus(makeTerminal({ process: 'error', activity: 'unknown' }))).toEqual({
       color: 'red',
       label: 'Error',
@@ -583,7 +787,7 @@ describe('terminalStatus', () => {
       label: 'Needs input',
     });
     expect(terminalStatus(makeTerminal({ activity: 'permission_required' }))).toEqual({
-      color: 'yellow',
+      color: 'orange',
       label: 'Permission required',
     });
     expect(terminalStatus(makeTerminal({ activity: 'turn_complete' }))).toEqual({
@@ -594,15 +798,27 @@ describe('terminalStatus', () => {
       color: 'gray',
       label: 'Stopped',
     });
-    expect(terminalStatus(makeTerminal())).toEqual({ color: 'gray', label: 'Running' });
     expect(terminalStatus(makeTerminal({ process: 'starting' }))).toEqual({
-      color: 'gray',
+      color: 'cyan',
       label: 'Starting',
     });
+    expect(terminalStatus(makeTerminal())).toEqual({ color: 'teal', label: 'Running' });
     expect(terminalStatus(makeTerminal({ process: 'unknown', activity: 'unknown' }))).toEqual({
-      color: 'gray',
+      color: 'purple',
       label: 'Unknown',
     });
+    const colors = [
+      terminalStatus(makeTerminal({ process: 'error', activity: 'unknown' })).color,
+      terminalStatus(makeTerminal({ activity: 'working' })).color,
+      terminalStatus(makeTerminal({ activity: 'needs_input' })).color,
+      terminalStatus(makeTerminal({ activity: 'permission_required' })).color,
+      terminalStatus(makeTerminal({ activity: 'turn_complete' })).color,
+      terminalStatus(makeTerminal({ process: 'stopped', activity: 'unknown' })).color,
+      terminalStatus(makeTerminal({ process: 'starting' })).color,
+      terminalStatus(makeTerminal()).color,
+      terminalStatus(makeTerminal({ process: 'unknown', activity: 'unknown' })).color,
+    ];
+    expect(new Set(colors).size).toBe(colors.length);
   });
 
   it('labels the reference runtimes', () => {
@@ -617,6 +833,12 @@ describe('workspace topbar', () => {
   it('shows the project name, the real host line and connection dot', () => {
     renderWorkspace();
     expect(text('.project-name')).toBe('The Life Archives');
+    const brandIcon = container?.querySelector<SVGElement>('.workspace-terminal-icon');
+    expect(container?.querySelector('.workspace-brand-icon, .topbar img')).toBeNull();
+    expect(brandIcon?.getAttribute('aria-hidden')).toBe('true');
+    expect(brandIcon?.querySelector('path')?.getAttribute('d')).toBe(
+      ICON_PATHS.terminal.match(/<path d="([^"]+)"/)?.[1],
+    );
     const hostLine = container?.querySelector('.topbar .host');
     expect(hostLine?.textContent).toContain('Local · devbox01');
     expect(hostLine?.querySelector('.dot')?.className).toContain('green');
@@ -637,18 +859,30 @@ describe('workspace topbar', () => {
     expect(container?.querySelectorAll('.header-count').length).toBe(0);
   });
 
-  it('opens the project activity drawer, filters unread, and marks events read', () => {
+  it('opens compact notifications, filters unread, and marks selected events read', () => {
     api.state.activities = [
       { id: 'a1', projectId: 'p1', terminalId: 't2', terminalName: 'Props', branch: 'workdeck/props', kind: 'needs_input', title: 'Needs input', detail: 'Permission requested', observedAt: '2026-12-19T07:10:00Z', readAt: null },
       { id: 'a2', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main', kind: 'attention', title: 'Attention', observedAt: '2026-12-19T07:00:00Z', readAt: '2026-12-19T07:01:00Z' },
     ];
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
-    expect(text('.activity-panel')).toContain('Needs input');
-    expect(text('.activity-panel')).toContain('Permission requested');
+    expect(text('.activity-popover')).toContain('Notifications');
+    expect(text('.activity-popover')).toContain('Needs input');
+    expect(container?.querySelector('.activity-popover')?.classList.contains('activity-panel')).toBe(true);
+    expect(container?.querySelector('.activity-popover')?.textContent).not.toContain('See all');
+    expect(container?.querySelector('.activity-popover')?.querySelector('[aria-label="Open full activity history"]')).not.toBeNull();
+    expect(container?.querySelector('.activity-popover')?.getAttribute('style')).toBeNull();
+    expect(container?.querySelector('.activity-popover')?.getAttribute('data-max-height')).toBe('calc(100dvh - 72px)');
+    expect(container?.querySelector('.activity-popover')?.getAttribute('data-scrollable')).toBe('true');
+    expect(container?.querySelector('.activity-popover')?.querySelector('.popover-history')?.textContent).toBe('History');
+    expect(container?.querySelector('.activity-popover')?.querySelector('.popover-history')?.textContent).not.toContain('↗');
     click(container?.querySelector('[role="tab"][aria-selected="false"]'));
-    expect(text('.activity-panel')).toContain('Needs input');
-    expect(text('.activity-panel')).not.toContain('Attention');
+    expect(text('.activity-popover')).toContain('Needs input');
+    expect(text('.activity-popover')).not.toContain('Attention');
+    click(container?.querySelector('[role="tab"][aria-selected="false"]'));
+    expect(text('.activity-popover')).toContain('Attention');
+    click(container?.querySelector('[role="tab"][aria-selected="false"]'));
+    expect(text('.activity-popover')).not.toContain('Attention');
     click(container?.querySelector('.activity-event'));
     expect(api.calls.some((call) => call.name === 'markActivityRead')).toBe(true);
     expect(api.calls.some((call) => call.name === 'updateProject')).toBe(true);
@@ -659,6 +893,9 @@ describe('workspace topbar', () => {
     api.state.activities = [{ id: 'a3', projectId: 'p1', terminalId: 'gone', terminalName: 'Deleted', branch: null, kind: 'error', title: 'Runtime error', observedAt: '2026-12-19T07:10:00Z', readAt: null }];
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
+    click(container?.querySelector('[aria-label="Open full activity history"]'));
+    expect(container?.querySelector('.activity-popover')).toBeNull();
+    expect(container?.querySelector('.activity-panel')).not.toBeNull();
     expect(text('.activity-event')).toContain('Unavailable');
     const markAllButton = Array.from(container?.querySelectorAll('button') ?? []).find((button) => button.textContent?.includes('Mark all read'));
     click(markAllButton);
@@ -676,6 +913,44 @@ describe('workspace topbar', () => {
     expect(activity?.getAttribute('aria-label')).toContain('3 unread');
   });
 
+  it('closes notifications and opens full activity history with the accessible header action', () => {
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    expect(container?.querySelector('.activity-popover')).not.toBeNull();
+    click(container?.querySelector('[aria-label="Close notifications"]'));
+    expect(container?.querySelector('.activity-popover')).toBeNull();
+    click(container?.querySelector('.activity-trigger'));
+    click(container?.querySelector('[aria-label="Open full activity history"]'));
+    expect(container?.querySelector('.activity-popover')).toBeNull();
+    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+  });
+
+  it('opens the full artifacts drawer directly with long filenames contained and downloadable', () => {
+    const longName = `${'very-long-artifact-name-'.repeat(18)}.zip`;
+    api.state.artifacts = [{
+      id: 'artifact-1', projectId: 'p1', terminalId: 't1', terminalName: 'Main',
+      name: longName, path: `/workspace/${longName}`, sizeBytes: 128,
+      source: 'registered', registeredAt: '2026-12-19T07:10:00Z', availability: 'available',
+    }];
+    renderWorkspace();
+    click(container?.querySelector('.artifact-trigger'));
+    const drawer = container?.querySelector('.artifact-panel');
+    expect(drawer).not.toBeNull();
+    expect(text('.artifact-panel')).toContain(longName);
+    expect(drawer?.querySelector('.artifact-name')?.textContent).toBe(longName);
+    expect(drawer?.querySelector(`[aria-label="Download ${longName}"]`)).not.toBeNull();
+    expect(container?.querySelector('.artifact-popover')).toBeNull();
+    expect(container?.querySelector('.artifact-trigger')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('closes the anchored notifications popover on Escape', () => {
+    renderWorkspace();
+    click(container?.querySelector('.activity-trigger'));
+    expect(container?.querySelector('.activity-popover')?.getAttribute('role')).toBe('dialog');
+    act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(container?.querySelector('.activity-popover')).toBeNull();
+  });
+
   it('toggles the store settings flag from the header settings icon', () => {
     renderWorkspace();
     expect(useUiStore.getState().workspace.settingsOpen).toBe(false);
@@ -685,7 +960,7 @@ describe('workspace topbar', () => {
 
   it('navigates back to the sessions list', () => {
     renderWorkspace();
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 });
@@ -771,9 +1046,10 @@ describe('workspace artifacts', () => {
     expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
     expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
 
+    click(container?.querySelector('[aria-label="Close artifacts"]'));
     click(trigger);
-    expect(container?.querySelector('.artifact-panel')).toBeNull();
-    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
   });
 
   it('keeps the project header badge hidden at zero artifacts', () => {
@@ -786,12 +1062,12 @@ describe('workspace artifacts', () => {
   it('closes activity when artifacts open and closes artifacts when activity opens', () => {
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
-    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    expect(container?.querySelector('.activity-popover')).not.toBeNull();
     click(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
-    expect(container?.querySelector('.activity-panel')).toBeNull();
+    expect(container?.querySelector('.activity-popover')).toBeNull();
     click(container?.querySelector('.activity-trigger'));
-    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    expect(container?.querySelector('.activity-popover')).not.toBeNull();
     expect(container?.querySelector('.artifact-panel')).toBeNull();
   });
 
@@ -825,16 +1101,18 @@ describe('workspace artifacts', () => {
     click(projectArtifactEvent);
     expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
     expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
+    expect(api.calls).toContainEqual({ name: 'markActivityRead', vars: { projectId: 'p1', eventId: 'a-project' } });
+    expect(container?.textContent).not.toContain('This activity is not associated with a terminal.');
   });
 
   it('dismisses the artifact drawer on top Back before leaving the workspace', () => {
     renderWorkspace();
     click(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('.artifact-panel')).toBeNull();
     expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
@@ -900,10 +1178,11 @@ describe('sidebar terminal cards', () => {
     expect(cards[1]?.textContent).toContain('workdeck/props');
     expect(cards[1]?.textContent).toContain('OpenCode');
     expect(cards[1]?.textContent).toContain('Working');
-    // t1: no unread badge, shell runtime, branch shown, gray Running dot.
+    // t1: no unread badge, shell runtime, branch shown, teal Running status.
     expect(cards[0]?.querySelector('.badge')).toBeNull();
     expect(cards[0]?.textContent).toContain('Shell');
-    expect(cards[0]?.querySelector('.row .dot')?.className).toContain('gray');
+    expect(cards[0]?.querySelector('.row .dot')?.className).toContain('teal');
+    expect(cards[0]?.querySelector('.status')?.className).toContain('teal');
     expect(cards[0]?.textContent).toContain('Running');
     expect(text('.sidebar-summary')).toContain('2 terminals');
     expect(text('.sidebar-summary')).toContain('1 working');
@@ -1180,11 +1459,47 @@ describe('new terminal modal', () => {
       'OpenCode',
       'Custom command',
     ]);
+    expect(grid.filter((button) => button.classList.contains('chosen'))).toHaveLength(1);
+    expect(grid[0]?.className).toContain('chosen');
+    click(grid[1] ?? null);
+    expect(grid.filter((button) => button.classList.contains('chosen'))).toHaveLength(1);
+    expect(grid[1]?.className).toContain('chosen');
+    click(grid[0] ?? null);
+    expect(grid.filter((button) => button.classList.contains('chosen'))).toHaveLength(1);
     expect(grid[0]?.className).toContain('chosen');
     for (const button of grid.slice(1)) expect((button as HTMLButtonElement).disabled).toBe(false);
     expect(container?.querySelector('[role="dialog"] #wd-custom-command')).toBeNull();
     click(grid[3] ?? null);
+    expect(grid.filter((button) => button.classList.contains('chosen'))).toHaveLength(1);
+    expect(grid[3]?.className).toContain('chosen');
     expect(container?.querySelector('[role="dialog"] #wd-custom-command')).not.toBeNull();
+  });
+
+  it('forwards the selected launch runtime and custom command when creating a terminal', async () => {
+    renderWorkspace();
+    for (const option of [
+      { label: 'Default shell', runtime: 'shell' },
+      { label: 'Claude Code', runtime: 'claude' },
+      { label: 'OpenCode', runtime: 'opencode' },
+      { label: 'Custom command', runtime: 'custom', command: 'my-tool --flag' },
+    ]) {
+      openModal();
+      const dialog = container?.querySelector('[role="dialog"]');
+      const grid = [...(dialog?.querySelectorAll('.runtime-grid button') ?? [])];
+      type(dialog?.querySelector('#wd-new-terminal-name'), `${option.runtime} task`);
+      click(grid.find((button) => button.textContent === option.label) ?? null);
+      expect(grid.filter((button) => button.classList.contains('chosen'))).toHaveLength(1);
+      if (option.command !== undefined) type(dialog?.querySelector('#wd-custom-command'), option.command);
+      click([...(dialog?.querySelectorAll('button') ?? [])].find((button) => button.textContent === 'Create terminal') ?? null);
+      await settle();
+      expect(api.calls.filter((call) => call.name === 'createTerminal').at(-1)?.vars).toMatchObject({
+        body: {
+          launch: option.command === undefined
+            ? { runtime: option.runtime }
+            : { runtime: option.runtime, command: option.command },
+        },
+      });
+    }
   });
 
   it('tracks generated worktree branches, preserves overrides until reset, and searches local and remote refs', async () => {
@@ -1577,12 +1892,12 @@ describe('mobile flow', () => {
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
     expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
     // Back in focus: to the project terminal list.
-    expect(container?.querySelector('button[aria-label="Project terminals"]')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    expect(container?.querySelector('button[aria-label="Home"]')).not.toBeNull();
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
     // Back on the list: to all sessions.
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
@@ -1593,22 +1908,26 @@ describe('mobile flow', () => {
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
     click(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('.artifact-panel')).toBeNull();
     expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
     expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
-    click(container?.querySelector('button[aria-label="Project terminals"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
-  it('keeps the desktop back button labeled "All sessions"', () => {
+  it('uses the Home icon and accessible label for the desktop landing-page control', () => {
     renderWorkspace();
     click(container?.querySelectorAll('.terminal-card')[0]);
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
-    expect(container?.querySelector('button[aria-label="Project terminals"]')).toBeNull();
-    click(container?.querySelector('button[aria-label="All sessions"]'));
+    expect(container?.querySelector('button[aria-label="Home"]')).not.toBeNull();
+    const home = container?.querySelector<HTMLButtonElement>('.topbar button[aria-label="Home"]');
+    expect(home?.title).toBe('Home');
+    expect(home?.classList.contains('home-nav-button')).toBe(true);
+    expect(home?.querySelector('svg path')?.getAttribute('d')).toContain('m3 10');
+    click(home);
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
@@ -1617,7 +1936,8 @@ describe('mobile flow', () => {
     renderWorkspace();
     click(container?.querySelectorAll('.terminal-card')[0]);
     const keys = [...(container?.querySelectorAll('.kbd-bar button') ?? [])];
-    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→', 'Paste']);
+    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→']);
+    expect(container?.querySelector('.kbd-bar')?.textContent).not.toContain('Paste');
     click(keys.find((k) => k.textContent === 'Esc'));
     click(keys.find((k) => k.textContent === 'Tab'));
     click(keys.find((k) => k.textContent === '↑'));
@@ -1632,14 +1952,6 @@ describe('mobile flow', () => {
     expect(api.sent.at(-1)).toBe('\x1b[B');
   });
 
-  it('sends the clipboard text through Paste', async () => {
-    api.env.mobile = true;
-    renderWorkspace();
-    click(container?.querySelectorAll('.terminal-card')[0]);
-    click([...(container?.querySelectorAll('.kbd-bar button') ?? [])].find((k) => k.textContent === 'Paste'));
-    await settle();
-    expect(api.sent).toEqual(['pasted-text']);
-  });
 });
 
 // --- push/activity deep links ------------------------------------------------

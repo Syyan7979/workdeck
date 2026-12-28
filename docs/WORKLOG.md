@@ -517,3 +517,689 @@ Re-setup of a persisted SSH host's target (hostname/port/username/auth method) f
 - The real-sshd harness covers recovery; external/public devbox deployment and the failure matrix remain paused per G6 status.
 - Changing the target to a different host/port cannot preserve the existing tmux session because it lives on the old target; this is reported truthfully rather than faked.
 - Remote CLI Node requirement and other prior limitations remain unchanged.
+
+## 2026-12-25 — runtime security: explicit SSH host disconnect
+
+Applied at `95ea45a54f041bbc7e54603c4685dcb304edec3a` (`95ea45a`), after base
+`7b36f0f93dc3`. The API contract was added in `docs/API-CONTRACTS.md` by the
+implementation round; this record-only update does not change it.
+
+- User-approved explicit Workdeck host **Disconnect** closes active Workdeck SSH
+  terminal attachments and blocks future host-backed work and probes until explicit
+  **Connect**. Remote tmux sessions are preserved. Successful reconnect finalization
+  re-enables access; host access generation invalidates stale attach tickets.
+- Focused verification: host policy **37 passed**; terminal attach/ticket **47 passed**
+  after review fixes; web **157 passed** after fixing the terminal-delete mutation test.
+- Combined verification passed in a temporary copy of the integration HEAD because
+  pnpm 12 rejects the helper-linked `node_modules/.pnpm-task-run-state-v1` symlink.
+  Exact bounded command: `pnpm install --frozen-lockfile && pnpm -r typecheck &&
+  pnpm lint && pnpm -r build && pnpm test` — **705 passed** (shared 85, database 16,
+  web 322, server 263, scripts 19). Evidence log:
+  `/home/yaniverse/Projects/workdeck/.git/worktrees/host-access-policy-96952cbf/opencode-verify.log`.
+- `pnpm db:generate` earlier failed with “Please install latest version of
+  drizzle-orm”; the schema migration was added manually. DB/schema tests and the
+  final combined verification passed. Initial integration test/typecheck failures
+  were fixed before the final pass.
+- Earlier local work was committed by explicit user choice as `73fa75f891ee` and was
+  not pushed. No deployment or push is claimed.
+
+## 2026-12-25 — follow-up: project loading with SSH host access disabled
+
+Follow-up fix in the uncommitted source/test changes to `apps/server/src/plugins/projects.ts`
+and `apps/server/src/api.integration.test.ts`. Project detail/list/open now return 200
+with DB-backed project/terminal data and unavailable Git state while SSH host access
+is disabled, without calling `inspectGit` or making SSH probes. Actual target
+operations remain blocked.
+
+- Direct focused API integration command:
+  `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server exec vitest run src/api.integration.test.ts`
+  — **40 tests passed**.
+- `git diff --check` — passed.
+- Server typecheck in the normal checkout reported existing errors in `auth.ts` and
+  `terminal/stream.ts`. In an isolated temporary copy with only these two diffs
+  applied, `pnpm install --frozen-lockfile` and
+  `pnpm --filter @workdeck/server typecheck` passed.
+- The isolated focused-test attempt ran **0 tests** because `@workdeck/database`
+  output was not built in that temporary copy; this is not a test failure.
+- The prior host-disconnect combined verification (**705 passed**) predates this
+  follow-up. No full combined rerun is claimed.
+
+## 2026-12-25 — follow-up: SSH challenge secret-input UX
+
+Moved challenge **Cancel**/**Submit** actions to the footer (Cancel left, Submit
+right) and added a shared masked-by-default show/hide control for initial SSH
+connect and host reconnect. Sequential SSH challenges and re-prompt behavior are
+preserved; each submitted secret is cleared.
+
+- Bounded focused web tests:
+  `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/web exec vitest run src/views/workspace/HostReconnectDialog.test.tsx src/views/landing/NewSessionWizard.test.tsx'`
+  — **34 passed**.
+- `pnpm --filter @workdeck/web typecheck`, `pnpm lint`, and `git diff --check` —
+  passed. Full web suite was not rerun. No commit or push.
+
+## 2026-12-26 — follow-up: inline SSH secret visibility toggle
+
+Replaced the separate Show/Hide text control with an inline eye/eye-off button in
+`SecretInput`, retaining accessible labels and pressed state; both SSH prompt tests
+were updated.
+
+- Focused `HostReconnectDialog`/`NewSessionWizard` tests: **2 files, 34 passed**.
+- Web typecheck, lint, and final `git diff --check` passed. Full web suite was not
+  rerun; no commit or push.
+
+## 2026-12-26 — fix: SSH auth persistence HTTP 500
+
+After SSH authentication/challenge, the user's log showed SQLite `near "=": syntax
+error` from `HostConnectionStore.persistHostRow`. Root cause: stale generated
+`packages/database/dist` lacked host access-state columns present in the schema
+source. Root `dev:server` now builds `@workdeck/database` after `@workdeck/shared`
+and before server startup; focused host-connections persistence/access-state
+assertions were added.
+
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/database build'` — passed.
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/server exec vitest run src/ssh-harness/host-connections.test.ts'` — **23 passed**.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- Bounded `pnpm exec prettier --check package.json` — passed. Server test Prettier
+  check fails on both the working file and HEAD baseline; unrelated formatting was
+  left intact.
+- `pnpm --filter @workdeck/server typecheck` failed on existing Fastify type errors
+  in `src/plugins/auth.ts` and `src/terminal/stream.ts`; it was not rerun after the
+  package.json/test edits. No end-to-end dev-server run, commit, or push.
+
+## 2026-12-28 — fix: reconnect password prompt flash
+
+`HostReconnectDialog` now hides the submitted challenge while its request is
+pending, retaining the existing connecting state, and only shows a sequential
+challenge after a response. Added a deferred-response regression test.
+
+- Bounded focused web tests (25 files, 323 tests), web typecheck, `pnpm lint`,
+  and `git diff --check` passed. The initial direct pnpm invocation failed in
+  the runner; rerunning via `bash -lc` passed.
+- No commit.
+
+## 2026-12-28 — follow-up: focus newly selected attached terminal
+
+The first card click could fail to focus because its request was consumed by a
+previously attached pane. Focus requests now carry the target terminal ID and
+sequence, so the new pane focuses when ready. Added regression coverage for
+one-click switching from an attached terminal. Overlay focus and mobile
+behavior are preserved, and unrequested mounts do not autofocus.
+
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/views/workspace/WorkspacePage.test.tsx && pnpm --filter @workdeck/web typecheck && pnpm lint && git diff --check'` — **98 tests passed**; typecheck, lint, and diff check passed.
+- No commit.
+
+## 2026-12-28 — fix: remote terminal delete failure
+
+User logs showed terminal `DELETE` failing at `TmuxManager.remoteCommand` →
+`killRemoteSession` with `TMUX_UNAVAILABLE`. The manager now treats only explicit
+tmux absent-session/no-server messages as idempotent kill success; authentication,
+connectivity, timeout, and other failures remain errors. Added SSH harness manager
+assertions and API route coverage: absent-session deletion removes terminal
+metadata, while refused SSH preserves it.
+
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/server exec vitest run src/terminal/artifact-registration-ssh.test.ts'` — **1 passed**.
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/server exec vitest run src/lifecycle.integration.test.ts -t "delete:"'` — **1 selected passed, 29 skipped**.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- Server typecheck was attempted and failed on pre-existing Fastify type errors in `src/plugins/auth.ts` and `src/terminal/stream.ts`. The remote error's underlying stderr was not logged, so the exact nonzero tmux cause was not independently distinguished; only explicit absence is handled as success. No commit.
+
+## 2026-12-28 — fix: terminal launch-option picker
+
+`NewTerminalModal` no longer hard-codes Default shell as selected or leaves it
+without a click handler. All four launch options derive selection from runtime,
+and Default shell can be reselected. `WorkspacePage.test.tsx` verifies exactly
+one selected option and the create payload's runtime/custom command.
+
+- Runtime installation behavior was unchanged: availability is checked in the
+  selected target's execution environment/PATH.
+- `WorkspacePage.test.tsx` — **77 passed**; bounded web typecheck, `pnpm lint`,
+  and `git diff --check` passed.
+- The first direct pnpm test invocation failed with runner exec-format; the
+  bounded `bash -lc` rerun passed:
+  `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx'`.
+- No commit.
+
+## 2026-12-28 — fix: target runtime PATH policy
+
+User confirmed on `ian@devbox` that `~/.opencode/bin/opencode` exists, while
+noninteractive SSH PATH omitted that directory. Shared target-side runtime PATH
+policy now prepends `$HOME/.opencode/bin` and `$HOME/.local/bin` for built-in
+Claude/OpenCode availability checks and tmux launches. It preserves the target
+PATH and expands HOME on the target; custom commands are unchanged.
+
+- `~/.config/opencode/scripts/opencode-bounded apps/server/node_modules/.bin/vitest run src/target/runtime-path.test.ts src/terminal/manager.test.ts` — **2 files, 11 tests passed**.
+- `~/.config/opencode/scripts/opencode-bounded apps/server/node_modules/.bin/tsc -p apps/server/tsconfig.json` — failed on existing Fastify typing errors in `plugins/auth.ts` and `terminal/stream.ts`.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No live server verification or commit.
+
+## 2026-12-28 — fix: distinct terminal-card status colors
+
+All nine displayed terminal status labels (Working, Turn complete, Needs input,
+Permission required, Error, Stopped, Starting, Running, Unknown) now map to
+distinct status classes and tints. Existing status precedence and text labels
+are preserved; mapping and card assertions were added. No immutable CSS or
+reference files changed.
+
+- Focused status/card tests — **2 files, 80 tests passed**; web typecheck,
+  lint, and `git diff --check` passed. The initial direct pnpm invocation
+  failed because the shim lacked a shebang; rerunning via `sh -c` succeeded.
+- No commit.
+
+## 2026-12-28 — fix: terminal stuck-Starting status
+
+Attach notes now report the process as `running`. Previously no
+`terminal.updated` event was published, leaving a cached card at Starting until
+selection triggered a refetch. `terminal.updated` is now published only on an
+observed transition to running, avoiding duplicate events on repeated attaches.
+Regression coverage was added in `terminal/stream.test.ts`; changed files:
+`terminal/observe.ts`, `terminal/stream.ts`, and `terminal/stream.test.ts`.
+
+- `pnpm --filter @workdeck/server exec vitest run src/terminal/stream.test.ts src/plugins/sync-sse.test.ts` — **30 tests passed**.
+- Design reference checksum verification passed.
+- Server typecheck failed on existing Fastify typing errors in
+  `plugins/auth.ts` and `terminal/stream.ts` (lines 490–491); the stream typing
+  errors were already present. No commit.
+
+## 2026-12-28 — fix: terminal input focus on explicit selection
+
+Explicit desktop terminal-card selection carries a focus request through
+`WorkspacePage` and `TerminalPaneSection`. `TerminalPane` focuses xterm after
+attach-ready only if focus remains on the page/card; dialogs and other controls
+retain focus, unrequested mounts do not autofocus, and mobile helper-key behavior
+is unchanged. Files: `TerminalPane.tsx`, `TerminalPane.test.tsx`,
+`TerminalPaneSection.tsx`, and `WorkspacePage.tsx`.
+
+- Bounded focused tests:
+  `pnpm --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/views/workspace/WorkspacePage.test.tsx`
+  — **2 files, 97 tests passed**; web typecheck, lint, and `git diff --check`
+  passed.
+- No commit.
+
+## 2026-12-28 — follow-up: desktop terminal copy/paste
+
+`TerminalPane` supports desktop Ctrl+Shift+C/V and Meta+C/V. Ctrl+C copies
+selected xterm text and remains an interrupt when there is no selection. Paste
+goes through xterm; clipboard errors show visible feedback. Mobile Paste is
+unchanged. Changed files: `TerminalPane.tsx` and `TerminalPane.test.tsx`.
+
+- Focused `TerminalPane`/`TerminalPaneSection` tests — **2 files, 32 tests
+  passed**; web typecheck and lint passed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit.
+
+## 2026-12-28 — follow-up: terminal copy fallback
+
+Copy shortcuts are attached to xterm's input textarea and can be missed when
+selection leaves that textarea without the key event. Added a visible terminal
+header **Copy selected text** control, using the same copy and failure-feedback
+path. Added mounted-xterm shortcut-event regression and mocked clipboard
+round-trip tests, including Ctrl+C interrupt behavior and rejection feedback.
+Mobile Paste is unchanged.
+
+- Focused `TerminalPane`/`TerminalPaneSection` tests — **2 files, 32 passed**;
+  web typecheck, lint, and diff check passed.
+- Real-browser clipboard behavior was not validated. No commit.
+
+## 2026-12-28 — follow-up: desktop sessions rail
+
+The existing `/` landing page remains. On desktop, the SessionsRail expands
+from 44px to 258px on hover/focus as a flex column, pushing the terminal
+sidebar and pane rather than overlaying them. It lists projects, marks the
+current project, opens selected projects through existing APIs, and links
+**All sessions** to `/`. The rail is hidden on mobile; the existing mobile
+flow is preserved. Updated production UI-UX docs and WorkspacePage tests.
+
+- WorkspacePage tests — **80 passed**; web typecheck and lint passed.
+- `git diff --check` passed. No commit.
+
+## 2026-12-28 — correction: desktop sessions rail overlay
+
+Corrects the earlier rail-layout wording: the collapsed 44px rail reserves
+space and pushes the layout. Its expanded hover/focus panel starts at the
+rail's right edge and overlays the entire workspace area to the right,
+covering both the terminal sidebar and active pane without reflow. The landing
+page, **All sessions**, and projects remain; the rail is hidden on mobile.
+
+- Updated UI-UX docs and WorkspacePage assertion.
+- WorkspacePage tests — **80 passed**; web typecheck and lint passed.
+- Bounded `git diff --check` — passed. No commit.
+
+## 2026-12-28 — correction: desktop sessions rail layout
+
+Clarifies the prior rail entry: the collapsed Sessions rail reserves 44px and
+pushes the existing terminal sidebar. On hover/focus, its expanded 258px panel
+overlays exactly that existing terminal sidebar, starting at the rail's right
+edge; it does not increase flex width or push the terminal pane further. The
+landing page remains, as do the **All sessions** link and project entries; the
+rail remains hidden on mobile. Updated UX docs/tests.
+
+- WorkspacePage tests — **80 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — correction: final SessionsRail geometry
+
+Final geometry supersedes the earlier sidebar-only, start-at-x=44 wording. The
+collapsed 44px flex rail is anchored at x=0 and reserves layout. Its hover/focus
+panel is anchored at x=0 and spans 302px total (44px + 258px), overlaying the
+rail and the entire terminal sidebar, which starts at x=44. The terminal pane
+remains visible from x=302 onward; expanding causes no reflow. Landing page,
+**All sessions**, project navigation, and mobile behavior are preserved.
+UI-UX docs and the geometry assertion were updated.
+
+- WorkspacePage tests — **80 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — correction: sessions rail overlays terminal sidebar only
+
+This corrects the prior mistaken full-workspace wording: the collapsed rail is
+44px and reserves/pushes layout; on hover/focus it expands to 258px from the
+rail's right edge and overlays **only** the existing terminal sidebar. It does
+not overlap the terminal pane/window, which stays visible. Landing page, **All
+sessions**, project entries, and mobile behavior are preserved. UI-UX docs and
+the WorkspacePage assertion were updated.
+
+- WorkspacePage tests — **80 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — final SessionsRail polish
+
+The SessionsRail keeps a fixed 44px flex footprint. Its expanded 302px panel
+anchors at x=0, overlays the rail and terminal sidebar only, and leaves the
+terminal pane visible; revealing it causes no reflow or jump. Removed **All
+sessions**, added accessible project search/filtering, and left-aligned project
+icons, text, and metadata. The current-project indicator and project navigation
+remain; the landing-page route is unchanged and mobile hiding is preserved.
+Updated the UI-UX docs.
+
+- `~/.config/opencode/scripts/opencode-bounded node
+  /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web
+  test -- src/views/workspace/WorkspacePage.test.tsx` — **333 tests passed**.
+- The same bounded pnpm invocation with `--filter @workdeck/web typecheck` and
+  with `--filter @workdeck/web lint` passed.
+- Bounded `git diff --check` passed. No commit.
+
+## 2026-12-28 — final terminal clipboard and Sessions rail polish
+
+Terminal text is copied to the system clipboard on mouse/touch selection
+release. Conventional Ctrl+C copies when text is selected and remains an
+interrupt otherwise; Ctrl+Shift+C/V and Meta+C/V remain supported, with paste
+through xterm. Removed the desktop Copy button and clipboard toast; mobile
+Paste remains. The Sessions rail label is transparent, borderless, and
+left-aligned via `app.css`. The immutable `original.css` and reference remain
+untouched.
+
+- Focused `TerminalPane`/`TerminalPaneSection`/`WorkspacePage` tests — **3
+  files, 113 tests passed**; web typecheck, lint, and `git diff --check` passed.
+- Clipboard tests use a mocked browser API and fake xterm; real-browser
+  clipboard behavior remains unverified.
+- No commit.
+
+## 2026-12-28 — follow-up: SessionsRail search presentation
+
+SessionsRail retains its search input, magnifying-glass icon, accessible
+`aria-label`, and filtering behavior. Removed the visible “Search projects”
+placeholder/label and updated the test.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — follow-up: SessionsRail icon alignment
+
+Centered collapsed SessionsRail icons in the 44px rail and expanded project-row
+icons in the same 44px column, avoiding a horizontal jump between states.
+Added 8px vertical gaps between collapsed icons and expanded rows. Search
+alignment and geometry are preserved; focused assertions cover the layout.
+
+- WorkspacePage tests — **81 passed**; web typecheck and lint passed.
+- No commit; `original.css` and the immutable reference were untouched.
+
+## 2026-12-28 — follow-up: SessionsRail search focus
+
+SessionsRail search now uses a subtle 1px keyboard-focus outline instead of
+the prominent global highlight. Visible keyboard focus is retained; behavior
+and layout are unchanged.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: Home icon column alignment
+
+The Home icon now centers in the same 44px column as the Sessions rail icons,
+accounting for desktop and mobile topbar padding. Its accessible label and
+navigation are preserved; a focused class assertion was added.
+
+- WorkspacePage tests — **81 passed**; web typecheck and lint passed.
+- Bounded `git diff --check` passed. Immutable CSS and reference untouched.
+  No commit.
+
+## 2026-12-28 — follow-up: SessionsRail semantic label
+
+Changed the SessionsRail label from a button to a semantic `<h2>` with plain
+aligned text; it has no button, focus, or hover highlight. Rail-level
+hover/focus expansion and the search/project controls remain. Tests assert the
+label is not a button and that controls remain interactive.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: SessionsRail keyboard-only search outline
+
+The subtle 1px SessionsRail search outline now appears only with
+`:focus-visible`; pointer focus suppresses it.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — follow-up: SessionsRail search underline
+
+The SessionsRail search input now shows a subtle inset bottom underline only
+on `:focus-visible`; pointer focus stays unoutlined. No layout shift.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — follow-up: SessionsRail reveal transition
+
+The SessionsRail panel now transitions over **160ms** from 44px to 302px,
+revealing and closing left-to-right with its left edge fixed at x=0. The parent
+remains a 44px flex width; card and icon positions stay fixed with no reflow.
+
+- WorkspacePage tests — **81 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: SessionsRail row height alignment
+
+Collapsed session-icon buttons and expanded project cards now share a 44px
+row-height custom property/class. This accommodates two lines of expanded
+project metadata while preserving the 8px gaps and left-aligned icons. Updated
+the focused WorkspacePage assertion and UI-UX specification; rail geometry,
+overlay scope, search, Home, and mobile behavior are unchanged.
+
+- Bounded WorkspacePage tests — **81 passed**; web typecheck, lint, and
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: remove mobile Paste helper
+
+Removed the mobile Paste helper/button, clipboard handler, and obsolete tests.
+Keyboard paste remains in the `TerminalPane` shortcut path; other mobile helper
+controls and focus behavior are unchanged. Tests assert the Paste helper is
+absent and keyboard paste remains covered.
+
+- Focused tests — **3 files, 110 tests passed**; web typecheck and lint passed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit.
+
+## 2026-12-28 — follow-up: workspace project brand icon
+
+The workspace topbar project label now uses the canonical `/icons/icon-192.png`
+brand asset, shared with the favicon and manifest, as a decorative 20×20 icon
+instead of a generic folder glyph. Project name and layout are preserved; the
+WorkspacePage test asserts the asset path and empty alt text.
+
+- WorkspacePage tests — **80 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: landing-page terminal favicon
+
+Added `apps/web/public/terminal.svg` using the landing-page terminal icon's
+exact path, viewBox, and stroke. The only browser `rel=icon` link in
+`apps/web/index.html` now points to this asset. Apple touch icon, PWA manifest
+icons, and notification icon are unchanged; `pwaAssets.test.ts` asserts the
+new favicon asset.
+
+- `pwaAssets.test.ts` — **6 passed**; web typecheck, lint, and bounded
+  `git diff --check` passed.
+- `original.css` and the immutable reference were untouched. No commit.
+
+## 2026-12-28 — follow-up: first project row vertical alignment
+
+Corrected the collapsed/expanded first project-row vertical mismatch by
+removing 2px of collapsed top padding and making the collapsed search button
+36px high. Both first project rows now align at y=88px (44px header + 36px
+search + 8px gap); other rail geometry and behavior are unchanged.
+
+- WorkspacePage tests — **80 passed**; web typecheck and lint passed.
+- Bounded `git diff --check` passed. `original.css` and the immutable reference
+  were untouched. No commit.
+
+## 2026-12-28 — follow-up: focus terminal after SessionsRail selection
+
+Project selection from SessionsRail now carries explicit focus intent to
+WorkspacePage. Once the selected project's active terminal attach is ready,
+xterm receives focus, subject to existing focus-ownership and dialog guards.
+Ordinary page loads remain unfocused; mobile behavior is unchanged, and
+projects without terminals remain safe.
+
+- WorkspacePage and TerminalPane tests — **2 files, 104 tests passed**; web
+  typecheck, lint, and bounded `git diff --check` passed.
+- No commit.
+
+## 2026-12-28 — follow-up: terminal selection-copy release handling
+
+Moved the drag-to-copy release listener to capture phase because xterm stopped
+bubbling release events. The regression dispatches release through the mounted
+terminal textarea and asserts the selected text is written. Keyboard shortcuts
+remain; no visible buttons were added, and mobile helper removal is preserved.
+
+- Focused `TerminalPane`/`TerminalPaneSection`/`WorkspacePage` tests — **3 files,
+  111 tests passed**; web typecheck, lint, and bounded `git diff --check` passed.
+- Playwright setup failed while building the server on existing TypeScript
+  errors in `apps/server/src/plugins/auth.ts` and
+  `apps/server/src/terminal/stream.ts`; the browser test did not run. Real-browser
+  clipboard behavior remains unverified.
+- No commit.
+
+## 2026-12-28 — follow-up: deferred terminal selection capture
+
+Drag-copy release handling now defers `getSelection()` until the next animation
+frame so xterm can finalize its selection. The regression starts with an empty
+selection at capture, then verifies the selection updates on the target phase
+and is written. The terminal host prevents browser context menus and touch
+callouts; OS-level mobile edit menus may remain non-suppressible. Keyboard paste
+remains, with no visible Paste control; clipboard failures show feedback.
+
+- Focused `TerminalPane`/`TerminalPaneSection` tests — **2 files, 31 passed**;
+  web typecheck, lint, and bounded `git diff --check` passed.
+- Playwright was blocked before browser startup by existing server TypeScript
+  errors in `apps/server/src/plugins/auth.ts` and
+  `apps/server/src/terminal/stream.ts`. Real-browser clipboard behavior remains
+  unverified.
+- No commit.
+
+## 2026-12-28 — follow-up: native terminal paste
+
+Removed custom `navigator.clipboard.readText()` handling and interception of
+Ctrl/Cmd+V and Ctrl+Shift+V. Paste keydowns now pass through to browser/xterm
+native paste, and the native paste event feeds xterm, avoiding the browser
+clipboard-permission popup. Drag-copy and copy shortcuts are unchanged.
+
+- Focused `TerminalPane`/`TerminalPaneSection` tests — **2 files, 31 passed**;
+  web typecheck, lint, and bounded `git diff --check` passed.
+- Native paste was tested with fake xterm; real-browser behavior remains
+  unverified. No commit.
+
+## 2026-12-28 — follow-up: global Sessions terminal actions
+
+Added confirmed Restart all / Stop all controls to the expanded Sessions
+header. The rail loads every project's terminal inventory before showing
+confirmation and aborts if any project detail fails to load. Actions use the
+existing per-terminal APIs with concurrency capped at three, continue after
+individual failures, and report succeeded/failed/skipped counts. Stop skips
+already stopped terminals; restart targets every terminal. Successful existing
+mutations invalidate project detail/list caches.
+
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx` — **85 tests passed**.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- All evidence is from bounded local checks; no commit.
+
+## 2026-12-28 — correction: project-scoped terminal actions
+
+Moved Restart all / Stop all out of the cross-project Sessions rail and into
+the current project's terminal sidebar. Actions now use only the already
+loaded terminal list for that project; they do not query or act on other
+projects or hosts. Confirmation identifies the current project and terminal
+count, and warns about interruption. Stop skips stopped terminals; restart
+targets all project terminals. Bounded concurrency and partial-result summaries
+remain.
+
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx` — **84 tests passed**.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit.
+
+## 2026-12-28 — follow-up: collapsed Sessions rail header
+
+The collapsed `.sessions-rail-header` was 302px tall despite the 44px rail,
+creating a hover hit area over the terminal header. It is now 44px when
+collapsed and 302px only when expanded; expanded overlay behavior is preserved.
+Tests assert both states.
+
+- WorkspacePage tests — **84 passed**; web typecheck and lint passed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- `original.css` and the reference remain untouched. No commit.
+
+## 2026-12-28 — follow-up: current-project bulk-action controls
+
+Current-project sidebar bulk Restart/Stop controls now have equal 32px hit
+areas, consistent hover/focus styles, restrained Stop tint, and a separated,
+muted terminal-count badge with an accessible label. Actions, confirmations,
+and sidebar dimensions are unchanged.
+
+- WorkspacePage tests — **84 passed**; web typecheck and lint passed.
+- Bounded `git diff --check` passed. `original.css` and the reference remain
+  untouched. No commit.
+
+## 2026-12-28 — managed Claude Code/OpenCode final-deliverable artifact handoff
+
+Added generation-scoped private config/instructions and skills for managed
+Claude Code and OpenCode sessions, covering local and SSH targets. Only
+intentional final deliverable files or ZIPs should be registered with
+`workdeck artifact add <path...>`; directories are not directly supported, so
+use a ZIP or configured artifact root. Report actual CLI outcomes, and do not
+register source edits, secrets, or temporary files. No project/global user
+configuration is mutated. OpenCode's private config uses singular `plugin`,
+`skills.paths`, and `instructions`.
+
+- Tests cover generated skills/config and launch wiring. A follow-up made the
+  manager-artifacts test deterministic by setting/restoring `HOME` and `SHELL`
+  and locating fake CLIs under the runtime lookup directory; no production
+  behavior changed.
+- Five focused suites — **22 tests passed**; lint and `git diff --check`
+  passed. Server typecheck remains blocked by existing Fastify cookie/CSRF/
+  WebSocket typing errors in `apps/server/src/plugins/auth.ts` and
+  `apps/server/src/terminal/stream.ts`.
+- No commit.
+
+## 2026-12-29 — artifact handoff and SSH bulk-action follow-up
+
+OpenCode artifact handoff now embeds a generation-scoped absolute CLI path;
+the CLI locates private context relative to its executable when the agent
+child environment is sanitized. Registration was regression-tested with a
+sanitized child environment. Already-running runtimes cannot safely retrofit
+loaded instructions: if generation context is missing, restart the terminal
+through Workdeck. No tmux session was killed or reset.
+
+Bulk Stop all / Restart all summaries use the existing toast with succeeded,
+failed, and skipped counts plus failure detail. Both actions are disabled on
+SSH unless the connection is exactly `connected`; local behavior is preserved.
+
+- Server runtime/manager/artifact/SSH tests — **53 passed**; WorkspacePage —
+  **85 passed**. Web typecheck and lint passed.
+- Server typecheck remains blocked by existing `auth.ts` cookie/CSRF and
+  `stream.ts` WebSocket typing errors. Bounded `git diff --check` passed.
+- No commit.
+
+## 2026-12-29 — live managed OpenCode artifact registration retry
+
+Retried the existing `workdeck-artifact-handoff-smoke-test-20261228.zip`
+through live managed OpenCode. Workdeck CLI output: `Registered 1 artifact; 0
+failed.` Only that ZIP was registered. UI visibility was not independently
+checked; the result confirms CLI registration only.
+
+## 2026-12-29 — fix: Activity filters and detail wrapping
+
+Fixed Activity filtering so `unread=true` returns unread events only, while
+`false` or an omitted value returns all events (read and unread). Long artifact
+detail text now wraps within the Activity card and remains accessible.
+
+- Server Activity tests — **3 passed**; web ActivityDrawer/hook tests — **38
+  passed**; web typecheck, lint, and diff check passed. Tests cover both filter
+  states and UI All/Unread switching.
+- Server typecheck remains blocked by pre-existing errors in `auth.ts` and
+  `stream.ts`. No commit.
+
+## 2026-12-29 — follow-up: Activity notifications popover
+
+The Activity bell now opens a compact anchored **Notifications** popover with
+All/Unread filters, recent items, and close/Escape behavior. **See all** opens
+the existing full Activity drawer. Artifact notifications open **Artifacts**
+and mark the notification read instead of showing the generic terminal
+association message. `docs/UI-UX.md` was updated; the immutable reference and
+`original.css` were untouched.
+
+- Focused WorkspacePage/ActivityDrawer run — **25 files, 340 tests passed**
+  (full web suite; nonfatal jsdom canvas warning). Web typecheck, lint, and
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-29 — follow-up: Activity and Artifacts popover sizing
+
+Activity and Artifacts topbar controls now open taller, viewport-bounded,
+internally scrollable popovers with no visible **See all** CTA. Accessible
+header actions retain access to the full Activity and Artifacts drawers.
+Activity filters/read semantics and the full artifact list/download remain.
+Production UI-UX docs were updated; the immutable reference and `original.css`
+were untouched.
+
+- Focused WorkspacePage/ActivityDrawer/ArtifactsDrawer/mobile ArtifactsDrawer
+  tests — **118 passed**; web typecheck, root lint, and bounded diff check passed.
+- No commit.
+
+## 2026-12-29 — follow-up: popover sizing and artifact filename wrapping
+
+Activity and Artifacts popovers now size to their content, with a
+viewport-bounded maximum height and internal scrolling only when needed.
+Diagonal expand arrows were removed; discreet accessible History actions retain
+the full drawers. Long artifact filenames wrap within cards and remain fully
+available through `title` and `aria`. UI-UX docs already describe this behavior
+and were not changed this round.
+
+- ActivityDrawer/ArtifactsDrawer/WorkspacePage tests — **3 files, 114 passed**;
+  web typecheck, lint, and bounded diff check passed.
+- No commit.
+
+## 2026-12-29 — follow-up: topbar Artifacts opens drawer directly
+
+Restored the topbar **Artifacts** control to open the full Artifacts drawer
+directly, with no Artifacts popover. **Notifications** remains a compact,
+content-sized popover with a discreet accessible **History** action for the
+full Activity drawer. Artifact filename wrapping and list/download behavior are
+preserved; `docs/UI-UX.md` was updated.
+
+- WorkspacePage/ActivityDrawer/ArtifactsDrawer tests — **3 files, 114 passed**;
+  web typecheck, lint, design-reference checksum verification, and bounded
+  `git diff --check` passed.
+- No commit.
+
+## 2026-12-29 — follow-up: dismiss popovers and drawers on outside click
+
+Outside pointer clicks now dismiss the Notifications popover, full Activity
+history drawer, and Artifacts drawer; inside clicks do not. Escape and close
+controls are preserved. Artifact roots dialog interactions are excluded.
+
+- Focused WorkspacePage/ActivityDrawer/ArtifactsDrawer tests — **117 passed**;
+  web typecheck, lint, and bounded `git diff --check` passed.
+- No commit.

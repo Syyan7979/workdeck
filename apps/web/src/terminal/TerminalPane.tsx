@@ -4,6 +4,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { WsServerFrameSchema, type Terminal as TerminalModel, type WsClientFrame } from '@workdeck/shared';
 import { ApiError, requestAttachTicket } from '../api/client';
+import { showToast } from '../components/toast';
 
 declare global {
   interface Window {
@@ -18,6 +19,8 @@ declare global {
 export interface TerminalPaneProps {
   projectId: string;
   terminal: TerminalModel;
+  /** Incremented for explicit user selection; never implies mount autofocus. */
+  focusRequest?: { terminalId: string; sequence: number } | null | undefined;
   /**
    * Optional imperative send-path (G2 mobile helper keys): while the pane is
    * attached, `inputHandle.current` is a `{send(data)}` object that writes
@@ -82,6 +85,7 @@ const XTERM_THEME = {
 export default function TerminalPane({
   projectId,
   terminal,
+  focusRequest = null,
   inputHandle,
   onRestartTerminal,
   hostConnected = true,
@@ -92,6 +96,35 @@ export default function TerminalPane({
   const [status, setStatus] = useState<PaneStatus>('connecting');
   const [revoked, setRevoked] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const attachReady = useRef(false);
+  const terminalInstance = useRef<Terminal | null>(null);
+  const pendingFocusRequest = useRef(focusRequest);
+
+  const focusIfSelectionStillOwnsFocus = (term: Terminal): void => {
+    const request = pendingFocusRequest.current;
+    if (isMobileViewport() || request === null || request.terminalId !== terminal.id) {
+      return;
+    }
+    const active = document.activeElement;
+    const selectedCard = active instanceof HTMLElement && active.closest('.terminal-card') !== null;
+    if (active === document.body || active === document.documentElement || selectedCard) {
+      term.focus();
+    }
+    pendingFocusRequest.current = null;
+  };
+
+  useEffect(() => {
+    if (focusRequest === null) {
+      return;
+    }
+    pendingFocusRequest.current = focusRequest;
+    if (focusRequest.terminalId === terminal.id && attachReady.current) {
+      const term = terminalInstance.current;
+      if (term !== null) {
+        focusIfSelectionStillOwnsFocus(term);
+      }
+    }
+  }, [focusRequest, terminal.id]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -99,6 +132,7 @@ export default function TerminalPane({
       return;
     }
     setStatus('connecting');
+    attachReady.current = false;
     setRevoked(false);
     setErrorMessage(null);
     if (!workdeckAccessEnabled) {
@@ -120,9 +154,64 @@ export default function TerminalPane({
       cursorBlink: true,
       theme: XTERM_THEME,
     });
+    const copySelection = (): void => {
+      if (!term.hasSelection()) {
+        return;
+      }
+      try {
+        const clipboard = navigator.clipboard;
+        if (clipboard === undefined || clipboard === null || typeof clipboard.writeText !== 'function') {
+          showToast('Clipboard access unavailable.');
+          return;
+        }
+        void clipboard.writeText(term.getSelection()).then(
+          () => undefined,
+          () => showToast('Clipboard access denied.'),
+        );
+      } catch {
+        showToast('Clipboard access denied.');
+      }
+    };
+    let selectionGesture = false;
+    let selectionCopyFrame: number | null = null;
+    const onSelectionStart = (): void => {
+      selectionGesture = true;
+    };
+    const onSelectionRelease = (): void => {
+      if (selectionGesture) {
+        if (selectionCopyFrame !== null) {
+          cancelAnimationFrame(selectionCopyFrame);
+        }
+        selectionCopyFrame = requestAnimationFrame(() => {
+          selectionCopyFrame = null;
+          copySelection();
+        });
+      }
+      selectionGesture = false;
+    };
+    const onContextMenu = (event: Event): void => event.preventDefault();
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== 'keydown') {
+        return true;
+      }
+      const key = event.key.toLowerCase();
+      const copy = key === 'c' && (event.metaKey || (event.ctrlKey && event.shiftKey));
+      const ctrlC = key === 'c' && event.ctrlKey && !event.metaKey;
+      if (copy || (ctrlC && term.hasSelection())) {
+        copySelection();
+        return false;
+      }
+      return true;
+    });
+    terminalInstance.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    host.addEventListener('mousedown', onSelectionStart);
+    host.addEventListener('touchstart', onSelectionStart);
+    document.addEventListener('mouseup', onSelectionRelease, true);
+    document.addEventListener('touchend', onSelectionRelease, true);
+    host.addEventListener('contextmenu', onContextMenu, true);
     try {
       fit.fit();
     } catch {
@@ -252,6 +341,7 @@ export default function TerminalPane({
                 }
                 reattached = true;
                 setStatus('attached');
+                attachReady.current = true;
                 try {
                   fit.fit();
                 } catch {
@@ -260,6 +350,8 @@ export default function TerminalPane({
                 sendResize();
                 if (isMobileViewport()) {
                   focusTerminalInput();
+                } else {
+                  focusIfSelectionStillOwnsFocus(term);
                 }
                 stopPing();
                 pingTimer = setInterval(() => sendControl({ type: 'ping' }), PING_INTERVAL_MS);
@@ -405,6 +497,8 @@ export default function TerminalPane({
 
     return () => {
       disposed = true;
+      attachReady.current = false;
+      terminalInstance.current = null;
       stopPing();
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer);
@@ -415,6 +509,14 @@ export default function TerminalPane({
       visualViewport?.removeEventListener('resize', onViewportChange);
       visualViewport?.removeEventListener('scroll', onViewportChange);
       window.removeEventListener('resize', onViewportChange);
+      document.removeEventListener('mouseup', onSelectionRelease, true);
+      document.removeEventListener('touchend', onSelectionRelease, true);
+      host.removeEventListener('mousedown', onSelectionStart);
+      host.removeEventListener('touchstart', onSelectionStart);
+      host.removeEventListener('contextmenu', onContextMenu, true);
+      if (selectionCopyFrame !== null) {
+        cancelAnimationFrame(selectionCopyFrame);
+      }
       if (viewportStyleApplied) {
         if (previousViewportHeight === '') {
           rootStyle.removeProperty('--wd-viewport-height');

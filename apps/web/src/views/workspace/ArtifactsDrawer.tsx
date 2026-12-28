@@ -6,7 +6,7 @@
  * archive entry names, safe raster images, or metadata-only fallback).
  * No sample artifact data or simulated downloads exist in this component.
  */
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Terminal } from '@workdeck/shared';
 import { ApiError, artifactDownloadUrl } from '../../api/client';
 import {
@@ -183,6 +183,7 @@ export default function ArtifactsDrawer({
   onOpenTerminal,
 }: ArtifactsDrawerProps) {
   const [rootsOpen, setRootsOpen] = useState(false);
+  const panelRef = useRef<HTMLElement>(null);
   const view = useUiStore((state) => state.workspace.artifactView);
   const setArtifactScope = useUiStore((state) => state.setArtifactScope);
   const setArtifactType = useUiStore((state) => state.setArtifactType);
@@ -202,6 +203,15 @@ export default function ArtifactsDrawer({
 
   const imageBlob = previewQuery.data?.kind === 'image' ? previewQuery.data.blob : null;
   const imageUrl = useBlobUrl(imageBlob);
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (rootsOpen) return;
+      if (event.target instanceof Node && !panelRef.current?.contains(event.target)) onClose();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [onClose, rootsOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -611,7 +621,7 @@ export default function ArtifactsDrawer({
 
   return (
     <>
-      <aside className="artifact-panel" aria-label="Artifacts">
+      <aside ref={panelRef} className="artifact-panel" aria-label="Artifacts">
         {head}
         {panelContent}
       </aside>

@@ -222,6 +222,12 @@ function click(element: Element | null | undefined): void {
   });
 }
 
+function pointerDown(target: EventTarget): void {
+  act(() => {
+    target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  });
+}
+
 function clickCheckbox(element: Element | null | undefined): void {
   if (element === null || element === undefined) {
     throw new Error('checkbox target not found');
@@ -346,6 +352,14 @@ describe('artifact display helpers', () => {
 });
 
 describe('artifact list view', () => {
+  it('dismisses only when the pointer goes down outside the drawer', () => {
+    renderDrawer();
+    pointerDown(container!.querySelector('.artifact-head')!);
+    expect(onClose).not.toHaveBeenCalled();
+    pointerDown(document.body);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('renders real rows newest-first with metadata, filters, anchors and production empty selection state', () => {
     api.state.artifacts = [
       makeArtifact({

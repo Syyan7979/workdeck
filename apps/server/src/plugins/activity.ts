@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, isNotNull, isNull, lte } from 'drizzle-orm';
+import { and, desc, eq, isNull, lte } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
 import fp from 'fastify-plugin';
 import {
@@ -207,7 +207,6 @@ const plugin: FastifyPluginAsync<Options> = async (app, database) => {
     }
     const conditions = [eq(activityTable.projectId, projectId)];
     if (unread === true) conditions.push(isNull(activityTable.readAt));
-    if (unread === false) conditions.push(isNotNull(activityTable.readAt));
     if (cursor) conditions.push(lte(activityTable.observedAt, cursor.observedAt));
     const rows = database.db.select().from(activityTable).where(and(...conditions))
       .orderBy(desc(activityTable.observedAt), desc(activityTable.id)).all()

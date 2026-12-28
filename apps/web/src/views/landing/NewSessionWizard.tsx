@@ -26,6 +26,7 @@ import {
 } from '../../api/hooks';
 import Icon from '../../components/Icon';
 import ModalShell from '../../components/ModalShell';
+import SecretInput from '../../components/SecretInput';
 import { showToast } from '../../components/toast';
 import { useUiStore } from '../../store/ui';
 import { basename } from './format';
@@ -387,6 +388,13 @@ export default function NewSessionWizard() {
       }
       foot={
         <>
+          {wizard.step === 1 && wizard.kind === 'ssh' && ['password', 'key_passphrase'].includes(draft?.challenges?.[challengeIndex]?.kind ?? '') ? (
+            <div className="ssh-challenge-actions">
+              <button type="button" className="ghost" onClick={closeWizard}>Cancel</button>
+              <button type="submit" form="wd-wizard-challenge-form" className="primary" disabled={connectionBusy}>Submit</button>
+            </div>
+          ) : (
+            <>
             {wizard.step === 1 ? (
             <button type="button" className="ghost" onClick={closeWizard}>
               Cancel
@@ -403,6 +411,8 @@ export default function NewSessionWizard() {
           <button type="button" className="primary" disabled={creating || connectionBusy} onClick={onPrimary}>
             {wizard.step === 3 ? 'Create session' : 'Continue'}
           </button>
+            </>
+          )}
         </>
       }
     >
@@ -459,8 +469,8 @@ export default function NewSessionWizard() {
             {draft?.challenges?.[challengeIndex] && <div className="field" role="group" aria-label="SSH verification challenge">
               <div>{draft.challenges[challengeIndex]?.kind === 'host_key_fingerprint' ? 'Verify host fingerprint' : draft.challenges[challengeIndex]?.kind === 'host_key_changed' ? 'WARNING: Host key changed' : draft.challenges[challengeIndex]?.kind === 'password' ? 'SSH password' : 'Key passphrase'}</div>
               {draft.challenges[challengeIndex]?.fingerprint && <strong>Fingerprint: {draft.challenges[challengeIndex]?.fingerprint}</strong>}
-              {['password','key_passphrase'].includes(draft.challenges[challengeIndex]?.kind ?? '') && <input type="password" autoComplete="new-password" aria-label="SSH secret" value={secret} onChange={e => setSecret(e.target.value)} />}
-              {['host_key_fingerprint','host_key_changed'].includes(draft.challenges[challengeIndex]?.kind ?? '') ? <><button type="button" onClick={() => void respondChallenge(true)}>Accept fingerprint</button><button type="button" onClick={() => void respondChallenge(false)}>Reject</button></> : <button type="button" onClick={() => void respondChallenge(true)}>Submit securely</button>}
+               {['password','key_passphrase'].includes(draft.challenges[challengeIndex]?.kind ?? '') && <form id="wd-wizard-challenge-form" onSubmit={event => { event.preventDefault(); void respondChallenge(true); }}><label htmlFor="wd-wizard-secret">{draft.challenges[challengeIndex]?.kind === 'password' ? 'SSH password' : 'Key passphrase'}</label><SecretInput key={draft.challenges[challengeIndex]?.challengeId} id="wd-wizard-secret" label={draft.challenges[challengeIndex]?.kind === 'password' ? 'SSH password' : 'Key passphrase'} value={secret} onChange={setSecret} disabled={connectionBusy} /></form>}
+               {['host_key_fingerprint','host_key_changed'].includes(draft.challenges[challengeIndex]?.kind ?? '') && <><button type="button" onClick={() => void respondChallenge(true)}>Accept fingerprint</button><button type="button" onClick={() => void respondChallenge(false)}>Reject</button></>}
             </div>}
             {draft?.state === 'failed' || draft?.state === 'error' ? <button type="button" onClick={() => { setDraft(null); setError(null); }}>Retry SSH connection</button> : null}
           </div>}

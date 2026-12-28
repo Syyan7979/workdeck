@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabase } from '@workdeck/database';
 import type { LightMyRequestResponse } from 'fastify';
 import type { ArtifactList, Operation, Project, Terminal } from '@workdeck/shared';
 import { startSshd, type SshdHarness } from '../ssh-harness/sshd.js';
@@ -315,6 +316,10 @@ describe('artifact CLI context over a real sshd target', () => {
         { dataDir: harness.dataDir },
       );
       expect(hasSessionAfterStop.code).not.toBe(0);
+      await expect(manager.killRemoteSession(host, projectId, terminalId)).resolves.toBeUndefined();
+      await expect(
+        manager.killRemoteSession({ ...host, port: 1 }, projectId, terminalId),
+      ).rejects.toMatchObject({ code: 'TMUX_UNAVAILABLE' });
 
       await manager.ensureRemoteSession(
         host,
@@ -337,6 +342,44 @@ describe('artifact CLI context over a real sshd target', () => {
         terminalId,
       );
       expect(fs.existsSync(remoteDecoy)).toBe(true);
+
+      const fixtureDb = createDatabase(test.dbPath);
+      try {
+        fixtureDb.sqlite
+          .prepare('UPDATE hosts SET port = 1 WHERE id = (SELECT host_id FROM projects WHERE id = ?)')
+          .run(projectId);
+        const failedDelete = await inject(
+          'DELETE',
+          `/api/v1/projects/${projectId}/terminals/${terminalId}?confirmedStop=true`,
+        );
+        // ECONNREFUSED is a genuine transport failure; runTarget leaves its
+        // non-numeric errno intact, and the API reports it as INTERNAL_ERROR.
+        expect(failedDelete.statusCode).not.toBe(202);
+        expect(failedDelete.json()).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
+        expect(
+          fixtureDb.sqlite.prepare('SELECT id FROM terminals WHERE id = ?').get(terminalId),
+        ).toBeDefined();
+
+        fixtureDb.sqlite
+          .prepare('UPDATE hosts SET port = ? WHERE id = (SELECT host_id FROM projects WHERE id = ?)')
+          .run(harness.port, projectId);
+        await runTarget(
+          host,
+          [...socketArgs, 'kill-session', '-t', remoteSession],
+          { dataDir: harness.dataDir },
+        ).catch(() => undefined);
+        const absentDelete = await inject(
+          'DELETE',
+          `/api/v1/projects/${projectId}/terminals/${terminalId}?confirmedStop=true`,
+        );
+        expect(absentDelete.statusCode, absentDelete.body).toBe(202);
+        expect((absentDelete.json() as Operation).state).toBe('succeeded');
+        expect(
+          fixtureDb.sqlite.prepare('SELECT id FROM terminals WHERE id = ?').get(terminalId),
+        ).toBeUndefined();
+      } finally {
+        fixtureDb.sqlite.close();
+      }
 
       await manager.dispose();
       expect(fs.existsSync(path.join(remoteTerminalBase, secondGen))).toBe(false);

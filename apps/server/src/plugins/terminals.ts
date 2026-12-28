@@ -63,6 +63,7 @@ import { performIdempotentOperation } from '../operation-runner.js';
 import { toOperationDTO } from '../serialize.js';
 import { forgetProcessState, noteProcessState } from '../terminal/observe.js';
 import { resolveDataDir, TmuxManager } from '../terminal/manager.js';
+import { runtimeLookupScript } from '../target/runtime-path.js';
 import { withTerminalLifecycleLock } from '../terminal/lifecycle-lock.js';
 import { requireAuth } from './auth.js';
 import { loadTerminalDTO } from './operations.js';
@@ -380,7 +381,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
 
       const runtimeBinary = body.launch.runtime === 'claude' ? 'claude' : body.launch.runtime === 'opencode' ? 'opencode' : null;
       if (runtimeBinary !== null) {
-        const available = await runTarget(host, ['sh', '-c', 'command -v "$1" >/dev/null 2>&1', 'wd', runtimeBinary], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
+        const available = await runTarget(host, ['sh', '-c', runtimeLookupScript(), 'wd', runtimeBinary], { dataDir: options.dataDir ?? resolveDataDir(), control: true });
         if (available.code !== 0) throw new AppError(ERROR_CODES.RUNTIME_NOT_FOUND, `Runtime '${runtimeBinary}' is not installed on the target.`, { status: 422 });
       }
       if (body.launch.runtime === 'custom' && body.launch.command.trim() === '') {

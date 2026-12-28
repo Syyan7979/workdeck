@@ -327,7 +327,7 @@ export default function NewTerminalModal({ project, onClose, onCreated, workdeck
       <div className="field">
         <label>Launch with</label>
         <div className="runtime-grid">
-          <button type="button" className="chosen">
+          <button type="button" className={runtime === 'shell' ? 'chosen' : ''} onClick={() => setRuntime('shell')}>
             Default shell
           </button>
           <button type="button" className={runtime === 'claude' ? 'chosen' : ''} onClick={() => setRuntime('claude')} title="Availability is verified by the server at launch">

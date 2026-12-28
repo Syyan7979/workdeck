@@ -24,9 +24,11 @@ import type { TmuxManager } from './manager.js';
 /** terminalId → last backend observation of its tmux session. */
 const observedProcess = new Map<string, ProcessState>();
 
-/** Record what the backend observed about a terminal's live process. */
-export function noteProcessState(terminalId: string, state: ProcessState): void {
+/** Record what the backend observed; return whether the observation changed. */
+export function noteProcessState(terminalId: string, state: ProcessState): boolean {
+  const changed = observedProcess.get(terminalId) !== state;
   observedProcess.set(terminalId, state);
+  return changed;
 }
 
 /** Drop the observation for a removed terminal. */

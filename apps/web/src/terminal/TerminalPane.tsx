@@ -195,6 +195,10 @@ export default function TerminalPane({
         return true;
       }
       const key = event.key.toLowerCase();
+      const paste = key === 'v' && (event.ctrlKey || event.metaKey);
+      if (paste) {
+        return false;
+      }
       const copy = key === 'c' && (event.metaKey || (event.ctrlKey && event.shiftKey));
       const ctrlC = key === 'c' && event.ctrlKey && !event.metaKey;
       if (copy || (ctrlC && term.hasSelection())) {

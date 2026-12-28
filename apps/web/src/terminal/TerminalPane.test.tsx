@@ -55,6 +55,7 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
 
     paste(text: string) {
       this.pasted.push(text);
+      this.emitData(text);
     }
 
     write(data: string | Uint8Array) {
@@ -69,12 +70,10 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
       this.textarea = document.createElement('textarea');
       this.textarea.className = 'xterm-helper-textarea';
       this.textarea.addEventListener('keydown', (event) => {
-        if (this.keyHandler?.(event) === false) {
-          event.preventDefault();
-        }
+        this.keyHandler?.(event as KeyboardEvent);
       });
       this.textarea.addEventListener('paste', (event) => {
-        const text = (event as ClipboardEvent).clipboardData?.getData('text') ?? '';
+        const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
         if (text.length > 0) {
           this.paste(text);
         }
@@ -745,22 +744,28 @@ it('copies the exact selection and lets native paste events deliver clipboard te
   const term = currentTerm();
   term.selection = '  exact selected terminal\r\ntext  ';
   await act(async () => {
-    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(false);
     await Promise.resolve();
   });
   expect(writeText).toHaveBeenCalledWith('  exact selected terminal\r\ntext  ');
-  expect(dispatchTerminalKey(term, 'v', { ctrlKey: true }).defaultPrevented).toBe(false);
+  const ctrlPaste = dispatchTerminalKey(term, 'v', { ctrlKey: true });
+  expect(term.keyHandler?.(ctrlPaste)).toBe(false);
+  expect(ctrlPaste.defaultPrevented).toBe(false);
   const nativePaste = new Event('paste', { bubbles: true, cancelable: true });
   Object.defineProperty(nativePaste, 'clipboardData', {
-    value: { getData: (type: string) => (type === 'text' ? systemClipboard : '') },
+    value: { getData: (type: string) => (type === 'text/plain' ? systemClipboard : '') },
   });
   term.textarea?.dispatchEvent(nativePaste);
   expect(term.pasted).toEqual(['  exact selected terminal\r\ntext  ']);
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('  exact selected terminal\r\ntext  '));
 
-  expect(dispatchTerminalKey(term, 'c', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
-  expect(dispatchTerminalKey(term, 'c', { metaKey: true }).defaultPrevented).toBe(true);
-  expect(dispatchTerminalKey(term, 'v', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
-  expect(dispatchTerminalKey(term, 'v', { metaKey: true }).defaultPrevented).toBe(false);
+  expect(dispatchTerminalKey(term, 'c', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+  expect(dispatchTerminalKey(term, 'c', { metaKey: true }).defaultPrevented).toBe(false);
+  for (const modifiers of [{ ctrlKey: true, shiftKey: true }, { metaKey: true }]) {
+    const pasteKey = dispatchTerminalKey(term, 'v', modifiers);
+    expect(term.keyHandler?.(pasteKey)).toBe(false);
+    expect(pasteKey.defaultPrevented).toBe(false);
+  }
   term.selection = '';
   expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(false);
   term.emitData('\x03');
@@ -808,7 +813,7 @@ it('suppresses the native terminal context menu and reports clipboard write reje
 
   term.selection = 'selected';
   await act(async () => {
-    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(dispatchTerminalKey(term, 'c', { ctrlKey: true }).defaultPrevented).toBe(false);
     await Promise.resolve();
     await Promise.resolve();
   });

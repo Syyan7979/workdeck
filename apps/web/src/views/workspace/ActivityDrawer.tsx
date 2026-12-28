@@ -7,22 +7,20 @@ interface ActivityDrawerProps {
   terminals: Terminal[];
   onClose(): void;
   onSelect(activity: Activity): void;
-  mode?: 'drawer' | 'popover';
-  onOpenFullView?(): void;
 }
 
 function eventTime(value: string): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
 }
 
-export default function ActivityDrawer({ projectId, terminals, onClose, onSelect, mode = 'drawer', onOpenFullView }: ActivityDrawerProps) {
+export default function ActivityDrawer({ projectId, terminals, onClose, onSelect }: ActivityDrawerProps) {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const feed = useActivity(projectId, unreadOnly);
   const markRead = useMarkActivityRead();
   const markAll = useMarkAllActivityRead();
   const panelRef = useRef<HTMLElement>(null);
-  const activity = feed.data;
-  const popover = mode === 'popover';
+  const activity = feed.data?.pages.flatMap((page) => page.items) ?? [];
+  const unreadCount = feed.data?.pages[0]?.unreadCount ?? 0;
 
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
@@ -33,7 +31,6 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
   }, [onClose]);
 
   useEffect(() => {
-    if (!popover) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
@@ -42,7 +39,7 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, popover]);
+  }, [onClose]);
 
   function handleEvent(event: Activity): void {
     if (event.readAt === null) markRead.mutate({ projectId, eventId: event.id });
@@ -50,33 +47,29 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
   }
 
   return (
-    <aside ref={panelRef} className={`activity-panel${popover ? ' activity-popover' : ''}`}
-      data-max-height={popover ? 'calc(100dvh - 72px)' : undefined}
-      data-scrollable={popover ? 'true' : undefined}
-      role={popover ? 'dialog' : undefined}
-      aria-label={popover ? 'Notifications' : 'Project activity'}
-      aria-modal={popover ? false : undefined}>
+    <aside id="notifications-popover" ref={panelRef} className="activity-panel activity-popover"
+      aria-label="Notifications" role="region">
       <div className="activity-head">
         <div className="row">
-          <h2 className="grow">{popover ? 'Notifications' : 'Activity'}</h2>
-          {popover ? <button type="button" className="ghost popover-history" aria-label="Open full activity history" title="History" onClick={onOpenFullView}>History</button> : null}
-          <button type="button" className="icon ghost" aria-label={popover ? 'Close notifications' : 'Close activity'} onClick={onClose}>×</button>
+          <h2 className="grow">Notifications</h2>
+          <button type="button" className="icon ghost" aria-label="Close notifications" onClick={onClose}>×</button>
         </div>
         <div className="row" style={{ justifyContent: 'space-between', marginTop: 12 }}>
           <div className="activity-tabs" role="tablist" aria-label="Activity filter">
             <button type="button" role="tab" aria-selected={!unreadOnly} className={!unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(false)}>All</button>
             <button type="button" role="tab" aria-selected={unreadOnly} className={unreadOnly ? 'active' : ''} onClick={() => setUnreadOnly(true)}>Unread</button>
           </div>
-          {popover ? null : <button type="button" className="ghost" disabled={!activity?.unreadCount || markAll.isPending}
+          <span className="activity-unread-count" aria-live="polite">{unreadCount} unread</span>
+          <button type="button" className="ghost" disabled={!unreadCount || markAll.isPending}
             onClick={() => markAll.mutate({ projectId, through: new Date().toISOString() })}>
-            Mark all read
-          </button>}
+            {markAll.isPending ? 'Marking…' : 'Mark all read'}
+          </button>
         </div>
       </div>
       <div className="activity-feed">
-        {feed.isPending ? <div className="activity-empty">Loading activity…</div> : null}
-        {feed.isError ? <div className="activity-empty">Activity could not be loaded.</div> : null}
-        {activity?.items.map((event) => {
+        {feed.isPending ? <div className="activity-empty" role="status">Loading notifications…</div> : null}
+        {feed.isError ? <div className="activity-empty" role="alert">Notifications could not be loaded. <button type="button" className="ghost" onClick={() => void feed.refetch()}>Retry</button></div> : null}
+        {activity.map((event) => {
           const isArtifactActivity = event.kind === 'artifacts_available';
           const available = event.terminalId !== null && terminals.some((terminal) => terminal.id === event.terminalId);
           const targetName = isArtifactActivity
@@ -105,7 +98,12 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
             </button>
           );
         })}
-        {activity && activity.items.length === 0 ? <div className="activity-empty">No activity yet.</div> : null}
+        {!feed.isPending && !feed.isError && activity.length === 0 ? <div className="activity-empty">No notifications yet.</div> : null}
+        {feed.hasNextPage ? <button type="button" className="ghost activity-older" disabled={feed.isFetchingNextPage}
+          onClick={() => void feed.fetchNextPage()}>
+          {feed.isFetchingNextPage ? 'Loading older notifications…' : feed.isFetchNextPageError ? 'Retry loading older notifications' : 'Load older notifications'}
+        </button> : null}
+        {feed.isFetchNextPageError ? <p className="activity-page-error" role="alert">Older notifications could not be loaded.</p> : null}
       </div>
     </aside>
   );

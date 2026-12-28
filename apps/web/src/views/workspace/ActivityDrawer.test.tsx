@@ -17,7 +17,13 @@ const api = vi.hoisted(() => {
   const queryFilters: boolean[] = [];
   const state: {
     activities: Activity[];
-  } = { activities: [] };
+    pages: Activity[][];
+    pending: boolean;
+    error: boolean;
+    nextError: boolean;
+    fetchingNext: boolean;
+    hasNext: boolean;
+  } = { activities: [], pages: [], pending: false, error: false, nextError: false, fetchingNext: false, hasNext: false };
   const mutation = (name: string) => ({
     mutate: (vars: unknown) => {
       calls.push({ name, vars });
@@ -31,13 +37,14 @@ vi.mock('../../api/hooks', () => ({
   useActivity: (_projectId: string, unread: boolean) => {
     api.queryFilters.push(unread);
     return {
-      data: {
-        items: api.state.activities.filter((item) => !unread || item.readAt === null),
-        unreadCount: api.state.activities.filter((item) => item.readAt === null).length,
-        nextCursor: null,
-      },
-      isPending: false,
-      isError: false,
+      data: { pages: api.state.pages.map((items) => ({ items: items.filter((item) => !unread || item.readAt === null), unreadCount: api.state.activities.filter((item) => item.readAt === null).length, nextCursor: null })) },
+      isPending: api.state.pending,
+      isError: api.state.error,
+      hasNextPage: api.state.hasNext,
+      isFetchingNextPage: api.state.fetchingNext,
+      isFetchNextPageError: api.state.nextError,
+      fetchNextPage: () => { api.calls.push({ name: 'fetchNextPage', vars: null }); },
+      refetch: () => { api.calls.push({ name: 'refetch', vars: null }); },
     };
   },
   useMarkActivityRead: () => api.mutation('markActivityRead'),
@@ -95,7 +102,7 @@ let root: Root | null = null;
 let onSelect: Mock;
 let onClose: Mock;
 
-function renderDrawer(mode: 'drawer' | 'popover' = 'drawer'): void {
+function renderDrawer(): void {
   onSelect = vi.fn();
   onClose = vi.fn();
   container = document.createElement('div');
@@ -106,7 +113,6 @@ function renderDrawer(mode: 'drawer' | 'popover' = 'drawer'): void {
       <ActivityDrawer
         projectId="p1"
         terminals={[makeTerminal(), makeTerminal({ id: 't2', name: 'Props' })]}
-        mode={mode}
         onClose={() => onClose()}
         onSelect={(activity) => onSelect(activity)}
       />,
@@ -133,6 +139,12 @@ beforeEach(() => {
   api.calls.length = 0;
   api.queryFilters.length = 0;
   api.state.activities = [];
+  api.state.pages = [];
+  api.state.pending = false;
+  api.state.error = false;
+  api.state.nextError = false;
+  api.state.fetchingNext = false;
+  api.state.hasNext = false;
 });
 
 afterEach(async () => {
@@ -147,17 +159,20 @@ afterEach(async () => {
   root = null;
 });
 
-describe('ActivityDrawer artifact routing', () => {
-  it.each(['popover', 'drawer'] as const)('dismisses the %s only on outside pointer down', (mode) => {
-    renderDrawer(mode);
+describe('notification popover', () => {
+  it('dismisses only on outside pointer down and Escape', () => {
+    renderDrawer();
     pointerDown(container!.querySelector('.activity-panel')!);
     expect(onClose).not.toHaveBeenCalled();
     pointerDown(document.body);
     expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 
   it('switches between all and unread query filters', () => {
     api.state.activities = [artifactActivity, { ...runtimeActivity, readAt: '2026-12-19T07:01:00.000Z' }];
+    api.state.pages = [api.state.activities];
     renderDrawer();
     expect(container?.querySelectorAll('.activity-event')).toHaveLength(2);
     click(container?.querySelectorAll('[role="tab"]')[1]);
@@ -168,9 +183,23 @@ describe('ActivityDrawer artifact routing', () => {
     expect(container?.querySelectorAll('.activity-event')).toHaveLength(2);
   });
 
+  it('shows the global unread count and submits mark-all-read with a server cutoff', () => {
+    api.state.activities = [artifactActivity];
+    api.state.pages = [[artifactActivity]];
+    renderDrawer();
+    expect(container?.querySelector('.activity-unread-count')?.textContent).toBe('1 unread');
+    const markAll = [...(container?.querySelectorAll('button') ?? [])]
+      .find((button) => button.textContent?.includes('Mark all read'));
+    click(markAll);
+    const call = api.calls.find((entry) => entry.name === 'markAllActivityRead');
+    expect(call?.vars).toMatchObject({ projectId: 'p1' });
+    expect(Number.isNaN(Date.parse((call?.vars as { through: string }).through))).toBe(false);
+  });
+
   it('keeps long artifact details intact and marks them for wrapping inside the card', () => {
     const detail = `Artifact: ${'very-long-filename-without-spaces-'.repeat(12)}.json`;
     api.state.activities = [{ ...artifactActivity, title: detail, detail }];
+    api.state.pages = [api.state.activities];
     renderDrawer();
     const event = container?.querySelector<HTMLButtonElement>('.activity-event');
     expect(event?.textContent).toContain(detail);
@@ -181,6 +210,7 @@ describe('ActivityDrawer artifact routing', () => {
 
   it('marks artifact activity read and delivers the event without treating it as a shell target', () => {
     api.state.activities = [artifactActivity];
+    api.state.pages = [api.state.activities];
     renderDrawer();
     const event = container?.querySelector<HTMLButtonElement>('.activity-event');
     expect(event?.getAttribute('aria-label')).toContain('Artifacts available');
@@ -196,6 +226,7 @@ describe('ActivityDrawer artifact routing', () => {
 
   it('keeps runtime activity unavailable labeling and read marking unchanged', () => {
     api.state.activities = [runtimeActivity];
+    api.state.pages = [api.state.activities];
     renderDrawer();
     const event = container?.querySelector<HTMLButtonElement>('.activity-event');
     expect(event?.textContent).toContain('Unavailable');
@@ -218,10 +249,46 @@ describe('ActivityDrawer artifact routing', () => {
         detail: 'Project file registered.',
       },
     ];
+    api.state.pages = [api.state.activities];
     renderDrawer();
     const event = container?.querySelector<HTMLButtonElement>('.activity-event');
     expect(event?.textContent).toContain('Project');
     expect(event?.textContent).not.toContain('Unavailable');
     expect(event?.getAttribute('aria-label')).toContain('Project artifacts');
+  });
+
+  it('flattens loaded pages and exposes older-page loading and retry affordances', () => {
+    api.state.activities = [artifactActivity, runtimeActivity];
+    api.state.pages = [[artifactActivity], [runtimeActivity]];
+    api.state.hasNext = true;
+    renderDrawer();
+    expect(container?.querySelectorAll('.activity-event')).toHaveLength(2);
+    const older = container?.querySelector<HTMLButtonElement>('.activity-older');
+    expect(older?.textContent).toContain('Load older');
+    click(older);
+    expect(api.calls.at(-1)?.name).toBe('fetchNextPage');
+    api.state.fetchingNext = true;
+    act(() => root?.render(<ActivityDrawer projectId="p1" terminals={[makeTerminal()]} onClose={() => onClose()} onSelect={(event) => onSelect(event)} />));
+    expect(container?.querySelector<HTMLButtonElement>('.activity-older')?.disabled).toBe(true);
+    api.state.fetchingNext = false;
+    api.state.nextError = true;
+    act(() => root?.render(<ActivityDrawer projectId="p1" terminals={[makeTerminal()]} onClose={() => onClose()} onSelect={(event) => onSelect(event)} />));
+    expect(container?.querySelector('.activity-older')?.textContent).toContain('Retry');
+  });
+
+  it('shows loading, initial error with retry, and empty states without history controls', () => {
+    api.state.pending = true;
+    renderDrawer();
+    expect(container?.textContent).toContain('Loading notifications');
+    api.state.pending = false;
+    api.state.error = true;
+    act(() => root?.render(<ActivityDrawer projectId="p1" terminals={[makeTerminal()]} onClose={() => onClose()} onSelect={(event) => onSelect(event)} />));
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain('could not be loaded');
+    click(container?.querySelector('[role="alert"] button'));
+    expect(api.calls.at(-1)?.name).toBe('refetch');
+    api.state.error = false;
+    act(() => root?.render(<ActivityDrawer projectId="p1" terminals={[makeTerminal()]} onClose={() => onClose()} onSelect={(event) => onSelect(event)} />));
+    expect(container?.textContent).toContain('No notifications yet.');
+    expect(container?.textContent).not.toMatch(/History|See all/);
   });
 });

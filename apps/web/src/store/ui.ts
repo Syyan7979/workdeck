@@ -63,7 +63,6 @@ export interface ArtifactViewState {
 export interface WorkspaceUi {
   newTerminalOpen: boolean;
   settingsOpen: boolean;
-  activityOpen: boolean;
   artifactsOpen: boolean;
   artifactView: ArtifactViewState;
   mobileTerminalFocus: boolean;
@@ -82,7 +81,6 @@ export interface UiState {
   resetWizard(): void;
   setNewTerminalOpen(open: boolean): void;
   setSettingsOpen(open: boolean): void;
-  setActivityOpen(open: boolean): void;
   setArtifactsOpen(open: boolean): void;
   openArtifacts(scope?: string | null): void;
   closeArtifacts(): void;
@@ -123,7 +121,6 @@ const initialArtifactView = (): ArtifactViewState => ({
 const initialWorkspace = (): WorkspaceUi => ({
   newTerminalOpen: false,
   settingsOpen: false,
-  activityOpen: false,
   artifactsOpen: false,
   artifactView: initialArtifactView(),
   mobileTerminalFocus: false,
@@ -146,23 +143,11 @@ export const useUiStore = create<UiState>()((set) => ({
   setNewTerminalOpen: (open) =>
     set((state) => ({ workspace: { ...state.workspace, newTerminalOpen: open } })),
   setSettingsOpen: (open) => set((state) => ({ workspace: { ...state.workspace, settingsOpen: open } })),
-  setActivityOpen: (open) =>
-    set((state) => ({
-      workspace: open
-        ? {
-            ...state.workspace,
-            activityOpen: true,
-            artifactsOpen: false,
-            artifactView: initialArtifactView(),
-          }
-        : { ...state.workspace, activityOpen: false },
-    })),
   setArtifactsOpen: (open) =>
     set((state) => ({
       workspace: open
         ? {
             ...state.workspace,
-            activityOpen: false,
             artifactsOpen: true,
             artifactView: state.workspace.artifactsOpen
               ? state.workspace.artifactView
@@ -178,7 +163,6 @@ export const useUiStore = create<UiState>()((set) => ({
     set((state) => ({
       workspace: {
         ...state.workspace,
-        activityOpen: false,
         artifactsOpen: true,
         artifactView: {
           scope: scope === undefined || scope === null || scope.length === 0 ? 'all' : scope,

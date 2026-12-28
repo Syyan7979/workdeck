@@ -4,7 +4,7 @@
  * terminal pane for the selected terminal, the new-terminal modal, the
  * stop/restart/delete/rename lifecycle through the real 202-Operation
  * mutations, the reference's ≤680px mobile flow (list ↔ focused terminal
- * via the UI store), the real activity drawer and the G4A artifact drawer
+ * via the UI store), the notifications popover and the G4A artifact drawer
  * over the live artifact API.
  */
 import { useEffect, useRef, useState } from 'react';
@@ -121,8 +121,6 @@ export default function WorkspacePage() {
   const newTerminalOpen = useUiStore((state) => state.workspace.newTerminalOpen);
   const setNewTerminalOpen = useUiStore((state) => state.setNewTerminalOpen);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
-  const activityOpen = useUiStore((state) => state.workspace.activityOpen);
-  const setActivityOpen = useUiStore((state) => state.setActivityOpen);
   const artifactsOpen = useUiStore((state) => state.workspace.artifactsOpen);
   const openArtifacts = useUiStore((state) => state.openArtifacts);
   const closeArtifacts = useUiStore((state) => state.closeArtifacts);
@@ -285,7 +283,7 @@ export default function WorkspacePage() {
               showToast('This terminal is no longer available.');
             } else {
               closeArtifacts();
-              setActivityOpen(false);
+              setNotificationsOpen(false);
               setMobileTerminalFocus(true);
               if (terminal.id !== linkedProject.selectedTerminalId) {
                 updateProject.mutate(
@@ -443,7 +441,7 @@ export default function WorkspacePage() {
       openArtifacts(event.terminalId ?? 'all');
       return;
     }
-    setActivityOpen(false);
+    setNotificationsOpen(false);
     if (event.terminalId === null) {
       showToast('This activity is not associated with a terminal.');
       return;
@@ -663,12 +661,11 @@ export default function WorkspacePage() {
             <button
               type="button"
               className="ghost header-icon activity-trigger"
-              title="Project activity"
-              aria-label={`Project activity, ${unread} unread`}
-              aria-expanded={notificationsOpen || activityOpen}
-              aria-haspopup="dialog"
+              title="Notifications"
+              aria-label={`Notifications, ${unread} unread`}
+              aria-expanded={notificationsOpen}
+              aria-controls="notifications-popover"
               onClick={() => {
-                if (activityOpen) setActivityOpen(false);
                 if (artifactsOpen) closeArtifacts();
                 setNotificationsOpen((open) => !open);
               }}
@@ -680,12 +677,7 @@ export default function WorkspacePage() {
               <ActivityDrawer
                 projectId={project.id}
                 terminals={terminals}
-                mode="popover"
                 onClose={() => setNotificationsOpen(false)}
-                onOpenFullView={() => {
-                  setNotificationsOpen(false);
-                  setActivityOpen(true);
-                }}
                 onSelect={handleActivitySelect}
               />
             ) : null}
@@ -804,14 +796,6 @@ export default function WorkspacePage() {
             </div>
           </section>
         )}
-        {activityOpen ? (
-          <ActivityDrawer
-            projectId={project.id}
-            terminals={terminals}
-            onClose={() => setActivityOpen(false)}
-            onSelect={handleActivitySelect}
-          />
-        ) : null}
         {artifactsOpen ? (
           <ArtifactsDrawer
             projectId={project.id}

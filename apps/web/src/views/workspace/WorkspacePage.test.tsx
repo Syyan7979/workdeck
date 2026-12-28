@@ -219,7 +219,7 @@ vi.mock('../../api/hooks', async () => {
     error: null,
     refetch: async () => undefined,
   }),
-  useActivity: (_projectId: string, unread: boolean) => ({ data: { items: api.state.activities.filter((item) => !unread || item.readAt === null), unreadCount: api.state.activities.filter((item) => item.readAt === null).length, nextCursor: null }, isPending: false, isError: false }),
+  useActivity: (_projectId: string, unread: boolean) => ({ data: { pages: [{ items: api.state.activities.filter((item) => !unread || item.readAt === null), unreadCount: api.state.activities.filter((item) => item.readAt === null).length, nextCursor: null }] }, isPending: false, isError: false, hasNextPage: false, isFetchingNextPage: false, isFetchNextPageError: false, fetchNextPage: vi.fn(), refetch: vi.fn() }),
   useMarkActivityRead: () => api.mutation('markActivityRead'),
   useMarkAllActivityRead: () => api.mutation('markAllActivityRead'),
   useDirectories: () => ({ data: api.state.directories ?? undefined }),
@@ -853,7 +853,7 @@ describe('workspace topbar', () => {
     expect(artifacts?.getAttribute('aria-label')).toBe('Project artifacts, 0 files');
     expect(artifacts?.getAttribute('title')).toBe('Artifacts · 0');
     expect(artifacts?.getAttribute('aria-expanded')).toBe('false');
-    expect(activity?.getAttribute('aria-label')).toContain('Project activity');
+    expect(activity?.getAttribute('aria-label')).toContain('Notifications');
     expect(activity?.getAttribute('aria-label')).toContain('0 unread');
     // Zero counts: no badges are rendered at all.
     expect(container?.querySelectorAll('.header-count').length).toBe(0);
@@ -870,12 +870,8 @@ describe('workspace topbar', () => {
     expect(text('.activity-popover')).toContain('Needs input');
     expect(container?.querySelector('.activity-popover')?.classList.contains('activity-panel')).toBe(true);
     expect(container?.querySelector('.activity-popover')?.textContent).not.toContain('See all');
-    expect(container?.querySelector('.activity-popover')?.querySelector('[aria-label="Open full activity history"]')).not.toBeNull();
+    expect(container?.querySelector('.activity-popover')?.querySelector('[aria-label*="History"]')).toBeNull();
     expect(container?.querySelector('.activity-popover')?.getAttribute('style')).toBeNull();
-    expect(container?.querySelector('.activity-popover')?.getAttribute('data-max-height')).toBe('calc(100dvh - 72px)');
-    expect(container?.querySelector('.activity-popover')?.getAttribute('data-scrollable')).toBe('true');
-    expect(container?.querySelector('.activity-popover')?.querySelector('.popover-history')?.textContent).toBe('History');
-    expect(container?.querySelector('.activity-popover')?.querySelector('.popover-history')?.textContent).not.toContain('↗');
     click(container?.querySelector('[role="tab"][aria-selected="false"]'));
     expect(text('.activity-popover')).toContain('Needs input');
     expect(text('.activity-popover')).not.toContain('Attention');
@@ -893,9 +889,7 @@ describe('workspace topbar', () => {
     api.state.activities = [{ id: 'a3', projectId: 'p1', terminalId: 'gone', terminalName: 'Deleted', branch: null, kind: 'error', title: 'Runtime error', observedAt: '2026-12-19T07:10:00Z', readAt: null }];
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
-    click(container?.querySelector('[aria-label="Open full activity history"]'));
-    expect(container?.querySelector('.activity-popover')).toBeNull();
-    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    expect(container?.querySelector('.activity-popover')).not.toBeNull();
     expect(text('.activity-event')).toContain('Unavailable');
     const markAllButton = Array.from(container?.querySelectorAll('button') ?? []).find((button) => button.textContent?.includes('Mark all read'));
     click(markAllButton);
@@ -913,16 +907,16 @@ describe('workspace topbar', () => {
     expect(activity?.getAttribute('aria-label')).toContain('3 unread');
   });
 
-  it('closes notifications and opens full activity history with the accessible header action', () => {
+  it('closes notifications without offering history, drawer, or modal navigation', () => {
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
     expect(container?.querySelector('.activity-popover')).not.toBeNull();
     click(container?.querySelector('[aria-label="Close notifications"]'));
     expect(container?.querySelector('.activity-popover')).toBeNull();
     click(container?.querySelector('.activity-trigger'));
-    click(container?.querySelector('[aria-label="Open full activity history"]'));
+    click(container?.querySelector('.activity-trigger'));
     expect(container?.querySelector('.activity-popover')).toBeNull();
-    expect(container?.querySelector('.activity-panel')).not.toBeNull();
+    expect(container?.querySelector('.activity-panel')).toBeNull();
   });
 
   it('opens the full artifacts drawer directly with long filenames contained and downloadable', () => {
@@ -946,7 +940,7 @@ describe('workspace topbar', () => {
   it('closes the anchored notifications popover on Escape', () => {
     renderWorkspace();
     click(container?.querySelector('.activity-trigger'));
-    expect(container?.querySelector('.activity-popover')?.getAttribute('role')).toBe('dialog');
+    expect(container?.querySelector('.activity-popover')?.getAttribute('role')).toBe('region');
     act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(container?.querySelector('.activity-popover')).toBeNull();
   });
@@ -977,7 +971,7 @@ describe('workspace background refetch resilience', () => {
     api.state.detailError = new ApiError(429, 'RATE_LIMITED', 'Too many requests.');
     // Trigger a parent re-render as an SSE/invalidation update would.
     act(() => {
-      useUiStore.getState().setActivityOpen(true);
+      useUiStore.getState().setSettingsOpen(true);
     });
 
     expect(text('.project-name')).toBe('The Life Archives');
@@ -1009,7 +1003,7 @@ describe('workspace background refetch resilience', () => {
     api.state.detailIsError = true;
     api.state.detailError = new ApiError(429, 'RATE_LIMITED', 'Too many requests.');
     act(() => {
-      useUiStore.getState().setActivityOpen(true);
+      useUiStore.getState().setSettingsOpen(true);
     });
 
     const stillDialog = container?.querySelector('[role="dialog"]');
@@ -1090,7 +1084,6 @@ describe('workspace artifacts', () => {
     expect(api.calls).toContainEqual({ name: 'markActivityRead', vars: { projectId: 'p1', eventId: 'a-artifact' } });
     expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
     expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
-    expect(useUiStore.getState().workspace.activityOpen).toBe(false);
     expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
     expect(api.calls.some((call) => call.name === 'restartTerminal')).toBe(false);
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
@@ -2032,7 +2025,6 @@ describe('workspace deep links', () => {
     });
     expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
     expect(useUiStore.getState().workspace.artifactView.scope).toBe('t2');
-    expect(useUiStore.getState().workspace.activityOpen).toBe(false);
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();

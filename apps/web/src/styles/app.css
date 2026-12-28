@@ -93,11 +93,23 @@
 .activity-popover .activity-event {
   padding: 10px;
 }
-.popover-history {
-  opacity: .72;
-  min-height: 30px;
-  padding: 4px 8px;
+.activity-popover .activity-feed {
+  display: block;
+  flex: 1 1 auto;
+}
+.activity-unread-count {
+  color: var(--muted, #aaa);
   font-size: 12px;
+}
+.activity-older {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  margin-top: 8px;
+}
+.activity-page-error {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 680px) {
   .activity-popover {

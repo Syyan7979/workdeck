@@ -4,7 +4,7 @@
 
 | Check | Command | Scope |
 |---|---|---|
-| Reference integrity | `cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS` | 16/16 files byte-identical |
+| Reference integrity | `cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS`; `cd design/reference/v1.2 && sha256sum -c verification/SHA256SUMS` | Historical and active reference manifests pass |
 | Lint | `pnpm lint` | ESLint (flat config) across apps/packages/tests |
 | Types | `pnpm typecheck` | `tsc --noEmit` per workspace package (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) |
 | Build | `pnpm build` | shared → server/database/web |

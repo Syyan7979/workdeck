@@ -19,6 +19,6 @@ Vocabulary:
 - No multi-user team features — one authorized owner.
 - No telemetry or external uploads; Workdeck never automatically sends files to third parties.
 - No silent Git network operations, no forced checkouts, no auto-cleanup of user work.
-- The static prototype under `design/reference/v1.1/` is the design reference, not the product; its demo data and simulated SSH/VT behavior are not carried into production.
+- The static prototype under `design/reference/v1.2/` is the active design reference, not the product; `design/reference/v1.1/` is preserved as its historical predecessor. Demo data and simulated SSH/VT behavior are not carried into production.
 
 Full behavior contracts: `docs/UI-UX.md`; boundaries: `docs/ARCHITECTURE.md`; API: `docs/API-CONTRACTS.md`; feature gates: `docs/ROADMAP.md`.

@@ -4,7 +4,7 @@ A lightweight self-hosted browser terminal manager for parallel development, sco
 
 **Status: G0 production skeleton.** Real terminal/SSH/Git/artifact implementations arrive in later gates (see `docs/ROADMAP.md`). Nothing in this repository fakes those capabilities: the server currently exposes a single honest `GET /api/v1/health` endpoint, the web app renders the real empty sessions shell, and the SQLite layer exists only as a connection factory with its pragmas under test.
 
-The approved static prototype lives byte-immutable under `design/reference/v1.1/` and is the design baseline; production reuses its CSS and markup rather than redesigning.
+The historical static prototype is preserved byte-immutable under `design/reference/v1.1/`. The active successor design is `design/reference/v1.2/`; production reuses its approved layout/CSS foundations rather than redesigning. Notifications are available only from the bell popover; the Artifacts drawer remains unchanged.
 
 ## Prerequisites
 
@@ -40,10 +40,11 @@ CI (`.github/workflows/ci.yml`) runs lint, typecheck, build and vitest on Node 2
 
 See `docs/` — start with `docs/PRODUCT.md`, then `docs/UI-UX.md`, `docs/ARCHITECTURE.md`, `docs/API-CONTRACTS.md` and `docs/ROADMAP.md`. Implementation decisions are recorded in `docs/DECISIONS.md`; progress in `docs/WORKLOG.md`.
 
-## Verify the design reference
+## Verify the design references
 
-The immutable reference must always match its checksums:
+The historical reference and active successor must match their checksums:
 
 ```sh
 cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS
+cd ../v1.2 && sha256sum -c verification/SHA256SUMS
 ```

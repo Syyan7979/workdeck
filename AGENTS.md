@@ -11,16 +11,16 @@
 7. `docs/STACK.md`
 8. Then running state: `docs/DECISIONS.md`, `docs/WORKLOG.md`
 
-The byte-immutable originals of all contract docs live under `design/reference/v1.1/docs/`; `docs/` is the engineering baseline and later gates update it to reflect implemented reality. When they disagree, the reference wins on design, the production docs win on implementation state.
+The immutable historical contract docs live under `design/reference/v1.1/docs/`; the active successor design is `design/reference/v1.2/`. `docs/` is the engineering baseline and later gates update it to reflect implemented reality. When they disagree, the active reference wins on design, the production docs win on implementation state.
 
 ## Design lock
 
-`design/reference/v1.1/` is the immutable, byte-exact approved design reference (Site version 8).
+`design/reference/v1.2/` is the active approved design reference, superseding v1.1 for current design behavior. `design/reference/v1.1/` is preserved as an immutable historical snapshot (Site version 8).
 
 - **Never modify anything under `design/reference/v1.1/`.** Read and copy from it only.
-- Verify it before starting work: `cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS`.
-- Production reuses its CSS and markup: `apps/web/src/styles/original.css` is the sanctioned byte-for-byte copy; the reference copy remains canonical.
-- Do not redesign. Retain the fixed 258px sidebar, no tabs, full-height right terminal, terminal-only footer, card navigation, project activity drawer and responsive mobile flow. The immutable visual baseline is `tests/visual/baseline/`.
+- Verify both references from their respective roots using `sha256sum -c verification/SHA256SUMS`.
+- Production reuses CSS and markup: `apps/web/src/styles/original.css` remains the sanctioned byte-for-byte v1.1 CSS copy; do not change it in design-only work.
+- Do not redesign. Retain the fixed 258px sidebar, no tabs, full-height right terminal, terminal-only footer, card navigation, notifications popover-only interaction, unchanged Artifacts drawer, and responsive mobile flow. The immutable visual baseline is `tests/visual/baseline/`.
 - Production removes the demo label, mock data and fake SSH notices; those prototype behaviors must not be re-created.
 
 ## Per-gate evidence and honest reporting
@@ -31,4 +31,4 @@ The byte-immutable originals of all contract docs live under `design/reference/v
 
 ## No mock data in production
 
-Production code paths never ship demo/seed/simulated data. Terminal/SSH/Git/artifact behavior is either really implemented (per the roadmap gate) or clearly absent — never faked. The only sanctioned synthetic content is inside `design/reference/v1.1/`, which is a prototype, not product code.
+Production code paths never ship demo/seed/simulated data. Terminal/SSH/Git/artifact behavior is either really implemented (per the roadmap gate) or clearly absent — never faked. Synthetic content is permitted only inside the non-production design references `design/reference/v1.1/` and `design/reference/v1.2/`.

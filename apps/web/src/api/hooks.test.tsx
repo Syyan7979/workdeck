@@ -222,6 +222,8 @@ describe('queries', () => {
     expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', false))?.pages[1]?.items[0]?.readAt).not.toBeNull();
     expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', true))?.pages[1]?.items).toEqual([]);
     expect(harness.client.getQueryData<{ pageParams: unknown[] }>(hooks.activityKey('p1', false))?.pageParams).toEqual([null, 'c1']);
+    expect(harness.client.getQueryData<{ pages: Array<{ unreadCount: number }> }>(hooks.activityKey('p1', false))?.pages.map((page) => page.unreadCount)).toEqual([1, 1]);
+    expect(harness.client.getQueryData<{ pages: Array<{ unreadCount: number }> }>(hooks.activityKey('p1', true))?.pages.map((page) => page.unreadCount)).toEqual([1, 1]);
 
     const dispatch = (payload: typeof older, type: 'activity.read' | 'activity.created') => {
       const readAt = type === 'activity.read' ? '2026-12-19T09:00:00.000Z' : payload.readAt;
@@ -234,11 +236,16 @@ describe('queries', () => {
     };
     dispatch({ ...older, readAt: '2026-12-19T08:00:00.000Z' }, 'activity.read');
     expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }> }>(hooks.activityKey('p1', false))?.pages[1]?.items[0]?.readAt).toBe('2026-12-19T09:00:00.000Z');
-    dispatch({ ...older, id: 'created' }, 'activity.created');
+    dispatch({ ...older, id: 'older' }, 'activity.created');
     const all = harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', false));
-    expect(all?.pages[0]?.items.map((item) => item.id)).toEqual(['created', 'newer']);
+    expect(all?.pages[0]?.items.map((item) => item.id)).toEqual(['newer']);
     expect(all?.pages[1]?.items.map((item) => item.id)).toEqual(['older']);
     expect(all?.pageParams).toEqual([null, 'c1']);
+    dispatch({ ...older, id: 'created' }, 'activity.created');
+    const afterCreate = harness.client.getQueryData<{ pages: Array<{ items: typeof older[]; unreadCount: number }>; pageParams: unknown[] }>(hooks.activityKey('p1', false));
+    expect(afterCreate?.pages[0]?.items.map((item) => item.id)).toEqual(['created', 'newer']);
+    expect(afterCreate?.pages.map((page) => page.unreadCount)).toEqual([2, 2]);
+    expect(afterCreate?.pageParams).toEqual([null, 'c1']);
   });
 
   it('loads activity pages with cursors and retains the infinite-query page metadata', async () => {

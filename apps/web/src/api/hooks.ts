@@ -670,13 +670,16 @@ export function useMarkActivityRead() {
       return ActivitySchema.safeParse(body).data ?? null;
     },
     onSuccess: (activity, { projectId, eventId }) => {
+      const wasUnread = [false, true].some((unread) =>
+        queryClient.getQueryData<ActivityCache>(activityKey(projectId, unread))
+          ?.pages.some((page) => page.items.some((item) => item.id === eventId && item.readAt === null)) ?? false,
+      );
       for (const unread of [true, false]) {
         queryClient.setQueryData<ActivityCache>(activityKey(projectId, unread), (previous) => {
           if (previous === undefined) return previous;
           const old = previous.pages.flatMap((page) => page.items).find((item) => item.id === eventId);
           const updated = activity ?? (old === undefined ? null : { ...old, readAt: new Date().toISOString() });
           if (updated === null) return previous;
-          const wasUnread = old?.readAt === null;
           return {
             ...previous,
             pages: previous.pages.map((page) => ({
@@ -825,14 +828,13 @@ export function useActivityEvents(
         for (const unreadOnly of [false, true]) {
           queryClient.setQueryData<ActivityCache>(activityKey(projectId, unreadOnly), (previous) => {
             if (previous === undefined) return previous;
-            const itemWasUnread = previous.pages.some((page) => page.items.some((item) => item.id === readActivity.data.id && item.readAt === null));
             return {
               ...previous,
               pages: previous.pages.map((page) => ({
                 ...page,
                 items: page.items.map((item) => item.id === readActivity.data.id ? readActivity.data : item)
                   .filter((item) => !unreadOnly || item.readAt === null),
-                unreadCount: Math.max(0, page.unreadCount - (itemWasUnread ? 1 : 0)),
+                unreadCount: Math.max(0, page.unreadCount - (wasUnread ? 1 : 0)),
               })),
             };
           });
@@ -853,15 +855,14 @@ export function useActivityEvents(
       for (const unreadOnly of [false, true]) {
         queryClient.setQueryData<ActivityCache>(activityKey(projectId, unreadOnly), (previous) => {
           if (previous === undefined) return previous;
-          const alreadyPresent = previous.pages.some((page) => page.items.some((item) => item.id === activity.data.id));
           const pages = previous.pages.map((page, index) => {
-            const items = index === 0 && (!unreadOnly || activity.data.readAt === null)
+            const items = index === 0 && !wasPresent && (!unreadOnly || activity.data.readAt === null)
               ? [activity.data, ...page.items]
               : page.items;
             return {
               ...page,
               items: items.filter((item, itemIndex) => items.findIndex((candidate) => candidate.id === item.id) === itemIndex),
-              unreadCount: page.unreadCount + (index === 0 && activity.data.readAt === null && !alreadyPresent ? 1 : 0),
+              unreadCount: page.unreadCount + (activity.data.readAt === null && !wasPresent ? 1 : 0),
             };
           });
           return {

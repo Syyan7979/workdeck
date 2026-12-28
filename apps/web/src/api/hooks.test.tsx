@@ -173,6 +173,100 @@ afterEach(async () => {
 // --- tests ---------------------------------------------------------------
 
 describe('queries', () => {
+  it('updates later activity pages for read mutations and SSE while preserving pageParams', async () => {
+    const older = {
+      id: 'older', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: 'Older', observedAt: '2026-12-19T06:00:00.000Z', readAt: null as string | null,
+    };
+    const newer = { ...older, id: 'newer', title: 'Newer' };
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/v1/projects/p1/activity?')) {
+        return jsonResponse(200, { items: [], nextCursor: null, unreadCount: 2 });
+      }
+      if (url === '/api/v1/projects/p1/activity/older') {
+        return jsonResponse(200, { ...older, readAt: '2026-12-19T08:00:00.000Z' });
+      }
+      return jsonResponse(404, {});
+    });
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return {
+        all: hooks.useActivity('p1', false),
+        unread: hooks.useActivity('p1', true),
+        mark: hooks.useMarkActivityRead(),
+      };
+    });
+    await until(() => expect(harness.read()?.all.data?.pages).toHaveLength(1));
+    const pageData = (items: typeof older[]) => ({
+      pages: [
+        { items: [newer], nextCursor: 'c1', unreadCount: 2 },
+        { items, nextCursor: null, unreadCount: 2 },
+      ],
+      pageParams: [null, 'c1'],
+    });
+    harness.client.setQueryData(hooks.activityKey('p1', false), pageData([older]));
+    harness.client.setQueryData(hooks.activityKey('p1', true), pageData([older]));
+
+    await act(async () => {
+      await harness.read()?.mark.mutateAsync({ projectId: 'p1', eventId: 'older' });
+    });
+    expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', false))?.pages[1]?.items[0]?.readAt).not.toBeNull();
+    expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', true))?.pages[1]?.items).toEqual([]);
+    expect(harness.client.getQueryData<{ pageParams: unknown[] }>(hooks.activityKey('p1', false))?.pageParams).toEqual([null, 'c1']);
+
+    const dispatch = (payload: typeof older, type: 'activity.read' | 'activity.created') => {
+      const readAt = type === 'activity.read' ? '2026-12-19T09:00:00.000Z' : payload.readAt;
+      const eventPayload = { ...payload, readAt };
+      act(() => listeners.get(type)?.({
+        type, data: JSON.stringify({
+          id: `evt-${type}`, type, projectId: 'p1', occurredAt: payload.observedAt, payload: eventPayload,
+        }),
+      } as MessageEvent<string>));
+    };
+    dispatch({ ...older, readAt: '2026-12-19T08:00:00.000Z' }, 'activity.read');
+    expect(harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }> }>(hooks.activityKey('p1', false))?.pages[1]?.items[0]?.readAt).toBe('2026-12-19T09:00:00.000Z');
+    dispatch({ ...older, id: 'created' }, 'activity.created');
+    const all = harness.client.getQueryData<{ pages: Array<{ items: typeof older[] }>; pageParams: unknown[] }>(hooks.activityKey('p1', false));
+    expect(all?.pages[0]?.items.map((item) => item.id)).toEqual(['created', 'newer']);
+    expect(all?.pages[1]?.items.map((item) => item.id)).toEqual(['older']);
+    expect(all?.pageParams).toEqual([null, 'c1']);
+  });
+
+  it('loads activity pages with cursors and retains the infinite-query page metadata', async () => {
+    const item = (id: string) => ({
+      id, projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: id, observedAt: '2026-12-19T07:00:00.000Z', readAt: null,
+    });
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/projects/p1/activity?unread=false&limit=50') {
+        return jsonResponse(200, { items: [item('a1')], nextCursor: 'cursor-1', unreadCount: 4 });
+      }
+      if (url === '/api/v1/projects/p1/activity?unread=false&limit=50&cursor=cursor-1') {
+        return jsonResponse(200, { items: [item('a2')], nextCursor: null, unreadCount: 4 });
+      }
+      return jsonResponse(404, {});
+    });
+    const harness = await renderHook(() => hooks.useActivity('p1', false));
+    await until(() => expect(harness.read()?.data?.pages[0]?.items[0]?.id).toBe('a1'));
+    expect(harness.read()?.hasNextPage).toBe(true);
+    await act(async () => { await harness.read()?.fetchNextPage(); });
+    await until(() => expect(harness.read()?.data?.pages).toHaveLength(2));
+    expect(harness.read()?.data?.pages.map((page) => page.items[0]?.id)).toEqual(['a1', 'a2']);
+    expect(harness.read()?.data?.pageParams).toEqual([null, 'cursor-1']);
+    expect(harness.read()?.data?.pages.map((page) => page.unreadCount)).toEqual([4, 4]);
+    expect(callsTo('/projects/p1/activity?unread=false&limit=50&cursor=cursor-1')).toHaveLength(1);
+    expect(harness.read()?.hasNextPage).toBe(false);
+  });
+
   it('applies SSE activity only to its project and does not touch preferences', async () => {
     const initialActivity = {
       id: 'a1', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
@@ -204,20 +298,20 @@ describe('queries', () => {
       return { all: hooks.useActivity('p1', false), unread: hooks.useActivity('p1', true) };
     });
     await until(() => {
-      expect(harness.read()?.all.data?.items).toHaveLength(1);
-      expect(harness.read()?.unread.data?.items).toHaveLength(1);
+      expect(harness.read()?.all.data?.pages[0]?.items).toHaveLength(1);
+      expect(harness.read()?.unread.data?.pages[0]?.items).toHaveLength(1);
     });
     const otherProject = { id: 'evt-2', type: 'activity.created', projectId: 'p2', occurredAt: '2026-12-19T07:01:00.000Z',
       payload: { ...initialActivity, id: 'a2', projectId: 'p2', title: 'Other project' } };
     act(() => listeners.get('activity.created')?.({ data: JSON.stringify(otherProject), type: 'activity.created' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.all.data?.items).toHaveLength(1);
+    expect(harness.read()?.all.data?.pages[0]?.items).toHaveLength(1);
     const thisProject = { ...otherProject, id: 'evt-3', projectId: 'p1',
       payload: { ...initialActivity, id: 'a3', title: 'New attention', observedAt: '2026-12-19T07:02:00.000Z' } };
     act(() => listeners.get('activity.created')?.({ data: JSON.stringify(thisProject), type: 'activity.created' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.all.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
-    expect(harness.read()?.unread.data?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    expect(harness.read()?.all.data?.pages[0]?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
+    expect(harness.read()?.unread.data?.pages[0]?.items.map((item) => item.id)).toEqual(['a3', 'a1']);
     const readActivity = { ...initialActivity, readAt: '2026-12-19T07:03:00.000Z' };
     const otherProjectRead = {
       id: 'evt-other-read', type: 'activity.read', projectId: 'p2', occurredAt: readActivity.readAt,
@@ -225,14 +319,14 @@ describe('queries', () => {
     };
     act(() => listeners.get('activity.read')?.({ data: JSON.stringify(otherProjectRead), type: 'activity.read' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.all.data?.items.find((item) => item.id === 'a1')?.readAt).toBeNull();
+    expect(harness.read()?.all.data?.pages[0]?.items.find((item) => item.id === 'a1')?.readAt).toBeNull();
     const readEvent = { id: 'evt-4', type: 'activity.read', projectId: 'p1', occurredAt: readActivity.readAt, payload: readActivity };
     act(() => listeners.get('activity.read')?.({ data: JSON.stringify(readEvent), type: 'activity.read' } as MessageEvent<string>));
     await settle();
-    expect(harness.read()?.all.data?.items.find((item) => item.id === 'a1')?.readAt).toBe(readActivity.readAt);
-    expect(harness.read()?.all.data?.unreadCount).toBe(1);
-    expect(harness.read()?.unread.data?.items.map((item) => item.id)).toEqual(['a3']);
-    expect(harness.read()?.unread.data?.unreadCount).toBe(1);
+    expect(harness.read()?.all.data?.pages[0]?.items.find((item) => item.id === 'a1')?.readAt).toBe(readActivity.readAt);
+    expect(harness.read()?.all.data?.pages[0]?.unreadCount).toBe(1);
+    expect(harness.read()?.unread.data?.pages[0]?.items.map((item) => item.id)).toEqual(['a3']);
+    expect(harness.read()?.unread.data?.pages[0]?.unreadCount).toBe(1);
     expect(callsTo('/preferences').length).toBe(0);
     expect(callsTo('/preferences').some(([, init]) => init?.method === 'PATCH')).toBe(false);
     expect(soundMock.play).not.toHaveBeenCalled();
@@ -349,8 +443,8 @@ describe('queries', () => {
     await until(() => {
       expect(harness.read()?.detail.data?.project.unreadCount).toBe(0);
       expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(0);
-      expect(harness.read()?.all.data?.items).toEqual([]);
-      expect(harness.read()?.unread.data?.items).toEqual([]);
+      expect(harness.read()?.all.data?.pages[0]?.items).toEqual([]);
+      expect(harness.read()?.unread.data?.pages[0]?.items).toEqual([]);
     });
     expect(detailFetches).toBe(1);
     expect(listFetches).toBe(1);
@@ -373,8 +467,8 @@ describe('queries', () => {
       occurredAt: activity.observedAt, payload: activity,
     });
     await until(() => {
-      expect(harness.read()?.all.data?.items.map((item) => item.id)).toEqual(['a1']);
-      expect(harness.read()?.unread.data?.unreadCount).toBe(1);
+      expect(harness.read()?.all.data?.pages[0]?.items.map((item) => item.id)).toEqual(['a1']);
+      expect(harness.read()?.unread.data?.pages[0]?.unreadCount).toBe(1);
       expect(harness.read()?.detail.data?.project.unreadCount).toBe(1);
       expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(1);
     });
@@ -385,8 +479,8 @@ describe('queries', () => {
       occurredAt: readActivity.readAt, payload: readActivity,
     });
     await until(() => {
-      expect(harness.read()?.all.data?.items[0]?.readAt).toBe(readActivity.readAt);
-      expect(harness.read()?.unread.data?.unreadCount).toBe(0);
+      expect(harness.read()?.all.data?.pages[0]?.items[0]?.readAt).toBe(readActivity.readAt);
+      expect(harness.read()?.unread.data?.pages[0]?.unreadCount).toBe(0);
       expect(harness.read()?.detail.data?.project.unreadCount).toBe(0);
       expect(harness.read()?.list.data?.[0]?.unreadCount).toBe(0);
     });
@@ -495,7 +589,7 @@ describe('queries', () => {
       hooks.useActivityEvents('p1', true, true);
       return hooks.useActivity('p1', false);
     });
-    await until(() => expect(harness.read()?.data?.items).toHaveLength(1));
+    await until(() => expect(harness.read()?.data?.pages[0]?.items).toHaveLength(1));
     soundMock.play.mockClear();
 
     // Resync never plays a sound.
@@ -579,7 +673,7 @@ describe('queries', () => {
       hooks.useActivityEvents('p1', true, false);
       return hooks.useActivity('p1', false);
     });
-    await until(() => expect(harness.read()?.data?.items).toEqual([]));
+    await until(() => expect(harness.read()?.data?.pages[0]?.items).toEqual([]));
     act(() =>
       listeners.get('activity.created')?.(
         {
@@ -1484,7 +1578,7 @@ describe('two-device shared state', () => {
       expect(second.read()?.detail.data?.project.selectedTerminalId).toBe('t1');
       expect(second.read()?.detail.data?.terminals[0]?.name).toBe('Main');
       expect(second.read()?.detail.data?.project.unreadCount).toBe(1);
-      expect(second.read()?.activity.data?.items.map((item) => item.id)).toEqual(['a1']);
+      expect(second.read()?.activity.data?.pages[0]?.items.map((item) => item.id)).toEqual(['a1']);
     });
     const initialFetches = server.detailFetches;
 
@@ -1541,8 +1635,8 @@ describe('two-device shared state', () => {
       await second.read()?.mark.mutateAsync({ projectId: 'p1', eventId: 'a1' });
     });
     await until(() => {
-      expect(second.read()?.activity.data?.items).toEqual([]);
-      expect(second.read()?.activity.data?.unreadCount).toBe(0);
+      expect(second.read()?.activity.data?.pages[0]?.items).toEqual([]);
+      expect(second.read()?.activity.data?.pages[0]?.unreadCount).toBe(0);
       expect(second.read()?.detail.data?.project.unreadCount).toBe(0);
     });
   });

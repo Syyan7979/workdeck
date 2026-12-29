@@ -555,6 +555,36 @@ operations remain blocked.
   `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server exec vitest run src/api.integration.test.ts`
   — **40 tests passed**.
 - `git diff --check` — passed.
+
+## 2026-12-30 — v1.1.1 release-candidate verification
+
+Verified the Artifacts/Notifications header controls: clicking the active icon
+closes its panel, outside-pointer handling no longer intercepts the icon click,
+and switching controls remains functional. This is pre-publication verification;
+no tag or GitHub release is claimed.
+
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx`
+  — **1 file, 88 tests passed**.
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs exec eslint apps/web/src/views/workspace/ArtifactsDrawer.tsx apps/web/src/views/workspace/ActivityDrawer.tsx apps/web/src/views/workspace/WorkspacePage.test.tsx`
+  — passed.
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed;
+  Vite emitted its existing large-chunk warning.
+- `node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` —
+  passed: **19 script, 85 shared, 16 database, 358 web, 267 server tests**.
+- `WORKDECK_TEST_SERVER_PORT=8789 WORKDECK_TEST_WEB_PORT=5189 pnpm test:e2e`
+  — **4 passed**.
+- `RUN_VISUAL=1 WORKDECK_TEST_SERVER_PORT=8789 WORKDECK_TEST_WEB_PORT=5189 pnpm exec playwright test --config tests/visual/playwright.config.ts compare`
+  — **2 passed**.
+- `sha256sum -c verification/SHA256SUMS` from each of
+  `design/reference/v1.1` and `design/reference/v1.2` — **16/16 passed** in each.
+- `cmp LICENSE /usr/share/licenses/spdx/GPL-3.0-only.txt` and
+  `git diff --check` — passed.
+- Initial attempts to run `pnpm lint`, `pnpm typecheck`, `pnpm build`, and
+  `pnpm test` via the executable shim failed with `Exec format error`; the same
+  scripts rerun through the installed `pnpm.mjs` path above succeeded.
+- No credential scan was run.
 - Server typecheck in the normal checkout reported existing errors in `auth.ts` and
   `terminal/stream.ts`. In an isolated temporary copy with only these two diffs
   applied, `pnpm install --frozen-lockfile` and

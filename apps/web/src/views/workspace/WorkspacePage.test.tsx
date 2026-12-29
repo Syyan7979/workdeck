@@ -473,6 +473,16 @@ function click(element: Element | null | undefined): void {
   });
 }
 
+function pointerClick(element: Element | null | undefined): void {
+  if (element === null || element === undefined) {
+    throw new Error('click target not found');
+  }
+  act(() => {
+    element.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+}
+
 function type(input: Element | null | undefined, value: string): void {
   if (input === null || input === undefined) {
     throw new Error('input target not found');
@@ -1034,12 +1044,19 @@ describe('workspace artifacts', () => {
     expect(container?.querySelectorAll('.card-artifacts')[0]?.textContent).toContain('2 artifacts');
     expect(container?.querySelectorAll('.card-artifacts')[1]?.textContent).toContain('0 artifacts');
 
-    click(trigger);
+    pointerClick(trigger);
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
     expect(trigger?.getAttribute('aria-expanded')).toBe('true');
     expect(useUiStore.getState().workspace.artifactView.scope).toBe('all');
     expect(useUiStore.getState().workspace.artifactsOpen).toBe(true);
 
+    pointerClick(trigger);
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    expect(trigger?.getAttribute('aria-expanded')).toBe('false');
+    expect(useUiStore.getState().workspace.artifactsOpen).toBe(false);
+
+    pointerClick(trigger);
+    expect(container?.querySelector('.artifact-panel')).not.toBeNull();
     click(container?.querySelector('[aria-label="Close artifacts"]'));
     click(trigger);
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
@@ -1055,13 +1072,16 @@ describe('workspace artifacts', () => {
 
   it('closes activity when artifacts open and closes artifacts when activity opens', () => {
     renderWorkspace();
-    click(container?.querySelector('.activity-trigger'));
+    pointerClick(container?.querySelector('.activity-trigger'));
     expect(container?.querySelector('.activity-popover')).not.toBeNull();
-    click(container?.querySelector('.artifact-trigger'));
+    pointerClick(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
     expect(container?.querySelector('.activity-popover')).toBeNull();
-    click(container?.querySelector('.activity-trigger'));
+    pointerClick(container?.querySelector('.activity-trigger'));
     expect(container?.querySelector('.activity-popover')).not.toBeNull();
+    expect(container?.querySelector('.artifact-panel')).toBeNull();
+    pointerClick(container?.querySelector('.activity-trigger'));
+    expect(container?.querySelector('.activity-popover')).toBeNull();
     expect(container?.querySelector('.artifact-panel')).toBeNull();
   });
 

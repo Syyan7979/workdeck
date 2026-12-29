@@ -212,6 +212,7 @@ export default function ArtifactsDrawer({
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
       if (rootsOpen) return;
+      if (event.target instanceof Element && event.target.closest('.artifact-trigger') !== null) return;
       if (event.target instanceof Node && !panelRef.current?.contains(event.target)) onClose();
     };
     document.addEventListener('pointerdown', onPointerDown);

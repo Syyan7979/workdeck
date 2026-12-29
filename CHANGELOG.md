@@ -1,5 +1,10 @@
 # Release notes
 
+## v1.1.1
+
+- Clicking an already-open Artifacts or Notifications control now closes its
+  panel; switching between controls still works.
+
 ## v1.1.0
 
 ### Included

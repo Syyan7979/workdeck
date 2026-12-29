@@ -24,6 +24,7 @@ export default function ActivityDrawer({ projectId, terminals, onClose, onSelect
 
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('.activity-trigger') !== null) return;
       if (event.target instanceof Node && !panelRef.current?.contains(event.target)) onClose();
     };
     document.addEventListener('pointerdown', handlePointerDown);

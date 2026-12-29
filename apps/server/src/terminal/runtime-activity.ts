@@ -209,12 +209,12 @@ export class RuntimeActivityBridge {
         .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
       [configPath, JSON.stringify({
         $schema: 'https://opencode.ai/config.json',
-        plugin: [pluginPath],
+        plugins: [pluginPath],
         instructions: [instructionsPath],
-        skills: { paths: [path.join(configDir, 'skills')] },
+        skills: [path.join(configDir, 'skills')],
       })],
     ]));
-    return 'opencode';
+    return 'opencode --standalone';
   }
 
   private async writeFiles(host: TargetHost, root: string, spool: string, files: Map<string, string>): Promise<void> {

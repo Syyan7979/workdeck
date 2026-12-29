@@ -433,26 +433,28 @@ export class HostConnectionStore {
     // Reconnect starts: any cached status for this host is no longer trusted.
     this.invalidateHostStatus(hostId);
 
-    // Always keyscan BEFORE any connect; scanning never grants trust.
-    const keys = await scanHostKeys(hostname, port);
-    const primary = keys[0];
-    if (primary === undefined) {
-      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
-    }
-    const scanned = primary.fingerprint;
     const ref = row.trustedHostKeyRef ?? '';
     const managed = managedKnownHostsFor(this.dataDir, hostname, port);
-    const trusted = ref !== '' && ref === scanned && managed.matches(scanned);
+    // A persisted fingerprint alone is not proof: only skip keyscan when the
+    // managed strict-checking trust store independently contains that key.
+    const managedMatchesTrusted = ref !== '' && managed.matches(ref);
+    const keys = managedMatchesTrusted ? undefined : await scanHostKeys(hostname, port);
+    const primary = keys?.[0];
+    if (keys !== undefined && primary === undefined) {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Host key scan returned no keys.');
+    }
+    const scanned = primary?.fingerprint;
+    const trusted = managedMatchesTrusted && (scanned === undefined || ref === scanned);
 
     let pending: (DraftChallenge & { secretRequired: boolean }) | undefined;
     if (!trusted) {
       const changed =
-        (ref !== '' && ref !== scanned) || (managed.any && !managed.matches(scanned));
+        (ref !== '' && ref !== scanned) || (managed.any && scanned !== undefined && !managed.matches(scanned));
       pending = {
         challengeId: randomUUID(),
         kind: changed ? 'host_key_changed' : 'host_key_fingerprint',
-        fingerprint: primary.fingerprint,
-        keyType: primary.keyType,
+        fingerprint: primary!.fingerprint,
+        keyType: primary!.keyType,
         secretRequired: false,
       };
     }
@@ -471,8 +473,8 @@ export class HostConnectionStore {
       port,
       username,
       scannedKeys: keys,
-      trustedFingerprint: primary.fingerprint,
-      trustedKeyType: primary.keyType,
+      trustedFingerprint: primary?.fingerprint ?? ref,
+      trustedKeyType: primary?.keyType,
       pendingChallenge: pending,
       answeredChallengeIds: new Set<string>(),
       hostRow: row,

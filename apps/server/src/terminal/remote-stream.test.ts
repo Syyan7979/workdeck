@@ -162,6 +162,29 @@ describe('real SSH terminal stream', () => {
     const first = await connect(await ticket());
     await first.until(() => first.frames.some((f) => f.type === 'ready'));
     await first.until(() => Buffer.concat(first.output).includes(Buffer.from('wd-remote-custom-marker')));
+    const remoteTmux = (socket: string, ...args: string[]) =>
+      execFileAsync('ssh', [
+        '-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`,
+        '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath,
+        `${harness.username}@${harness.hostname}`, '--',
+        `tmux -L '${socket}' -f /dev/null ${args.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ')}`,
+      ]);
+    const remoteWindowOption = await remoteTmux(
+      tmuxSocketName(projectId), 'show-options', '-w', '-v', '-t', tmuxSessionName(terminalId), 'allow-passthrough',
+    );
+    expect(remoteWindowOption.stdout.trim()).toBe('on');
+    const remoteGlobalWindowOption = await remoteTmux(
+      tmuxSocketName(projectId), 'show-options', '-w', '-g', '-v', 'allow-passthrough',
+    );
+    expect(remoteGlobalWindowOption.stdout.trim()).toBe('on');
+    const remoteClipboardOption = await remoteTmux(
+      tmuxSocketName(projectId), 'show-options', '-s', '-v', 'set-clipboard',
+    );
+    expect(remoteClipboardOption.stdout.trim()).toBe('external');
+    const isolatedWindowOption = await remoteTmux(
+      tmuxSocketName(isolatedProject), 'show-options', '-w', '-v', '-t', isolatedSession, 'allow-passthrough',
+    );
+    expect(isolatedWindowOption.stdout.trim()).not.toBe('on');
     first.socket.send(Buffer.from('echo after-custom\n'));
     await first.until(() => Buffer.concat(first.output).includes(Buffer.from('after-custom')));
     first.socket.send(Buffer.from('printf "remote-attach-echo\\n"\n'));
@@ -177,8 +200,15 @@ describe('real SSH terminal stream', () => {
     expect(list.stdout.trim()).toBe(tmuxSessionName(terminalId));
     const isolated = await execFileAsync('ssh', ['-p', String(harness.port), '-o', `UserKnownHostsFile=${path.join(harness.dataDir, 'known_hosts')}`, '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes', '-i', harness.keys.plain.privatePath, `${harness.username}@${harness.hostname}`, '--', `tmux -L '${tmuxSocketName(isolatedProject)}' -f /dev/null list-sessions -F '#{session_name}'`]);
     expect(isolated.stdout.trim()).toBe(isolatedSession);
+    await remoteTmux(
+      tmuxSocketName(projectId), 'set-window-option', '-t', tmuxSessionName(terminalId), 'allow-passthrough', 'off',
+    );
     const second = await connect(await ticket());
     await second.until(() => second.frames.some((f) => f.type === 'ready'));
+    const restoredRemoteWindowOption = await remoteTmux(
+      tmuxSocketName(projectId), 'show-options', '-w', '-v', '-t', tmuxSessionName(terminalId), 'allow-passthrough',
+    );
+    expect(restoredRemoteWindowOption.stdout.trim()).toBe('on');
     const takeover = await connect(await ticket('write', true));
     await takeover.until(() => takeover.frames.some((f) => f.type === 'ready'));
     await second.until(() => second.frames.some((f) => f.type === 'writer-revoked'));
@@ -251,13 +281,14 @@ describe('real SSH terminal stream', () => {
       const opencodeTerminal = { id: `${activityTerminalId}-opencode`, cwd, runtime: 'opencode' as const };
       const opencodeLaunch = await bridge.prepare(host, projectId, opencodeTerminal, '/bin/bash');
       expect(opencodeLaunch?.command).toContain('OPENCODE_CONFIG_DIR=');
+      expect(opencodeLaunch?.command).toContain('opencode --standalone');
       const remoteConfig = await runTarget(host, [
         'cat', '--', `${path.posix.dirname(opencodeLaunch!.spool)}/config/opencode.json`,
       ], { dataDir: harness.dataDir });
-      const config = JSON.parse(remoteConfig.stdout) as { plugin: string[]; instructions: string[]; skills: { paths: string[] } };
-      expect(config.plugin).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/plugin.js`]);
+      const config = JSON.parse(remoteConfig.stdout) as { plugins: string[]; instructions: string[]; skills: string[] };
+      expect(config.plugins).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/plugin.js`]);
       expect(config.instructions).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/artifact-instructions.md`]);
-      expect(config.skills.paths).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/config/skills`]);
+      expect(config.skills).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/config/skills`]);
       const remoteOpenCodeSkill = await runTarget(host, [
         'cat', '--', `${path.posix.dirname(opencodeLaunch!.spool)}/config/skills/workdeck-artifact/SKILL.md`,
       ], { dataDir: harness.dataDir });

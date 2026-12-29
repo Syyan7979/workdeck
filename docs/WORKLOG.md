@@ -1203,3 +1203,264 @@ controls are preserved. Artifact roots dialog interactions are excluded.
 - Focused WorkspacePage/ActivityDrawer/ArtifactsDrawer tests — **117 passed**;
   web typecheck, lint, and bounded `git diff --check` passed.
 - No commit.
+
+## 2026-12-29 — fix: browser terminal paste route
+
+Committed the browser terminal paste fix (`b32ad4e52cea`).
+
+- `~/.config/opencode/scripts/opencode-bounded sh /home/yaniverse/.local/lib/node_modules/pnpm/pnpm --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx` — **24 passed**.
+- `~/.config/opencode/scripts/opencode-bounded sh /home/yaniverse/.local/lib/node_modules/pnpm/pnpm --filter @workdeck/web typecheck`, the same wrapper with `lint`, and `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No real-browser verification.
+
+## 2026-12-29 — v1.2: notifications-only popover
+
+Replaced production Activity drawer/History state with the v1.2 Notifications
+popover. It retains **All**/**Unread**, read state and count, contextual actions,
+timestamps and session associations, accessible cursor pagination, and
+loading/error/empty states with responsive wrapping. The Artifacts drawer is
+unchanged. The cursor/infinite-page hook and cross-page cache updates
+(`3a29c23fe4b21bf3ad67bfc959d7ca4092b20a45`), popover integration
+(`939d8a7f56e1ea70ca6061a549183d1797790c37`), and older-page SSE global
+unread-count fix (`44892cd2f7425de03e0496fa62ba56b34a647233`, final applied
+head) were applied.
+
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded ./node_modules/.bin/vitest run src/api/hooks.test.tsx` — **36 passed** after the final fix.
+- Focused popover tests — **97 passed** across 2 files.
+- `sh /tmp/opencode/NPOPUI-verify.sh` — passed in **28s**; full web suite **25 files / 348 tests**, web typecheck/build, root lint, and `git diff --check b32ad4e52cea...HEAD` passed.
+- Root `pnpm typecheck`, `pnpm build`, and `pnpm test` failed identically on this branch and unchanged base `b32ad4e52cea`: existing `apps/server` Fastify cookie/CSRF and WebSocket typing errors; two server test mismatches (runtime expected 422, got 202; artifact CLI context message mismatch); and an interrupted scripts test. These failures reproduce on base and were not changed. Scoped checks were authorized; no workspace-wide pass is claimed.
+
+## 2026-12-29 — follow-up: terminal drag-copy clipboard write
+
+After a user reported that drag-selecting OpenCode terminal text also left the
+browser clipboard unusable in a text field, the deferred `requestAnimationFrame`
+clipboard write was replaced with a synchronous document-bubble-phase write,
+after xterm finalizes selection and still within the user gesture. Existing
+clipboard-rejection toast and copy/interrupt behavior remain. Regression coverage
+now checks drag-select → native paste → selected text delivered to terminal
+`onData`/PTY frame; `await driveReady(ws)` only readies the fake WebSocket test.
+Changed `apps/web/src/terminal/TerminalPane.tsx` and
+`apps/web/src/terminal/TerminalPane.test.tsx`. No commit; HEAD remains
+`44892cd`.
+
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/vitest@5.1.2_@types+node@26.6.12_jsdom@31.3.0_vite@8.4.4_@types+node@26.6.12_esbuild@0.28.2_tsx@4.23.16_/node_modules/vitest/vitest.mjs run src/terminal/TerminalPane.test.tsx` — **24 passed**.
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/typescript@6.0.3/node_modules/typescript/bin/tsc -p tsconfig.json` — passed.
+- From repo root, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/eslint@10.17.0/node_modules/eslint/bin/eslint.js .` and `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- Usual pnpm `.bin` shims were stale and pointed to an absent NPOPUI integration worktree. `pnpm install` reported already up to date but did not fix them, so checks used installed direct package entrypoints. Real-browser clipboard behavior was not verified.
+
+## 2026-12-29 — follow-up: terminal clipboard fallback
+
+After the timing adjustment, the user still could not paste selected terminal
+text even into an external browser text field; port 5173 was confirmed serving
+the current checkout. Added a synchronous local-browser
+`document.execCommand('copy')` fallback using a temporary selected textarea,
+with best-effort focus/selection restoration. The Clipboard API remains
+available, and the existing rejection/denial toast remains when both methods
+fail. Regression coverage includes fallback/API failure and drag-select →
+native paste → PTY. Only `apps/web/src/terminal/TerminalPane.tsx` and
+`apps/web/src/terminal/TerminalPane.test.tsx` changed; uncommitted.
+
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/vitest@5.1.2_@types+node@26.6.12_jsdom@31.3.0_vite@8.4.4_@types+node@26.6.12_esbuild@0.28.2_tsx@4.23.16_/node_modules/vitest/vitest.mjs run src/terminal/TerminalPane.test.tsx` — **25 passed**.
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/typescript@6.0.3/node_modules/typescript/bin/tsc -p tsconfig.json` — passed.
+- From repo root, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/eslint@10.17.0/node_modules/eslint/bin/eslint.js .` and `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- Generated `.bin` shims still pointed into the removed NPOPUI integration worktree, so checks used installed direct package entrypoints. Native OS/browser clipboard behavior remains unverified in a real browser.
+
+## 2026-12-29 — follow-up: xterm OSC 52 clipboard handling
+
+The user clarified that OpenCode reported “Copied to clipboard” in Workdeck
+xterm while the local clipboard stayed empty; the same remote OpenCode works
+in another terminal. Root cause was Workdeck having no OSC 52 handler. Added
+browser-side `term.parser.registerOscHandler(52, ...)` in `TerminalPane.tsx`,
+disposed with the terminal. Only selector `c` writes with valid base64 UTF-8
+payloads up to 1 MiB are accepted; query/read, unsupported selectors, malformed
+data, invalid UTF-8, and oversized payloads are ignored; UTF-8 decoding uses
+`new TextDecoder('utf-8', { fatal: true })`. Added a valid-base64/invalid-UTF-8
+(`0xff`) regression confirming no browser clipboard write. Only local
+`navigator.clipboard.writeText` is called (no remote reads or echo); denied
+browser writes show a non-spammy Workdeck error, not success. Server remains
+byte-transparent. Tests cover valid writes, rejected payloads, write-rejection
+feedback, disposal, and drag-copy/native paste. Only
+`apps/web/src/terminal/TerminalPane.tsx` and
+`apps/web/src/terminal/TerminalPane.test.tsx` changed; uncommitted.
+
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/vitest@5.1.2_@types+node@26.6.12_jsdom@31.3.0_vite@8.4.4_@types+node@26.6.12_esbuild@0.28.2_tsx@4.23.16_/node_modules/vitest/vitest.mjs run src/terminal/TerminalPane.test.tsx` — **28 passed**.
+- From `apps/web`, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/typescript@6.0.3/node_modules/typescript/bin/tsc -p tsconfig.json` — passed again.
+- From repo root, `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/Projects/workdeck/node_modules/.pnpm/eslint@10.17.0/node_modules/eslint/bin/eslint.js .` and `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed again.
+- Generated `.bin` shims still referenced the removed integration worktree, so checks used direct installed `.pnpm` entrypoints. Real-browser/OS clipboard behavior remains unverified and depends on browser Clipboard API permission/security policy.
+
+## 2026-12-29 — follow-up: OpenCode artifact-skill discovery report
+
+After a user reported that a fresh Workdeck-created OpenCode terminal claimed
+there was no artifact skill/tool, tracing confirmed the UI persists runtime
+`opencode` and that both local and SSH managed launch paths generate
+per-generation config, instructions, and CLI. The generated config used
+deprecated `plugin` and `skills.paths` forms; it was modernized to current
+OpenCode v2.6.4 `plugins` and `skills` arrays. This is schema modernization:
+legacy forms remain accepted, so the root cause and a live fix are not proven.
+Live skill discovery remains unverified; the session may use an already-running
+background service/config. A fresh generation after backend reload is needed
+to confirm. Changed `apps/server/src/terminal/runtime-activity.ts`,
+`apps/server/src/terminal/runtime-activity.test.ts`, and
+`apps/server/src/terminal/remote-stream.test.ts`. These and prior
+`TerminalPane` code/tests and Worklog edits remain uncommitted.
+
+- Focused `runtime-activity.test.ts` and `remote-stream.test.ts` — **2 files, 6 passed**.
+- Root ESLint on the three changed server files and bounded `git diff --check` — passed.
+
+## 2026-12-29 — correction: OpenCode v2.6.4 skill schema and startup indexing
+
+Correction to the preceding entry: the user's devbox and local OpenCode both
+run `/home/ian/.opencode/bin/opencode` **v2.6.4**. Its exact bundled binary
+schema uses plural `plugins` and `skills` as a string array, not
+`skills.paths`. Installed SDK package declarations were stale/mismatched:
+v1.19.5 declares the incompatible `plugin` + `skills.paths` shape, but is not
+the user's target. Workdeck's generator, tests, and README now use the v2.6.4
+array forms. Focused local/SSH tests — **2 files, 6 passed**; ESLint and
+`git diff --check` — passed. Scoped reviewer found no gaps.
+
+An isolated API check verified the effective config path and custom/project
+skills. In the controlled startup test, a valid probe skill existed before
+server start, with no subsequent file changes: `/api/skill` was empty
+immediately after ready, then listed `OpenCode`, `Report`, `Browser`, and
+`probe-skill` after 2 seconds, unchanged at 7 seconds. This indicates
+asynchronous startup indexing, but the user's fresh Workdeck session has not
+been re-verified after the corrected config; the root cause is not definitively
+confirmed fixed. Evidence: `/tmp/opencode/skill-startup-index-2026-5vTCDd/`.
+All code/docs changes remain uncommitted; unrelated pre-existing
+`TerminalPane` clipboard changes are preserved.
+
+## 2026-12-29 — follow-up: skill readiness and user-session status
+
+The user asked whether there is a fix. No confirmed fix for the actual
+user-session symptom was made. Workdeck's generator is correct for confirmed
+local/devbox OpenCode v2.6.4 (`plugins` and `skills` arrays), and its tests
+passed earlier, but this same array form was already present during the
+reported fresh-session failure.
+
+In isolated v2.6.4 testing, a valid pre-existing probe skill was absent
+immediately after server readiness and listed after about 2 seconds, with no
+file changes. No documented skill-index-ready event, CLI, or API was found;
+`/api/skill` is a listing endpoint, not a readiness signal. Workdeck's TTY
+launch path has no safe readiness gate, so no arbitrary sleep or terminal
+output parsing should be added. The generated config separately includes an
+`instructions` path to `integrations/opencode/artifact-instructions.md`,
+intended as always-on guidance independent of skill indexing; delivery in the
+user's live session is unverified.
+
+No actual live session was touched, and no code change was made to eliminate
+async indexing. The root cause of the exact first-prompt report remains
+unconfirmed. Prior user `TerminalPane` and server/config changes are preserved
+and remain uncommitted.
+
+## 2026-12-29 — follow-up: isolate managed OpenCode launches
+
+The user supplied local and SSH devbox screenshots showing managed OpenCode
+reporting that Workdeck's artifact skill was unavailable. Both targets run
+OpenCode v2.6.4, and the local generated config and skill files were present
+and correct. A persistent local `opencode serve --service` was found on
+`127.0.0.1:49374`; v2.6.4 TUI supports `--standalone`. Static code evidence
+indicates a running service reads its own config environment at startup, so a
+bare TUI can miss Workdeck's per-generation config. Workdeck-managed launches
+now use `opencode --standalone`, preserving per-generation
+`OPENCODE_CONFIG_DIR`; tests cover local and SSH launches, and the integration
+README explains the isolation. This is a likely root-cause fix, not a confirmed
+live fix: no fresh Workdeck session was verified, and no live session or service
+was accessed or changed.
+
+- Focused runtime-activity and remote-stream tests — **2 files, 6 passed**.
+- ESLint on the three changed TypeScript files and `git diff --check` — passed.
+  Initial `pnpm exec eslint` failed with an exec-format error; the direct
+  installed ESLint entrypoint passed.
+- Unrelated pre-existing `TerminalPane` clipboard changes remain intact.
+
+## 2026-12-29 — confirmation: managed OpenCode skill visibility
+
+The user confirmed that a fresh Workdeck OpenCode session can see the Workdeck
+artifact skill after managed launch was changed to `opencode --standalone`.
+This confirms live skill visibility only; actual artifact ZIP registration or
+handoff was not exercised. The shared OpenCode service was not touched.
+
+- Focused runtime-activity and remote-stream tests — **2 files, 6 passed**.
+- ESLint and `git diff --check` — passed; reviewer found no gaps.
+- Changes remain uncommitted. Pre-existing `TerminalPane` clipboard work is
+  preserved.
+
+## 2026-12-29 — follow-up: SSH host-key and clipboard diagnostics
+
+Workdeck's host-key scanner uses `ssh-keyscan -p <port> -T 5 <hostname>`;
+the executable is present. The stored devbox target matches `ssh -G`'s
+effective `HostName` and `Port`, with no `ProxyJump` or `ProxyCommand`.
+Repeated exact scans failed with exit 1 and zero parseable key lines. One
+verbose attempt was non-reproducible; a final TCP check connected but received
+a non-SSH greeting. This strongly indicates the saved host/port reaches a
+non-SSH service or the wrong port, forwarding, or sshd listener—not a bad
+password or key. The exact service cause is unknown.
+
+The one-window remote clipboard test was not applied because the Workdeck SSH
+attempt reset; no tmux settings or live sessions were changed. Local Workdeck
+tmux reported `set-clipboard` external and `allow-passthrough` off. OpenCode's
+exact OSC 52 wire encoding and browser behavior remain unverified. No code
+ changes were made for this diagnostic.
+
+## 2026-12-29 — SSH host-key diagnostic and reconnect-scan optimization
+
+Workdeck and ThinkPad share the same Tailscale IP. Native direct
+`ssh-keyscan -T 5 -p 22 devbox` returned exit 1 with zero keys; verbose output
+reported `Connection closed by remote host`. A fresh SSH connection was reset
+during probes. After the user obtained a devbox shell,
+`sudo sshd -T | grep -Ei '^(persourcepenalties|maxstartups) '` reported
+`maxstartups 10:30:100` and per-source penalties including `noauth:1`. A
+temporary per-source noauth penalty is a strong explanation for the scan
+failures, but is not confirmed by sshd logs.
+
+Reconnect now skips keyscan only when both the persisted fingerprint and
+managed `known_hosts` entry match. Strict host-key checking remains; new,
+missing, mismatched, and changed-key paths still scan.
+
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/server exec vitest run src/ssh-harness/host-connections.test.ts'` — **24 passed**.
+- `git diff --check` — passed.
+- No sshd settings were changed and no further remote probes were run. Changes
+  remain uncommitted.
+
+## 2026-12-30 — confirmation: tmux passthrough for OpenCode clipboard
+
+The user tested `allow-passthrough on` in only the OpenCode window for
+`the-life-archives`; OpenCode copy/paste then worked. Durable tracked Workdeck
+startup now sets `allow-passthrough on` for local and SSH-hosted per-project
+tmux servers, including reused windows, and explicitly sets
+`set-clipboard external` so remote clipboard reads remain disabled. This
+affects only Workdeck project sockets, not unrelated host tmux. Although
+`apps/server/data/tmux.conf` is ignored, the durable behavior is also in
+tracked manager startup logic. No global tmux settings changed.
+
+- `~/.config/opencode/scripts/opencode-bounded bash -lc 'pnpm --filter @workdeck/server exec vitest run src/terminal/manager.test.ts src/terminal/remote-stream.test.ts'` — **14 passed**.
+- `git diff --check` — passed.
+- `pnpm --filter @workdeck/server typecheck` — failed with Fastify typing errors in `apps/server/src/plugins/auth.ts` and `apps/server/src/terminal/stream.ts`, already observed in the earlier E2E/typecheck failure and not addressed by this change.
+- Changes remain uncommitted.
+
+## 2026-12-30 — mobile terminal touch scrolling
+
+Added native touch scrolling for mobile terminal scrollback, assuming scrolling
+inside the focused mobile terminal rather than making the fixed page/body
+scroll. The behavior is mobile-only and scoped to
+`.workspace.mobile-terminal .wd-term-host .xterm-viewport`; desktop, other
+panes, and immutable `design/reference/v1.1` CSS remain unchanged.
+
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web test -- src/pwa/pwaAssets.test.ts` — **passed** (25 files, 355 tests). The regular pnpm launcher is broken; the Node invocation was used.
+- `git diff --check` — passed.
+- No real-device/native-touch behavior was tested. Changes remain uncommitted.
+
+## 2026-12-30 — follow-up: mobile OpenCode conversation swipe
+
+The xterm viewport has no scroll range while OpenCode's alternate-screen TUI is
+active, so native overflow cannot scroll its conversation. Mobile OpenCode
+vertical swipes now send PageDown/PageUp to the TUI (with a bounded number of
+page steps based on swipe distance); horizontal gestures are not intercepted.
+The `touch-action: none` override is limited to the focused mobile OpenCode
+terminal. Mobile shell terminals retain native vertical scroll behavior, and
+desktop behavior is unchanged. Added tests for both swipe directions and
+runtime/viewport scoping.
+
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web test -- src/terminal/TerminalPane.test.tsx` — **25 files, 357 tests passed**.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
+- `git diff --check` — passed.
+- The user reports that mobile native swipe scrolling works beautifully; the browser/device was not specified. The earlier Firefox/Floorp emulation showed no xterm viewport overflow. Changes remain uncommitted.

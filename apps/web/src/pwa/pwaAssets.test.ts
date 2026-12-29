@@ -125,6 +125,24 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
     expect(mobileBlock).toContain('max-width: 100%');
   });
 
+  it('enables native vertical touch scrolling only on the focused terminal viewport', () => {
+    const mediaStart = appCss.indexOf('@media (max-width: 680px)');
+    const mobileBlock = appCss.slice(mediaStart);
+    const terminalViewportRule = mobileBlock.match(
+      /\.workspace\.mobile-terminal \.wd-term-host \.xterm-viewport\s*\{([^}]*)\}/,
+    );
+    expect(terminalViewportRule).not.toBeNull();
+    const declarations = terminalViewportRule?.[1] ?? '';
+    expect(declarations).toContain('overflow-y: auto');
+    expect(declarations).toContain('-webkit-overflow-scrolling: touch');
+    expect(declarations).toContain('touch-action: pan-y');
+
+    const openCodeViewportRule = mobileBlock.match(
+      /\.workspace\.mobile-terminal \.wd-term-pane\[data-wd-runtime="opencode"\] \.wd-term-host \.xterm-viewport\s*\{([^}]*)\}/,
+    );
+    expect(openCodeViewportRule?.[1]).toContain('touch-action: none');
+  });
+
   it('leaves the sanctioned original.css copy free of G5 overrides', () => {
     expect(originalCss).not.toContain('--wd-viewport-height');
     expect(originalCss).not.toContain('overscroll-behavior');

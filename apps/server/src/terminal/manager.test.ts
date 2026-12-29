@@ -90,6 +90,8 @@ describe('TmuxManager', () => {
     expect(conf).toContain('set -g remain-on-exit on');
     expect(conf).toContain('set -g escape-time 10');
     expect(conf).toContain('set -g default-terminal "xterm-256color"');
+    expect(conf).toContain('set -s set-clipboard external');
+    expect(conf).toContain('set-window-option -g allow-passthrough on');
   });
 
   it('creates a real tmux session and is idempotent', async () => {
@@ -97,12 +99,29 @@ describe('TmuxManager', () => {
     await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir }, 80, 24);
 
     expect(await listSessions()).toEqual([tmuxSessionName(terminalId)]);
+    const optionArgs = ['-L', tmuxSocketName(projectId), '-f', confPathFor(manager.dataDir)];
+    const windowOption = async () => (await execFileAsync('tmux', [
+      ...optionArgs, 'show-options', '-w', '-v', '-t', tmuxSessionName(terminalId), 'allow-passthrough',
+    ], { encoding: 'utf8' })).stdout.trim();
+    expect(await windowOption()).toBe('on');
+    const globalWindowOption = await execFileAsync('tmux', [
+      ...optionArgs, 'show-options', '-w', '-g', '-v', 'allow-passthrough',
+    ], { encoding: 'utf8' });
+    expect(globalWindowOption.stdout.trim()).toBe('on');
+    const clipboardOption = await execFileAsync('tmux', [
+      ...optionArgs, 'show-options', '-s', '-v', 'set-clipboard',
+    ], { encoding: 'utf8' });
+    expect(clipboardOption.stdout.trim()).toBe('external');
     expect(await manager.hasSession(projectId, terminalId)).toBe(true);
     expect(await manager.sessionList(projectId)).toEqual([tmuxSessionName(terminalId)]);
 
     // Second call must not duplicate the shell.
+    await execFileAsync('tmux', [
+      ...optionArgs, 'set-window-option', '-t', tmuxSessionName(terminalId), 'allow-passthrough', 'off',
+    ]);
     await manager.ensureSession({ id: projectId }, { id: terminalId, cwd: dataDir }, 100, 30);
     expect(await listSessions()).toEqual([tmuxSessionName(terminalId)]);
+    expect(await windowOption()).toBe('on');
   });
 
   it('invokes the configured login shell interactively and safely quotes its path', () => {

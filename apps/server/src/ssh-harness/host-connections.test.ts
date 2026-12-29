@@ -879,6 +879,35 @@ describe('G3 host connections against a real sshd', () => {
       expect(harness.knownHosts()).toContain(realHostKeyBlob);
     });
 
+    it('skips keyscan when persisted and managed trust match', async () => {
+      const scanBlocker = makeTempDir('wd-reconnect-no-scan-');
+      const oldPath = process.env['PATH'] ?? '';
+      try {
+        fs.writeFileSync(
+          path.join(scanBlocker, 'ssh-keyscan'),
+          '#!/bin/sh\nexit 99\n',
+          { mode: 0o755 },
+        );
+        fs.chmodSync(path.join(scanBlocker, 'ssh-keyscan'), 0o755);
+        process.env['PATH'] = `${scanBlocker}${path.delimiter}${oldPath}`;
+
+        const reconnect = await inject(
+          test.app,
+          session,
+          'POST',
+          `/api/v1/hosts/${sshHostId}/reconnect`,
+        );
+        expect(reconnect.statusCode, JSON.stringify(reconnect.body)).toBe(200);
+        const snapshot = reconnect.body as unknown as DraftResponse;
+        expect(snapshot.state).toBe('ready');
+        expect(snapshot.challenges).toBeUndefined();
+        expect(snapshot.host?.id).toBe(sshHostId);
+      } finally {
+        process.env['PATH'] = oldPath;
+        cleanupTestDir(scanBlocker);
+      }
+    });
+
     it('requires explicit host_key_changed acceptance on reconnect and rejection keeps trust untouched', async () => {
       const rogueDir = makeTempDir('wd-reconnect-rogue-');
       const db = createDatabase(test.dbPath);
@@ -964,8 +993,8 @@ describe('G3 host connections against a real sshd', () => {
       try {
         fs.rmSync(path.join(harness.dataDir, 'known_hosts'), { force: true });
         db.sqlite
-          .prepare('UPDATE hosts SET trusted_host_key_ref = NULL WHERE id = ?')
-          .run(sshHostId);
+          .prepare('UPDATE hosts SET trusted_host_key_ref = ? WHERE id = ?')
+          .run(hostFingerprint, sshHostId);
 
         const response = await inject(test.app, session, 'POST', `/api/v1/hosts/${sshHostId}/reconnect`);
         expect(response.statusCode, JSON.stringify(response.body)).toBe(200);
@@ -982,7 +1011,7 @@ describe('G3 host connections against a real sshd', () => {
               .prepare('SELECT trusted_host_key_ref FROM hosts WHERE id = ?')
               .get(sshHostId) as { trusted_host_key_ref: string | null }
           ).trusted_host_key_ref,
-        ).toBeNull();
+        ).toBe(hostFingerprint);
 
         const accepted = await answer(body.connectionId, body.challenges![0]!.challengeId, {
           accepted: true,

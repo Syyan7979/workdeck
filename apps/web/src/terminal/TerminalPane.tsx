@@ -67,6 +67,11 @@ type PaneStatus = 'connecting' | 'attached' | 'reconnecting' | 'error' | 'stoppe
 const PING_INTERVAL_MS = 30_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 10_000;
+const MOBILE_TUI_SWIPE_THRESHOLD_PX = 56;
+const MOBILE_TUI_PAGE_STEP_PX = 160;
+const MOBILE_TUI_MAX_PAGES_PER_SWIPE = 4;
+const PAGE_UP_INPUT = '\x1b[5~';
+const PAGE_DOWN_INPUT = '\x1b[6~';
 /** Term environment announced by the terminal (xterm-256color semantics). */
 const XTERM_THEME = {
   // --terminal token from the approved baseline, with its text color.
@@ -154,39 +159,219 @@ export default function TerminalPane({
       cursorBlink: true,
       theme: XTERM_THEME,
     });
-    const copySelection = (): void => {
-      if (!term.hasSelection()) {
-        return;
+    const maxOsc52Bytes = 1024 * 1024;
+    let osc52ErrorShown = false;
+    const showOsc52Error = (): void => {
+      if (!osc52ErrorShown) {
+        osc52ErrorShown = true;
+        showToast('OpenCode clipboard write blocked by browser.');
+      }
+    };
+    const osc52Subscription = term.parser.registerOscHandler(52, (data) => {
+      const separator = data.indexOf(';');
+      if (separator < 0 || data.slice(0, separator) !== 'c') {
+        return true;
+      }
+      const base64 = data.slice(separator + 1);
+      const maxBase64Length = Math.ceil(maxOsc52Bytes / 3) * 4;
+      if (
+        base64.length > maxBase64Length ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)
+      ) {
+        return true;
+      }
+      let text: string;
+      try {
+        const binary = atob(base64);
+        if (binary.length > maxOsc52Bytes) {
+          return true;
+        }
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch {
+        return true;
       }
       try {
         const clipboard = navigator.clipboard;
         if (clipboard === undefined || clipboard === null || typeof clipboard.writeText !== 'function') {
-          showToast('Clipboard access unavailable.');
-          return;
+          showOsc52Error();
+          return true;
         }
-        void clipboard.writeText(term.getSelection()).then(
-          () => undefined,
-          () => showToast('Clipboard access denied.'),
-        );
+        void clipboard.writeText(text).catch(showOsc52Error);
       } catch {
-        showToast('Clipboard access denied.');
+        showOsc52Error();
+      }
+      return true;
+    });
+    const copySelection = (): void => {
+      if (!term.hasSelection()) {
+        return;
+      }
+      const text = term.getSelection();
+      const copyWithExecCommand = (): boolean => {
+        const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const inputSelection =
+          activeElement instanceof HTMLInputElement || activeElement instanceof HTMLTextAreaElement
+            ? {
+                start: activeElement.selectionStart,
+                end: activeElement.selectionEnd,
+                direction: activeElement.selectionDirection,
+              }
+            : null;
+        const documentSelection = document.getSelection();
+        const savedRanges =
+          documentSelection === null
+            ? []
+            : Array.from({ length: documentSelection.rangeCount }, (_, index) =>
+                documentSelection.getRangeAt(index).cloneRange(),
+              );
+        const temporary = document.createElement('textarea');
+        temporary.value = text;
+        temporary.setAttribute('aria-hidden', 'true');
+        temporary.tabIndex = -1;
+        temporary.style.position = 'fixed';
+        temporary.style.opacity = '0';
+        temporary.style.pointerEvents = 'none';
+        document.body.append(temporary);
+        let copied = false;
+        try {
+          temporary.focus();
+          temporary.select();
+          temporary.setSelectionRange(0, temporary.value.length);
+          copied = document.execCommand('copy');
+        } catch {
+          // Unsupported or denied synchronous copy.
+        } finally {
+          temporary.remove();
+          try {
+            if (activeElement?.isConnected) {
+              activeElement.focus();
+              if (
+                inputSelection !== null &&
+                (activeElement instanceof HTMLInputElement || activeElement instanceof HTMLTextAreaElement)
+              ) {
+                activeElement.setSelectionRange(
+                  inputSelection.start,
+                  inputSelection.end,
+                  inputSelection.direction ?? undefined,
+                );
+              }
+            }
+            if (documentSelection !== null && savedRanges.length > 0) {
+              documentSelection.removeAllRanges();
+              for (const range of savedRanges) {
+                documentSelection.addRange(range);
+              }
+            }
+          } catch {
+            // Focus or selection restoration is best-effort for browser controls.
+          }
+        }
+        return copied;
+      };
+
+      let clipboardUnavailable = false;
+      let writePromise: Promise<void> | null = null;
+      try {
+        const clipboard = navigator.clipboard;
+        if (clipboard === undefined || clipboard === null || typeof clipboard.writeText !== 'function') {
+          clipboardUnavailable = true;
+        } else {
+          writePromise = clipboard.writeText(text);
+        }
+      } catch {
+        // The synchronous fallback below still runs in the user gesture.
+      }
+      const copiedSynchronously = copyWithExecCommand();
+      if (writePromise !== null) {
+        void writePromise.then(
+          () => undefined,
+          () => {
+            if (!copiedSynchronously) {
+              showToast('Clipboard access denied.');
+            }
+          },
+        );
+      } else if (!copiedSynchronously) {
+        showToast(clipboardUnavailable ? 'Clipboard access unavailable.' : 'Clipboard access denied.');
       }
     };
     let selectionGesture = false;
-    let selectionCopyFrame: number | null = null;
+    let touchStart: { x: number; y: number } | null = null;
+    let touchDeltaY = 0;
+    let touchScrollActive = false;
     const onSelectionStart = (): void => {
       selectionGesture = true;
     };
     const onSelectionRelease = (): void => {
       if (selectionGesture) {
-        if (selectionCopyFrame !== null) {
-          cancelAnimationFrame(selectionCopyFrame);
-        }
-        selectionCopyFrame = requestAnimationFrame(() => {
-          selectionCopyFrame = null;
-          copySelection();
-        });
+        // Run at document bubble phase: xterm has finalized its selection, and
+        // clipboard.writeText still runs inside the mouse/touch user gesture.
+        copySelection();
       }
+      selectionGesture = false;
+    };
+    const isMobileOpenCode = (): boolean =>
+      terminal.runtime === 'opencode' && isMobileViewport();
+    const onTouchStart = (event: TouchEvent): void => {
+      onSelectionStart();
+      touchStart = null;
+      touchDeltaY = 0;
+      touchScrollActive = false;
+      if (!isMobileOpenCode() || event.touches.length !== 1) {
+        return;
+      }
+      const touch = event.touches[0];
+      if (touch !== undefined) {
+        touchStart = { x: touch.clientX, y: touch.clientY };
+      }
+    };
+    const onTouchMove = (event: TouchEvent): void => {
+      if (!isMobileOpenCode() || touchStart === null || event.touches.length !== 1) {
+        return;
+      }
+      const touch = event.touches[0];
+      if (touch === undefined) {
+        return;
+      }
+      const deltaX = touch.clientX - touchStart.x;
+      const deltaY = touch.clientY - touchStart.y;
+      if (!touchScrollActive) {
+        if (
+          Math.abs(deltaY) < MOBILE_TUI_SWIPE_THRESHOLD_PX ||
+          Math.abs(deltaY) <= Math.abs(deltaX)
+        ) {
+          return;
+        }
+        touchScrollActive = true;
+      }
+      touchDeltaY = deltaY;
+      event.preventDefault();
+    };
+    const onTouchEnd = (event: TouchEvent): void => {
+      if (touchScrollActive && touchStart !== null) {
+        const touch = event.changedTouches[0];
+        const deltaY = touch === undefined ? touchDeltaY : touch.clientY - touchStart.y;
+        if (Math.abs(deltaY) >= MOBILE_TUI_SWIPE_THRESHOLD_PX) {
+          const pages = Math.min(
+            MOBILE_TUI_MAX_PAGES_PER_SWIPE,
+            1 + Math.floor((Math.abs(deltaY) - MOBILE_TUI_SWIPE_THRESHOLD_PX) / MOBILE_TUI_PAGE_STEP_PX),
+          );
+          const pageInput = deltaY < 0 ? PAGE_DOWN_INPUT : PAGE_UP_INPUT;
+          sendInput(pageInput.repeat(pages));
+        }
+        selectionGesture = false;
+      } else {
+        onSelectionRelease();
+      }
+      touchStart = null;
+      touchDeltaY = 0;
+      touchScrollActive = false;
+    };
+    const onTouchCancel = (): void => {
+      touchStart = null;
+      touchDeltaY = 0;
+      touchScrollActive = false;
       selectionGesture = false;
     };
     const onContextMenu = (event: Event): void => event.preventDefault();
@@ -212,9 +397,11 @@ export default function TerminalPane({
     term.loadAddon(fit);
     term.open(host);
     host.addEventListener('mousedown', onSelectionStart);
-    host.addEventListener('touchstart', onSelectionStart);
-    document.addEventListener('mouseup', onSelectionRelease, true);
-    document.addEventListener('touchend', onSelectionRelease, true);
+    host.addEventListener('touchstart', onTouchStart);
+    host.addEventListener('touchmove', onTouchMove, { passive: false });
+    document.addEventListener('mouseup', onSelectionRelease);
+    document.addEventListener('touchend', onTouchEnd);
+    document.addEventListener('touchcancel', onTouchCancel);
     host.addEventListener('contextmenu', onContextMenu, true);
     try {
       fit.fit();
@@ -513,14 +700,13 @@ export default function TerminalPane({
       visualViewport?.removeEventListener('resize', onViewportChange);
       visualViewport?.removeEventListener('scroll', onViewportChange);
       window.removeEventListener('resize', onViewportChange);
-      document.removeEventListener('mouseup', onSelectionRelease, true);
-      document.removeEventListener('touchend', onSelectionRelease, true);
+      document.removeEventListener('mouseup', onSelectionRelease);
+      document.removeEventListener('touchend', onTouchEnd);
+      document.removeEventListener('touchcancel', onTouchCancel);
       host.removeEventListener('mousedown', onSelectionStart);
-      host.removeEventListener('touchstart', onSelectionStart);
+      host.removeEventListener('touchstart', onTouchStart);
+      host.removeEventListener('touchmove', onTouchMove);
       host.removeEventListener('contextmenu', onContextMenu, true);
-      if (selectionCopyFrame !== null) {
-        cancelAnimationFrame(selectionCopyFrame);
-      }
       if (viewportStyleApplied) {
         if (previousViewportHeight === '') {
           rootStyle.removeProperty('--wd-viewport-height');
@@ -529,6 +715,7 @@ export default function TerminalPane({
         }
       }
       observer.disconnect();
+      osc52Subscription.dispose();
       dataSubscription.dispose();
       try {
         // Detach cleanly: the tmux session survives, only this socket ends.
@@ -544,10 +731,15 @@ export default function TerminalPane({
       }
       term.dispose();
     };
-  }, [projectId, terminal.id, terminal.fontPx, terminal.process, reconnectEpoch, workdeckAccessEnabled]);
+  }, [projectId, terminal.id, terminal.fontPx, terminal.process, terminal.runtime, reconnectEpoch, workdeckAccessEnabled]);
 
   return (
-    <div className="terminal-pane wd-term-pane" data-wd-status={status} data-wd-terminal-id={terminal.id}>
+    <div
+      className="terminal-pane wd-term-pane"
+      data-wd-status={status}
+      data-wd-terminal-id={terminal.id}
+      data-wd-runtime={terminal.runtime ?? 'shell'}
+    >
       <div ref={hostRef} className="wd-term-host" />
       {status === 'connecting' || status === 'reconnecting' ? (
         <div className="wd-term-overlay" aria-live="polite">

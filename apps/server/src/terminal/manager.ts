@@ -60,6 +60,8 @@ const TMUX_CONF = [
   'set -g remain-on-exit on',
   'set -g escape-time 10',
   'set -g default-terminal "xterm-256color"',
+  'set -s set-clipboard external',
+  'set-window-option -g allow-passthrough on',
 ].join('\n');
 
 /** Socket name for a project's isolated tmux server. */
@@ -275,7 +277,14 @@ export class TmuxManager {
   }
 
   async ensureRemoteSession(host: TmuxHost, projectId: string, terminal: TmuxTerminalRef, cols: number, rows: number): Promise<void> {
-    if (await this.remoteHasSession(host, projectId, terminal.id)) return;
+    if (await this.remoteHasSession(host, projectId, terminal.id)) {
+      await this.remoteCommand(host, projectId, ['set-option', '-s', 'set-clipboard', 'external']);
+      await this.remoteCommand(host, projectId, ['set-window-option', '-g', 'allow-passthrough', 'on']);
+      await this.remoteCommand(host, projectId, [
+        'set-window-option', '-t', tmuxSessionName(terminal.id), 'allow-passthrough', 'on',
+      ]);
+      return;
+    }
     const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
     if (runtime !== null) {
       const check = await runTarget(host, ['sh', '-c', runtimeLookupScript(), 'workdeck', runtime], {
@@ -328,6 +337,11 @@ export class TmuxManager {
     // This isolated server has no user config; turn off Workdeck's status line.
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'status', 'off']);
     await this.remoteCommand(host, projectId, ['set-option', '-g', 'default-terminal', 'xterm-256color']);
+    await this.remoteCommand(host, projectId, ['set-option', '-s', 'set-clipboard', 'external']);
+    await this.remoteCommand(host, projectId, ['set-window-option', '-g', 'allow-passthrough', 'on']);
+    await this.remoteCommand(host, projectId, [
+      'set-window-option', '-t', tmuxSessionName(terminal.id), 'allow-passthrough', 'on',
+    ]);
   }
 
   async restartRemoteSession(
@@ -494,7 +508,18 @@ export class TmuxManager {
     }
 
     this.ensureConf();
-    if (await this.hasSession(project.id, terminal.id)) return;
+    await execTmux(tmuxSocketName(project.id), this.confPath, [
+      'set-option', '-s', 'set-clipboard', 'external',
+    ]);
+    await execTmux(tmuxSocketName(project.id), this.confPath, [
+      'set-window-option', '-g', 'allow-passthrough', 'on',
+    ]);
+    if (await this.hasSession(project.id, terminal.id)) {
+      await execTmux(tmuxSocketName(project.id), this.confPath, [
+        'set-window-option', '-t', tmuxSessionName(terminal.id), 'allow-passthrough', 'on',
+      ]);
+      return;
+    }
 
     const runtime = terminal.runtime === 'claude' || terminal.runtime === 'opencode' ? terminal.runtime : null;
     if (runtime !== null) {
@@ -558,5 +583,8 @@ export class TmuxManager {
     }
     if (runtimeLaunch !== null) this.runtimeActivity.started(host, project.id, terminal, runtimeLaunch);
     if (artifactLaunch !== null) this.artifactRegistration.started(artifactLaunch);
+    await execTmux(tmuxSocketName(project.id), this.confPath, [
+      'set-window-option', '-t', tmuxSessionName(terminal.id), 'allow-passthrough', 'on',
+    ]);
   }
 }

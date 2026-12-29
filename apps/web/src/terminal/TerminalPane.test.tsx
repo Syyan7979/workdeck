@@ -27,6 +27,13 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     pasted: string[] = [];
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     textarea: HTMLTextAreaElement | null = null;
+    oscHandlers = new Map<number, (data: string) => boolean>();
+    parser = {
+      registerOscHandler: (identifier: number, handler: (data: string) => boolean) => {
+        this.oscHandlers.set(identifier, handler);
+        return { dispose: () => this.oscHandlers.delete(identifier) };
+      },
+    };
     options: Record<string, unknown>;
     addons: FakeFitAddon[] = [];
     private readonly dataHandlers = new Set<(data: string) => void>();
@@ -323,15 +330,42 @@ function dispatchTerminalKey(
   return event;
 }
 
+function dispatchTouch(
+  target: EventTarget,
+  type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
+  x: number,
+  y: number,
+): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  const touch = { clientX: x, clientY: y };
+  Object.defineProperty(event, 'touches', {
+    value: type === 'touchend' || type === 'touchcancel' ? [] : [touch],
+  });
+  Object.defineProperty(event, 'changedTouches', { value: [touch] });
+  target.dispatchEvent(event);
+  return event;
+}
+
 async function renderPane(
-  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process']; focusRequest?: { terminalId: string; sequence: number } | null; terminalId?: string } = {},
+  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process']; runtime?: TerminalModel['runtime']; focusRequest?: { terminalId: string; sequence: number } | null; terminalId?: string } = {},
 ): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    const { process = terminalFixture.process, terminalId = terminalFixture.id, ...props } = extra;
-    root?.render(<TerminalPane projectId="p1" terminal={{ ...terminalFixture, id: terminalId, process }} {...props} />);
+    const {
+      process = terminalFixture.process,
+      runtime = terminalFixture.runtime,
+      terminalId = terminalFixture.id,
+      ...props
+    } = extra;
+    root?.render(
+      <TerminalPane
+        projectId="p1"
+        terminal={{ ...terminalFixture, id: terminalId, process, runtime }}
+        {...props}
+      />,
+    );
   });
 }
 
@@ -732,6 +766,68 @@ it('does not auto-focus or intercept desktop ready', async () => {
   expect(currentTerm().focused).toBe(0);
 });
 
+it('maps vertical mobile OpenCode swipes to transcript page input', async () => {
+  setMobileMatchMedia(true);
+  await renderPane({ runtime: 'opencode' });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const host = container.querySelector('.wd-term-host');
+  if (host === null) {
+    throw new Error('terminal host was not mounted');
+  }
+
+  await act(async () => {
+    dispatchTouch(host, 'touchstart', 120, 280);
+    const move = dispatchTouch(host, 'touchmove', 120, 160);
+    expect(move.defaultPrevented).toBe(true);
+    dispatchTouch(document, 'touchend', 120, 160);
+  });
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[6~'));
+
+  await act(async () => {
+    dispatchTouch(host, 'touchstart', 120, 160);
+    dispatchTouch(host, 'touchmove', 120, 280);
+    dispatchTouch(document, 'touchend', 120, 280);
+  });
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[5~'));
+});
+
+it('does not map shell or desktop touch gestures to OpenCode page input', async () => {
+  setMobileMatchMedia(true);
+  await renderPane({ runtime: 'shell' });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const host = container.querySelector('.wd-term-host');
+  if (host === null) {
+    throw new Error('terminal host was not mounted');
+  }
+  await act(async () => {
+    dispatchTouch(host, 'touchstart', 120, 280);
+    dispatchTouch(host, 'touchmove', 120, 160);
+    dispatchTouch(document, 'touchend', 120, 160);
+  });
+  expect(ws.binaryFrames).toHaveLength(0);
+
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  setMobileMatchMedia(false);
+  await renderPane({ runtime: 'opencode' });
+  const desktopWs = FakeWebSocketClass.instances.at(-1) as FakeWebSocket;
+  await driveReady(desktopWs);
+  const desktopHost = container.querySelector('.wd-term-host');
+  if (desktopHost === null) {
+    throw new Error('desktop terminal host was not mounted');
+  }
+  await act(async () => {
+    dispatchTouch(desktopHost, 'touchstart', 120, 280);
+    dispatchTouch(desktopHost, 'touchmove', 120, 160);
+    dispatchTouch(document, 'touchend', 120, 160);
+  });
+  expect(desktopWs.binaryFrames).toHaveLength(0);
+});
+
 it('copies the exact selection and lets native paste events deliver clipboard text through xterm', async () => {
   let systemClipboard = '';
   const writeText = vi.fn(async (text: string) => {
@@ -773,38 +869,173 @@ it('copies the exact selection and lets native paste events deliver clipboard te
 });
 
 it('copies selected xterm text automatically when a drag selection is released', async () => {
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  let frameCallback: FrameRequestCallback | null = null;
-  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-    frameCallback = callback;
-    return 1;
+  let systemClipboard = '';
+  const writeText = vi.fn(async (text: string) => {
+    systemClipboard = text;
   });
-  vi.stubGlobal('cancelAnimationFrame', vi.fn());
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
   const term = currentTerm();
   await act(async () => {
     term.textarea?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
     const release = new MouseEvent('mouseup', { bubbles: true });
     term.textarea?.addEventListener(
       'mouseup',
-      (event) => {
+      () => {
         term.selection = 'drag-selected text';
-        event.stopPropagation();
       },
       { once: true },
     );
     term.textarea?.dispatchEvent(release);
-    expect(writeText).not.toHaveBeenCalled();
-    frameCallback?.(0);
     await Promise.resolve();
   });
   expect(writeText).toHaveBeenCalledWith('drag-selected text');
+  const nativePaste = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(nativePaste, 'clipboardData', {
+    value: { getData: (type: string) => (type === 'text/plain' ? systemClipboard : '') },
+  });
+  term.textarea?.dispatchEvent(nativePaste);
+  expect(term.pasted).toEqual(['drag-selected text']);
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('drag-selected text'));
+});
+
+it('falls back to synchronous browser copy when Clipboard API rejects', async () => {
+  let systemClipboard = '';
+  const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  Object.defineProperty(document, 'execCommand', {
+    configurable: true,
+    value: vi.fn((command: string) => {
+      if (command !== 'copy' || !(document.activeElement instanceof HTMLTextAreaElement)) {
+        return false;
+      }
+      const temporary = document.activeElement;
+      systemClipboard = temporary.value.slice(temporary.selectionStart, temporary.selectionEnd);
+      return true;
+    }),
+  });
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const term = currentTerm();
+  await act(async () => {
+    term.textarea?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    term.textarea?.addEventListener(
+      'mouseup',
+      () => {
+        term.selection = 'fallback-selected text';
+      },
+      { once: true },
+    );
+    term.textarea?.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(writeText).toHaveBeenCalledWith('fallback-selected text');
+  expect(systemClipboard).toBe('fallback-selected text');
+  expect(document.getElementById('toast')).toBeNull();
+
+  const nativePaste = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(nativePaste, 'clipboardData', {
+    value: { getData: (type: string) => (type === 'text/plain' ? systemClipboard : '') },
+  });
+  term.textarea?.dispatchEvent(nativePaste);
+  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('fallback-selected text'));
+});
+
+it('handles only valid OSC 52 clipboard writes and consumes unsupported payloads', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const term = currentTerm();
+  const handleOsc52 = term.oscHandlers.get(52);
+  expect(handleOsc52).toBeDefined();
+  if (handleOsc52 === undefined) {
+    throw new Error('OSC 52 handler was not registered');
+  }
+  const text = 'OpenCode clipboard ✓';
+  const bytes = new TextEncoder().encode(text);
+  const base64 = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
+  expect(handleOsc52(`c;${base64}`)).toBe(true);
+  expect(writeText).toHaveBeenCalledOnce();
+  expect(writeText).toHaveBeenCalledWith(text);
+
+  writeText.mockClear();
+  const invalidPayloads = [
+    '?',
+    'c;?',
+    'p;SGVsbG8=',
+    'c;%%%not-base64%%%',
+    `c;${'A'.repeat(1_400_004)}`,
+  ];
+  for (const payload of invalidPayloads) {
+    expect(handleOsc52(payload)).toBe(true);
+  }
+  expect(writeText).not.toHaveBeenCalled();
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  expect(term.oscHandlers.has(52)).toBe(false);
+});
+
+it('rejects OSC 52 payloads containing invalid UTF-8', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const handleOsc52 = currentTerm().oscHandlers.get(52);
+  if (handleOsc52 === undefined) {
+    throw new Error('OSC 52 handler was not registered');
+  }
+  expect(handleOsc52(`c;${btoa(String.fromCharCode(0xff))}`)).toBe(true);
+  expect(writeText).not.toHaveBeenCalled();
+});
+
+it('dispatches real xterm OSC 52 sequences with the handler payload shape', async () => {
+  const { Terminal: ActualTerminal } = await vi.importActual<typeof import('@xterm/xterm')>('@xterm/xterm');
+  const term = new ActualTerminal({ rows: 2, cols: 10 });
+  try {
+    const payloads: string[] = [];
+    const subscription = term.parser.registerOscHandler(52, (payload) => {
+      payloads.push(payload);
+      return true;
+    });
+    const encoded = btoa('local test');
+    const parsed = new Promise<void>((resolve) => {
+      term.write(`\u001b]52;c;${encoded}\u0007`, resolve);
+    });
+    await vi.runOnlyPendingTimersAsync();
+    await parsed;
+    expect(payloads).toEqual([`c;${encoded}`]);
+    subscription.dispose();
+  } finally {
+    term.dispose();
+  }
+});
+
+it('shows one non-spammy error when an OSC 52 clipboard write is rejected', async () => {
+  const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  await renderPane();
+  const handleOsc52 = currentTerm().oscHandlers.get(52);
+  if (handleOsc52 === undefined) {
+    throw new Error('OSC 52 handler was not registered');
+  }
+  const encoded = btoa('remote text');
+  expect(handleOsc52(`c;${encoded}`)).toBe(true);
+  expect(handleOsc52(`c;${encoded}`)).toBe(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(writeText).toHaveBeenCalledTimes(2);
+  expect(document.getElementById('toast')?.textContent).toBe('OpenCode clipboard write blocked by browser.');
 });
 
 it('suppresses the native terminal context menu and reports clipboard write rejection', async () => {
   const writeText = vi.fn().mockRejectedValue(new Error('denied'));
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn(() => false) });
   await renderPane();
   const term = currentTerm();
   const contextMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });

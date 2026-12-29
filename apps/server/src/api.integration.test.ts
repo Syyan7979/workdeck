@@ -1034,25 +1034,43 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
   });
 
   it('persists selected runtime and custom startup command in the 202 Terminal result', async () => {
-    for (const runtime of ['claude', 'opencode'] as const) {
+    const originalPath = process.env['PATH'];
+    const originalHome = process.env['HOME'];
+    const runtimeBin = path.join(rootDir, 'runtime-bin');
+    const runtimeHome = path.join(rootDir, 'runtime-home');
+    fs.mkdirSync(runtimeBin);
+    fs.mkdirSync(runtimeHome);
+    for (const binary of ['sh', 'claude', 'opencode']) {
+      fs.symlinkSync('/bin/sh', path.join(runtimeBin, binary));
+    }
+    process.env['PATH'] = runtimeBin;
+    process.env['HOME'] = runtimeHome;
+    try {
+      for (const runtime of ['claude', 'opencode'] as const) {
+        const response = await createTerminal(projectA.id, {
+          name: `${runtime} terminal`,
+          directory: { mode: 'root' },
+          launch: { runtime },
+        });
+        expect(response.statusCode).toBe(202);
+        expect((response.json() as Operation).result).toMatchObject({ runtime, startupCommand: null });
+      }
       const response = await createTerminal(projectA.id, {
-        name: `${runtime} terminal`,
+        name: 'Custom run',
         directory: { mode: 'root' },
-        launch: { runtime },
+        launch: { runtime: 'custom', command: 'printf custom-start' },
       });
       expect(response.statusCode).toBe(202);
-      expect((response.json() as Operation).result).toMatchObject({ runtime, startupCommand: null });
+      expect((response.json() as Operation).result).toMatchObject({
+        runtime: 'custom',
+        startupCommand: 'printf custom-start',
+      });
+    } finally {
+      if (originalPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = originalPath;
+      if (originalHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = originalHome;
     }
-    const response = await createTerminal(projectA.id, {
-      name: 'Custom run',
-      directory: { mode: 'root' },
-      launch: { runtime: 'custom', command: 'printf custom-start' },
-    });
-    expect(response.statusCode).toBe(202);
-    expect((response.json() as Operation).result).toMatchObject({
-      runtime: 'custom',
-      startupCommand: 'printf custom-start',
-    });
   });
 
   it('reports missing Claude/OpenCode binaries as RUNTIME_NOT_FOUND', async () => {

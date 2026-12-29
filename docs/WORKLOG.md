@@ -1518,4 +1518,14 @@ remote publication state is recorded below.
 The candidate was then committed and pushed privately as `2ec4726`. Its first
 GitHub Actions run failed before dependency installation: `pnpm/action-setup@v4`
 received `version: 12` while `package.json` pins `pnpm@12.18.0`. The workflow now
-uses the exact `12.18.0` pin; the follow-up CI run will verify that configuration.
+uses the exact `12.18.0` pin. The follow-up run (`52618911626`) passed setup,
+install, lint, typecheck, and build, but the server suite had one environment-
+dependent failure: the runtime-persistence API test assumed Claude/OpenCode
+were installed on the runner. It now uses isolated HOME/PATH and temporary
+executable stubs; its focused local rerun passed:
+
+- `pnpm --filter @workdeck/server exec vitest run src/api.integration.test.ts -t 'persists selected runtime and custom startup command in the 202 Terminal result'`
+  — **1 passed, 39 skipped**.
+
+The next GitHub run must verify the hermetic test change before release tagging
+or changing repository visibility.

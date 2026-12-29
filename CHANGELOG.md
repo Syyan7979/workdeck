@@ -19,6 +19,7 @@
   warning remains.
 - OpenCode adapter tests passed (2); local OpenCode v2.6.4 plugin loading passed.
 - Full-stack browser tests passed (4), including real SSH and mobile/PWA flows.
+- GitHub Actions CI passed on source commit `4c9ff6c`.
 
 ### Known limitations
 

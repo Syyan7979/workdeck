@@ -1588,6 +1588,9 @@ modified.
 - Playwright Chromium layout smoke at a 503 px viewport with a long unbroken
   filename — passed; computed `white-space` was `normal`, the filename occupied
   113 px vertically, and its right edge remained left of the download control.
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'gh run watch 52629199790 --repo Syyan7979/workdeck --exit-status'`
+  — passed on commit `4c9ff6c` in 1m18s. GitHub Actions emitted only the
+  non-blocking Node.js 20 deprecation annotation for the current v4 actions.
 - The fresh Workdeck-managed TUI, live spool delivery, and real parallel task
   remain unverified. G6 deployment acceptance remains unverified.
 - `git diff --check` — passed.

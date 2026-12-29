@@ -1484,7 +1484,8 @@ Prepared the local v1.0.0 candidate with GPL-3.0-only licensing, release notes,
 the current product status in README, and the 12px new-terminal default. Also
 fixed stale runtime/artifact test expectations and made full-stack test ports
 overrideable so release checks can run without stopping an existing dev server.
-No commit, push, tag, visibility change, or deployment has happened.
+These local checks completed before the candidate was committed or pushed; the
+remote publication state is recorded below.
 
 - `pnpm lint` — passed.
 - `pnpm typecheck` — passed.
@@ -1510,6 +1511,11 @@ No commit, push, tag, visibility change, or deployment has happened.
   `apps/server/src/plugins/push.test.ts`. `gitleaks`/`trufflehog` were not
   installed, so this was not a formal scanner run.
 - `gh repo view Syyan7979/workdeck --json nameWithOwner,isPrivate,visibility,defaultBranchRef,url`
-  confirmed the repository is still private;
-  local `main` remains 22 commits ahead of `origin/main`, with no release tag.
+  confirmed the repository was private before the push; at that point local
+  `main` was 22 commits ahead of `origin/main`, with no release tag.
 - G6 deployment acceptance remains unverified and is not claimed complete.
+
+The candidate was then committed and pushed privately as `2ec4726`. Its first
+GitHub Actions run failed before dependency installation: `pnpm/action-setup@v4`
+received `version: 12` while `package.json` pins `pnpm@12.18.0`. The workflow now
+uses the exact `12.18.0` pin; the follow-up CI run will verify that configuration.

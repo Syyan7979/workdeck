@@ -2,9 +2,9 @@
 
 A lightweight self-hosted browser terminal manager for parallel development, scoped to a project session and its local/SSH host. Run a native shell, Claude Code, OpenCode or a custom startup command in a real terminal; keep parallel work per project; never an agent orchestrator, prompt UI, editor or task board.
 
-**Status: v1.0.0.** Workdeck provides real local and SSH terminal sessions, Git/worktree workflows, runtime launches, activity and artifact management, mobile/PWA support, and backup/recovery tooling. The G6 deployment code is ready, but acceptance on the target server has not been run; see [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for verified behavior and remaining limits. Do not expose the service directly to the public internet; the documented deployment is private-tailnet only.
+**Status: v1.1.0.** Workdeck provides real local and SSH terminal sessions, Git/worktree workflows, runtime launches, activity and artifact management, mobile/PWA support, and backup/recovery tooling. The G6 deployment code is ready, but acceptance on the target server has not been run; see [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for verified behavior and remaining limits. Do not expose the service directly to the public internet; the documented deployment is private-tailnet only.
 
-The historical static prototype is preserved byte-immutable under `design/reference/v1.1/`. The active successor design is `design/reference/v1.2/`; production reuses its approved layout/CSS foundations rather than redesigning. Notifications are available only from the bell popover; the Artifacts drawer remains unchanged.
+The historical static prototype is preserved byte-immutable under `design/reference/v1.1/`. The active successor design is `design/reference/v1.2/`; production reuses its approved layout/CSS foundations rather than redesigning. Notifications are available only from the bell popover; the Artifacts drawer retains its approved layout and adds client-side sorting.
 
 ## Prerequisites
 

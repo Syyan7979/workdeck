@@ -1,5 +1,31 @@
 # Release notes
 
+## v1.1.0
+
+### Included
+
+- OpenCode launches now add Workdeck's config as an overlay, preserving the
+  user's global and project configuration. The activity adapter uses the V2
+  server-plugin definition and event subscription API while keeping scoped,
+  atomic event spooling.
+- The Artifacts drawer can sort by registered date, name, size, or file type in
+  ascending or descending order. Long filenames wrap before the row's download
+  control instead of overlapping it.
+
+### Verification
+
+- `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed. The
+  workspace suite reports 745 passing tests. The existing large-web-chunk build
+  warning remains.
+- OpenCode adapter tests passed (2); local OpenCode v2.6.4 plugin loading passed.
+- Full-stack browser tests passed (4), including real SSH and mobile/PWA flows.
+
+### Known limitations
+
+- The fresh Workdeck-managed OpenCode TUI and a real parallel workflow have not
+  been verified end-to-end. Target-server deployment acceptance remains
+  unverified.
+
 ## v1.0.0
 
 Workdeck is a self-hosted browser terminal manager for project-scoped parallel

@@ -110,6 +110,9 @@ function artifactTimestamp(value: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+type ArtifactSortBy = 'date' | 'name' | 'size' | 'type';
+type ArtifactSortOrder = 'asc' | 'desc';
+
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     return error.message;
@@ -183,6 +186,8 @@ export default function ArtifactsDrawer({
   onOpenTerminal,
 }: ArtifactsDrawerProps) {
   const [rootsOpen, setRootsOpen] = useState(false);
+  const [sortBy, setSortBy] = useState<ArtifactSortBy>('date');
+  const [sortOrder, setSortOrder] = useState<ArtifactSortOrder>('desc');
   const panelRef = useRef<HTMLElement>(null);
   const view = useUiStore((state) => state.workspace.artifactView);
   const setArtifactScope = useUiStore((state) => state.setArtifactScope);
@@ -249,7 +254,28 @@ export default function ArtifactsDrawer({
         .toLowerCase()
         .includes(needle);
     })
-    .sort((left, right) => artifactTimestamp(right.registeredAt) - artifactTimestamp(left.registeredAt));
+    .sort((left, right) => {
+      let comparison = 0;
+      switch (sortBy) {
+        case 'date':
+          comparison = artifactTimestamp(left.registeredAt) - artifactTimestamp(right.registeredAt);
+          break;
+        case 'name':
+          comparison = left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: 'base' });
+          break;
+        case 'size':
+          comparison = left.sizeBytes - right.sizeBytes;
+          break;
+        case 'type':
+          comparison = artifactExtension(left.name).localeCompare(
+            artifactExtension(right.name),
+            undefined,
+            { numeric: true, sensitivity: 'base' },
+          );
+          break;
+      }
+      return sortOrder === 'asc' ? comparison : -comparison;
+    });
 
   const liveTerminalIds = new Set(terminals.map((terminal) => terminal.id));
   const removedTerminalIds: string[] = [];
@@ -574,6 +600,28 @@ export default function ArtifactsDrawer({
                 {label}
               </option>
             ))}
+          </select>
+        </div>
+        <div className="artifact-filters artifact-sort-controls">
+          <select
+            id="artifact-sort-by"
+            aria-label="Sort by"
+            value={sortBy}
+            onChange={(event) => setSortBy(event.target.value as ArtifactSortBy)}
+          >
+            <option value="date">Date</option>
+            <option value="name">Name</option>
+            <option value="size">Size</option>
+            <option value="type">Type</option>
+          </select>
+          <select
+            id="artifact-sort-order"
+            aria-label="Sort order"
+            value={sortOrder}
+            onChange={(event) => setSortOrder(event.target.value as ArtifactSortOrder)}
+          >
+            <option value="desc">Descending</option>
+            <option value="asc">Ascending</option>
           </select>
         </div>
         <div className="artifact-select-row">

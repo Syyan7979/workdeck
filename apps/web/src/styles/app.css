@@ -56,6 +56,12 @@
   white-space: normal;
 }
 
+/* The base button rule keeps text on one line; artifact names must wrap before
+   they can run underneath the fixed download control. */
+.artifact-row .artifact-file {
+  white-space: normal;
+}
+
 /* Topbar notifications remain an anchored popover; artifacts open their full
    drawer directly. */
 .notifications-anchor {

@@ -105,7 +105,10 @@ export class RuntimeActivityBridge {
     await this.writeFiles(host, terminalRoot, spool, new Map([[wrapperPath, wrapper]]));
     const environment = terminal.runtime === 'claude'
       ? `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)}`
-      : `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)} OPENCODE_CONFIG_DIR=${shSingleQuote(path.join(terminalRoot, 'config'))}`;
+      : [
+        'unset OPENCODE_CONFIG_DIR;',
+        `WORKDECK_EVENT_SPOOL=${shSingleQuote(spool)} OPENCODE_CONFIG=${shSingleQuote(path.join(terminalRoot, 'config', 'opencode.json'))}`,
+      ].join(' ');
     const command = `${environment} /bin/sh ${shSingleQuote(wrapperPath)} ${shSingleQuote(fallbackShell)} ${runtimeCommand}`;
     return { generation, spool, command };
   }
@@ -196,9 +199,10 @@ export class RuntimeActivityBridge {
       return `claude --settings ${shSingleQuote(settingsPath)} --plugin-dir ${shSingleQuote(pluginRoot)} --append-system-prompt-file ${shSingleQuote(instructionsPath)}`;
     }
     const plugin = integrationFile(runtime, 'plugin.js');
-    const pluginPath = path.join(root, 'plugin.js');
     const configDir = path.join(root, 'config');
     const configPath = path.join(configDir, 'opencode.json');
+    const pluginDirectory = path.join(configDir, 'plugins', 'workdeck-activity');
+    const pluginPath = path.join(pluginDirectory, 'server.js');
     const skillsPath = path.join(configDir, 'skills', 'workdeck-artifact', 'SKILL.md');
     const instructionsPath = path.join(root, 'artifact-instructions.md');
     await this.writeFiles(host, root, spool, new Map([
@@ -209,7 +213,7 @@ export class RuntimeActivityBridge {
         .replaceAll('{{WORKDECK_ARTIFACT_CLI}}', artifactCliPath ?? 'workdeck')],
       [configPath, JSON.stringify({
         $schema: 'https://opencode.ai/config.json',
-        plugins: [pluginPath],
+        plugins: [pluginDirectory],
         instructions: [instructionsPath],
         skills: [path.join(configDir, 'skills')],
       })],

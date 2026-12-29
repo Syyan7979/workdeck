@@ -81,7 +81,9 @@ describe('runtime activity bridge', () => {
     const terminal = { id: 'terminal-2', cwd: dataDir, runtime: 'opencode' as const };
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
     const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash', '/private/bin/workdeck');
-    expect(launch?.command).toContain('OPENCODE_CONFIG_DIR=');
+    expect(launch?.command).toContain('unset OPENCODE_CONFIG_DIR;');
+    expect(launch?.command).toContain('OPENCODE_CONFIG=');
+    expect(launch?.command).not.toContain('OPENCODE_CONFIG_DIR=');
     expect(launch?.command).toContain('opencode --standalone');
     const config = JSON.parse(fs.readFileSync(path.join(path.dirname(launch!.spool), 'config', 'opencode.json'), 'utf8')) as {
       plugins: string[];
@@ -91,7 +93,12 @@ describe('runtime activity bridge', () => {
     const generationRoot = path.dirname(launch!.spool);
     const expectedSkillDirectory = path.join(generationRoot, 'config', 'skills');
     const expectedInstructionsPath = path.join(generationRoot, 'artifact-instructions.md');
-    expect(config.plugins).toEqual([path.join(generationRoot, 'plugin.js')]);
+    const expectedPluginDirectory = path.join(generationRoot, 'config', 'plugins', 'workdeck-activity');
+    expect(config.plugins).toEqual([expectedPluginDirectory]);
+    const pluginSource = fs.readFileSync(path.join(expectedPluginDirectory, 'server.js'), 'utf8');
+    expect(pluginSource).toContain("id: 'workdeck-activity'");
+    expect(pluginSource).toContain('setup(ctx)');
+    expect(pluginSource).toContain('ctx.event.subscribe');
     expect(config.instructions).toEqual([expectedInstructionsPath]);
     expect(path.isAbsolute(config.instructions[0]!)).toBe(true);
     expect(config.skills).toEqual([expectedSkillDirectory]);

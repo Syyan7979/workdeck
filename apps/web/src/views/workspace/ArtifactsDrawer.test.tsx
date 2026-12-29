@@ -444,6 +444,18 @@ describe('artifact list view', () => {
       ['png', 'Images'],
       ['zip', 'ZIP archives'],
     ]);
+    expect(
+      [...(container?.querySelectorAll('#artifact-sort-by option') ?? [])].map(
+        (option) => [option.getAttribute('value'), option.textContent],
+      ),
+    ).toEqual([
+      ['date', 'Date'],
+      ['name', 'Name'],
+      ['size', 'Size'],
+      ['type', 'Type'],
+    ]);
+    expect(container?.querySelector<HTMLSelectElement>('#artifact-sort-by')?.value).toBe('date');
+    expect(container?.querySelector<HTMLSelectElement>('#artifact-sort-order')?.value).toBe('desc');
     expect(text('.artifact-select-row')).toContain('4 files');
     expect(text('.artifact-foot')).toContain('0 selected');
     expect(
@@ -521,6 +533,50 @@ describe('artifact list view', () => {
     expect(useUiStore.getState().workspace.artifactView.selectedIds).toEqual([]);
     expect(text('.artifact-foot')).toContain('0 selected');
     expect(text('.artifact-head .small')).toBe('The Life Archives · Props');
+  });
+
+  it('sorts artifacts by date, name, size, and type in ascending or descending order', () => {
+    api.state.artifacts = [
+      makeArtifact({
+        id: 'zip',
+        name: 'zeta.zip',
+        sizeBytes: 30,
+        registeredAt: '2026-12-28T00:00:00.000Z',
+      }),
+      makeArtifact({
+        id: 'md',
+        name: 'alpha.md',
+        sizeBytes: 10,
+        registeredAt: '2026-12-30T00:00:00.000Z',
+      }),
+      makeArtifact({
+        id: 'json',
+        name: 'middle.json',
+        sizeBytes: 20,
+        registeredAt: '2026-12-29T00:00:00.000Z',
+      }),
+    ];
+    renderDrawer();
+
+    expect(rowTexts()).toEqual(['alpha.md', 'middle.json', 'zeta.zip']);
+
+    selectValue(container?.querySelector('#artifact-sort-by'), 'name');
+    expect(rowTexts()).toEqual(['zeta.zip', 'middle.json', 'alpha.md']);
+    selectValue(container?.querySelector('#artifact-sort-order'), 'asc');
+    expect(rowTexts()).toEqual(['alpha.md', 'middle.json', 'zeta.zip']);
+
+    selectValue(container?.querySelector('#artifact-sort-by'), 'size');
+    expect(rowTexts()).toEqual(['alpha.md', 'middle.json', 'zeta.zip']);
+    selectValue(container?.querySelector('#artifact-sort-order'), 'desc');
+    expect(rowTexts()).toEqual(['zeta.zip', 'middle.json', 'alpha.md']);
+
+    selectValue(container?.querySelector('#artifact-sort-by'), 'type');
+    expect(rowTexts()).toEqual(['zeta.zip', 'alpha.md', 'middle.json']);
+    selectValue(container?.querySelector('#artifact-sort-order'), 'asc');
+    expect(rowTexts()).toEqual(['middle.json', 'alpha.md', 'zeta.zip']);
+
+    selectValue(container?.querySelector('#artifact-sort-by'), 'date');
+    expect(rowTexts()).toEqual(['zeta.zip', 'middle.json', 'alpha.md']);
   });
 
   it('select-all toggles only visible rows, clear empties selection, and terminal scope resets it', () => {

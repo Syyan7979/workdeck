@@ -1534,3 +1534,60 @@ repository remained private.
 and tests all passed. GitHub emitted a non-blocking Node.js 20 deprecation
 warning for the current v4 actions. No release tag or visibility change had
 been made at the time of this entry.
+
+## 2026-12-30 — OpenCode managed launch preserves user configuration
+
+The user reported that OpenCode started directly as a Workdeck runtime did not
+load their parallel orchestrator, while launching OpenCode from a Workdeck shell
+did. Reproduced this against the installed OpenCode v2.6.4: the managed launch's
+per-generation `OPENCODE_CONFIG_DIR` caused a standalone server to see the
+Workdeck config without the user's global default agent and agent definitions.
+Using the generation config as an `OPENCODE_CONFIG` overlay (and clearing an
+inherited `OPENCODE_CONFIG_DIR` for that invocation) preserved the global agent
+and plugins. Also moved Workdeck's activity plugin into a local plugin
+directory; v2.6.4 skips a configured path to a single plugin file.
+
+The generated local/SSH launch now keeps `--standalone` but adds the Workdeck
+config with `OPENCODE_CONFIG`, preserving normal global and project config
+discovery. The artifact skill/instructions and activity plugin remain
+generation-scoped. No global OpenCode config files or the shared service are
+modified.
+
+- `pnpm --filter @workdeck/server exec vitest run src/terminal/runtime-activity.test.ts src/terminal/remote-stream.test.ts`
+  — **2 files, 6 passed**.
+- `pnpm lint` — passed.
+- `pnpm typecheck` — passed.
+- `pnpm test` — **744 passed**: shared 85, database 16, web 357, server 267,
+  scripts 19.
+- The initial OpenCode v2.6.4 debug probe confirmed the user config overlay and
+  local plugin-directory discovery, but did not verify plugin initialization.
+  The later TUI `/plugins` detail showed that the legacy function export was
+  rejected by V2; the earlier check was discovery/config evidence only.
+- The adapter now exports a V2 `id`/`setup` definition, subscribes to the
+  supported execution and permission events, uses the V2 session lookup, and
+  aborts its event stream during cleanup. Root sessions omit `parentID` in V2;
+  child or malformed/unknown sessions are suppressed. Added coverage for
+  foreground mapping, child/unknown scope, and invalid spool configuration.
+- The Artifacts drawer now sorts by registered date, name, size, or type in
+  either direction (newest first by default). The row filename button overrides
+  the base no-wrap button rule so long names do not reach the download control.
+- `~/.config/opencode/scripts/opencode-bounded node --test integrations/opencode/plugin.test.js`
+  — **2 passed**.
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'pnpm lint'` — passed.
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'pnpm typecheck'` — passed.
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'pnpm test'` — **745
+  passed**: shared 85, database 16, web 358, server 267, scripts 19.
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'pnpm build'` — passed;
+  Vite reports the existing large-chunk warning (865.95 kB minified).
+- `~/.config/opencode/scripts/opencode-bounded sh -c 'WORKDECK_TEST_SERVER_PORT=8789 WORKDECK_TEST_WEB_PORT=5189 pnpm test:e2e'`
+  — **4 passed**, including real SSH and mobile/PWA flows.
+- OpenCode v2.6.4 `opencode debug agents --standalone --print-logs` with a
+  temporary config and generated local plugin directory — exited successfully;
+  loader logs contained no V1 export-shape error. This checks plugin startup,
+  not live event delivery or an interactive parallel task.
+- Playwright Chromium layout smoke at a 503 px viewport with a long unbroken
+  filename — passed; computed `white-space` was `normal`, the filename occupied
+  113 px vertically, and its right edge remained left of the download control.
+- The fresh Workdeck-managed TUI, live spool delivery, and real parallel task
+  remain unverified. G6 deployment acceptance remains unverified.
+- `git diff --check` — passed.

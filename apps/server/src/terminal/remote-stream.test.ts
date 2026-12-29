@@ -280,13 +280,23 @@ describe('real SSH terminal stream', () => {
       expect(stored).toEqual([{ kind: 'needs_input' }]);
       const opencodeTerminal = { id: `${activityTerminalId}-opencode`, cwd, runtime: 'opencode' as const };
       const opencodeLaunch = await bridge.prepare(host, projectId, opencodeTerminal, '/bin/bash');
-      expect(opencodeLaunch?.command).toContain('OPENCODE_CONFIG_DIR=');
+      expect(opencodeLaunch?.command).toContain('unset OPENCODE_CONFIG_DIR;');
+      expect(opencodeLaunch?.command).toContain('OPENCODE_CONFIG=');
+      expect(opencodeLaunch?.command).not.toContain('OPENCODE_CONFIG_DIR=');
       expect(opencodeLaunch?.command).toContain('opencode --standalone');
       const remoteConfig = await runTarget(host, [
         'cat', '--', `${path.posix.dirname(opencodeLaunch!.spool)}/config/opencode.json`,
       ], { dataDir: harness.dataDir });
       const config = JSON.parse(remoteConfig.stdout) as { plugins: string[]; instructions: string[]; skills: string[] };
-      expect(config.plugins).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/plugin.js`]);
+      const remotePluginDirectory =
+        `${path.posix.dirname(opencodeLaunch!.spool)}/config/plugins/workdeck-activity`;
+      expect(config.plugins).toEqual([remotePluginDirectory]);
+      const remoteOpenCodePlugin = await runTarget(host, [
+        'cat', '--', `${remotePluginDirectory}/server.js`,
+      ], { dataDir: harness.dataDir });
+      expect(remoteOpenCodePlugin.stdout).toContain("id: 'workdeck-activity'");
+      expect(remoteOpenCodePlugin.stdout).toContain('setup(ctx)');
+      expect(remoteOpenCodePlugin.stdout).toContain('ctx.event.subscribe');
       expect(config.instructions).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/artifact-instructions.md`]);
       expect(config.skills).toEqual([`${path.posix.dirname(opencodeLaunch!.spool)}/config/skills`]);
       const remoteOpenCodeSkill = await runTarget(host, [

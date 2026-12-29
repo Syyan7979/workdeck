@@ -248,6 +248,60 @@ describe('queries', () => {
     expect(afterCreate?.pageParams).toEqual([null, 'c1']);
   });
 
+  it('decrements every cached unread count when an SSE read targets a later page', async () => {
+    const older = {
+      id: 'older', projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',
+      kind: 'attention', title: 'Older', observedAt: '2026-12-19T06:00:00.000Z', readAt: null as string | null,
+    };
+    fetchMock.mockResolvedValue(jsonResponse(200, { items: [], nextCursor: null, unreadCount: 4 }));
+    const listeners = new Map<string, (event: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      addEventListener(type: string, listener: EventListener): void {
+        listeners.set(type, listener as (event: MessageEvent<string>) => void);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const harness = await renderHook(() => {
+      hooks.useActivityEvents('p1', true, false);
+      return hooks.useActivity('p1', false);
+    });
+    await until(() => expect(harness.read()?.data?.pages).toHaveLength(1));
+    const pageData = () => ({
+      pages: [
+        { items: [{ ...older, id: 'newest' }], nextCursor: 'c1', unreadCount: 4 },
+        { items: [{ ...older, id: 'middle' }], nextCursor: 'c2', unreadCount: 4 },
+        { items: [older], nextCursor: null, unreadCount: 4 },
+      ],
+      pageParams: [null, 'c1', 'c2'],
+    });
+    harness.client.setQueryData(hooks.activityKey('p1', false), pageData());
+    harness.client.setQueryData(hooks.activityKey('p1', true), pageData());
+    const readEvent = {
+      id: 'evt-older-read', type: 'activity.read', projectId: 'p1', occurredAt: '2026-12-19T09:00:00.000Z',
+      payload: { ...older, readAt: '2026-12-19T09:00:00.000Z' },
+    };
+
+    act(() => listeners.get('activity.read')?.({
+      type: 'activity.read', data: JSON.stringify(readEvent),
+    } as MessageEvent<string>));
+
+    const all = harness.client.getQueryData<{ pages: Array<{ unreadCount: number }>; pageParams: unknown[] }>(hooks.activityKey('p1', false));
+    const unread = harness.client.getQueryData<{ pages: Array<{ items: typeof older[]; unreadCount: number }>; pageParams: unknown[] }>(hooks.activityKey('p1', true));
+    expect(all?.pages.map((page) => page.unreadCount)).toEqual([3, 3, 3]);
+    expect(unread?.pages.map((page) => page.unreadCount)).toEqual([3, 3, 3]);
+    expect(unread?.pages[2]?.items).toEqual([]);
+    expect(all?.pageParams).toEqual([null, 'c1', 'c2']);
+    expect(unread?.pageParams).toEqual([null, 'c1', 'c2']);
+
+    act(() => listeners.get('activity.read')?.({
+      type: 'activity.read', data: JSON.stringify(readEvent),
+    } as MessageEvent<string>));
+    expect(harness.client.getQueryData<{ pages: Array<{ unreadCount: number }> }>(hooks.activityKey('p1', false))?.pages.map((page) => page.unreadCount)).toEqual([3, 3, 3]);
+    expect(harness.client.getQueryData<{ pages: Array<{ unreadCount: number }> }>(hooks.activityKey('p1', true))?.pages.map((page) => page.unreadCount)).toEqual([3, 3, 3]);
+  });
+
   it('loads activity pages with cursors and retains the infinite-query page metadata', async () => {
     const item = (id: string) => ({
       id, projectId: 'p1', terminalId: 't1', terminalName: 'Main', branch: 'main',

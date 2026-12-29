@@ -821,10 +821,11 @@ export function useActivityEvents(
         }
         const cachedAll = queryClient.getQueryData<ActivityCache>(activityKey(projectId, false));
         const cachedUnread = queryClient.getQueryData<ActivityCache>(activityKey(projectId, true));
-        const knownItem =
-          cachedAll?.pages.flatMap((page) => page.items).find((item) => item.id === readActivity.data.id) ??
-          cachedUnread?.pages.flatMap((page) => page.items).find((item) => item.id === readActivity.data.id);
-        const wasUnread = knownItem?.readAt === null;
+        const wasUnread = [cachedAll, cachedUnread].some((cache) =>
+          cache?.pages.some((page) =>
+            page.items.some((item) => item.id === readActivity.data.id && item.readAt === null),
+          ) ?? false,
+        );
         for (const unreadOnly of [false, true]) {
           queryClient.setQueryData<ActivityCache>(activityKey(projectId, unreadOnly), (previous) => {
             if (previous === undefined) return previous;

@@ -1527,5 +1527,10 @@ executable stubs; its focused local rerun passed:
 - `pnpm --filter @workdeck/server exec vitest run src/api.integration.test.ts -t 'persists selected runtime and custom startup command in the 202 Terminal result'`
   — **1 passed, 39 skipped**.
 
-The next GitHub run must verify the hermetic test change before release tagging
-or changing repository visibility.
+The hermetic test change was committed as `ee33d3d` and pushed while the
+repository remained private.
+`gh run watch 52619785539 -R Syyan7979/workdeck --exit-status` — **passed** on
+`ee33d3d`: setup, install, lint, typecheck, build,
+and tests all passed. GitHub emitted a non-blocking Node.js 20 deprecation
+warning for the current v4 actions. No release tag or visibility change had
+been made at the time of this entry.

@@ -846,7 +846,7 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     expect(terminal.directoryMode).toBe('root');
     expect(terminal.cwd).toBe(projectA.rootPath);
     expect(terminal.runtime).toBe('shell');
-    expect(terminal.fontPx).toBe(14);
+    expect(terminal.fontPx).toBe(12);
     expect(terminal.transport).toBe('unknown');
     expect(terminal.process).toBe('starting');
     expect(terminal.activity).toBe('unknown');
@@ -1057,15 +1057,19 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
 
   it('reports missing Claude/OpenCode binaries as RUNTIME_NOT_FOUND', async () => {
     const originalPath = process.env['PATH'];
+    const originalHome = process.env['HOME'];
     const emptyBin = path.join(rootDir, 'empty-bin');
+    const emptyHome = path.join(rootDir, 'empty-home');
     fs.mkdirSync(emptyBin);
+    fs.mkdirSync(emptyHome);
     fs.symlinkSync('/bin/sh', path.join(emptyBin, 'sh'));
     process.env['PATH'] = emptyBin;
+    process.env['HOME'] = emptyHome;
     try {
       const claude = await createTerminal(projectA.id, {
-      name: 'Claude terminal',
-      directory: { mode: 'root' },
-      launch: { runtime: 'claude' },
+        name: 'Claude terminal',
+        directory: { mode: 'root' },
+        launch: { runtime: 'claude' },
       });
       expectErrorBody(claude, 422, 'RUNTIME_NOT_FOUND');
 
@@ -1078,6 +1082,8 @@ describe('terminals: G1 root/shell scope and per-ID authorization', () => {
     } finally {
       if (originalPath === undefined) delete process.env['PATH'];
       else process.env['PATH'] = originalPath;
+      if (originalHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = originalHome;
     }
   });
 

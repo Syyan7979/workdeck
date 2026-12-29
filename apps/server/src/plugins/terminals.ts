@@ -420,7 +420,7 @@ export const terminalsPlugin: FastifyPluginAsync<TerminalsPluginOptions> = async
               runtime: body.launch.runtime,
               startupCommand: body.launch.runtime === 'custom' ? body.launch.command : null,
               tmuxSessionName: `${TMUX_SESSION_PREFIX}${terminalId}`,
-              fontPx: 14,
+              fontPx: 12,
               desiredState: 'running',
               lifecycle: 'active',
               createdAt: now,

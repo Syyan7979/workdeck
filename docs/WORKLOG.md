@@ -1464,3 +1464,52 @@ runtime/viewport scoping.
 - `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
 - `git diff --check` — passed.
 - The user reports that mobile native swipe scrolling works beautifully; the browser/device was not specified. The earlier Firefox/Floorp emulation showed no xterm viewport overflow. Changes remain uncommitted.
+
+## 2026-12-30 — change: new terminal font default to 12px
+
+New terminals now default to 12px in the API and SQLite schema. Added
+`0003_terminal_font_default_12.sql` to update the database column default while
+preserving existing terminal font sizes. Existing terminals and user-selected
+sizes are not rewritten.
+
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/database exec vitest run src/schema.test.ts` — **14 passed**.
+- `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server exec vitest run src/api.integration.test.ts -t "creates a root/shell terminal as a 202 Operation without spawning a process"` — **1 passed, 39 skipped**.
+- Database typecheck and ESLint on the four changed TypeScript files passed.
+- Drizzle migration generation failed with `Please install latest version of drizzle-orm`; the migration was added manually and validated by the schema migration test.
+- `git diff --check` — passed.
+
+## 2026-12-30 — v1.0.0 release-candidate verification
+
+Prepared the local v1.0.0 candidate with GPL-3.0-only licensing, release notes,
+the current product status in README, and the 12px new-terminal default. Also
+fixed stale runtime/artifact test expectations and made full-stack test ports
+overrideable so release checks can run without stopping an existing dev server.
+No commit, push, tag, visibility change, or deployment has happened.
+
+- `pnpm lint` — passed.
+- `pnpm typecheck` — passed.
+- `pnpm build` — passed; Vite reports the existing 864.99 kB minified web chunk
+  warning.
+- `pnpm test` — passed, **744 tests** total: shared 85, database 16, web 357,
+  server 267, scripts 19.
+- `WORKDECK_TEST_SERVER_PORT=8789 WORKDECK_TEST_WEB_PORT=5189 pnpm test:e2e`
+  — **4 passed**, including real SSH and mobile/PWA flows.
+- `RUN_VISUAL=1 WORKDECK_TEST_SERVER_PORT=8789 WORKDECK_TEST_WEB_PORT=5189 pnpm exec playwright test --config tests/visual/playwright.config.ts compare`
+  — **2 passed**, desktop and mobile.
+- `sha256sum -c verification/SHA256SUMS` from each of
+  `design/reference/v1.1` and `design/reference/v1.2` — **16/16 passed** in each.
+- `cmp LICENSE /usr/share/licenses/spdx/GPL-3.0-only.txt` and
+  `git diff --check` — passed.
+- The first default-port E2E attempt was blocked by the existing Vite process
+  on port 5173. It was left running; the tests passed using the isolated ports
+  above. E2E also exposed stale assertions for the 12px default, removed mobile
+  Paste helper, and duplicate restart action; those assertions were corrected.
+- Pattern-based scan of reachable Git history and current non-ignored files
+  found no recognizable provider token/JWT or production credential. It found
+  the documented test-only localhost self-signed certificate fixture in
+  `apps/server/src/plugins/push.test.ts`. `gitleaks`/`trufflehog` were not
+  installed, so this was not a formal scanner run.
+- `gh repo view Syyan7979/workdeck --json nameWithOwner,isPrivate,visibility,defaultBranchRef,url`
+  confirmed the repository is still private;
+  local `main` remains 22 commits ahead of `origin/main`, with no release tag.
+- G6 deployment acceptance remains unverified and is not claimed complete.

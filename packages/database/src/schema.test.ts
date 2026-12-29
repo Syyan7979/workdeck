@@ -189,7 +189,7 @@ describe('schema migration', () => {
     const terminal = sqlite
       .prepare(`SELECT font_px FROM terminals WHERE id = 'terminal-1'`)
       .get() as { font_px: number };
-    expect(terminal.font_px).toBe(14);
+    expect(terminal.font_px).toBe(12);
 
     sqlite
       .prepare(

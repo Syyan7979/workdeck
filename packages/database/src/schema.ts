@@ -90,7 +90,7 @@ export const terminals = sqliteTable(
     runtime: text('runtime').notNull(),
     startupCommand: text('startup_command'),
     tmuxSessionName: text('tmux_session_name').notNull(),
-    fontPx: integer('font_px').notNull().default(14),
+    fontPx: integer('font_px').notNull().default(12),
     desiredState: text('desired_state').notNull(),
     lifecycle: text('lifecycle').notNull(),
     createdAt: text('created_at').notNull(),

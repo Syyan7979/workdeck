@@ -2,7 +2,7 @@
 
 A lightweight self-hosted browser terminal manager for parallel development, scoped to a project session and its local/SSH host. Run a native shell, Claude Code, OpenCode or a custom startup command in a real terminal; keep parallel work per project; never an agent orchestrator, prompt UI, editor or task board.
 
-**Status: G0 production skeleton.** Real terminal/SSH/Git/artifact implementations arrive in later gates (see `docs/ROADMAP.md`). Nothing in this repository fakes those capabilities: the server currently exposes a single honest `GET /api/v1/health` endpoint, the web app renders the real empty sessions shell, and the SQLite layer exists only as a connection factory with its pragmas under test.
+**Status: v1.0.0 release candidate.** Workdeck now provides real local and SSH terminal sessions, Git/worktree workflows, runtime launches, activity and artifact management, mobile/PWA support, and backup/recovery tooling. The G6 deployment code is ready, but acceptance on the target server has not been run; see [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for verified behavior and remaining limits. Do not expose the service directly to the public internet; the documented deployment is private-tailnet only.
 
 The historical static prototype is preserved byte-immutable under `design/reference/v1.1/`. The active successor design is `design/reference/v1.2/`; production reuses its approved layout/CSS foundations rather than redesigning. Notifications are available only from the bell popover; the Artifacts drawer remains unchanged.
 
@@ -10,7 +10,7 @@ The historical static prototype is preserved byte-immutable under `design/refere
 
 - Node.js 26 (verified against v26.13.0)
 - pnpm 12
-- tmux (needed from G1 onward for real terminal sessions)
+- tmux (required on each local or SSH terminal host)
 - git
 
 ## Setup
@@ -18,6 +18,7 @@ The historical static prototype is preserved byte-immutable under `design/refere
 ```sh
 cp .env.example .env
 pnpm install
+pnpm build
 ```
 
 ## Commands
@@ -48,3 +49,8 @@ The historical reference and active successor must match their checksums:
 cd design/reference/v1.1 && sha256sum -c verification/SHA256SUMS
 cd ../v1.2 && sha256sum -c verification/SHA256SUMS
 ```
+
+## License
+
+Workdeck is licensed under the GNU General Public License v3.0 only. See
+[`LICENSE`](LICENSE).

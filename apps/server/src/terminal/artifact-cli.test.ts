@@ -269,7 +269,7 @@ describe('workdeck artifact CLI', () => {
       env: { WORKDECK_ARTIFACT_CONTEXT: undefined },
     });
     expect(missingContext.code).not.toBe(0);
-    expect(missingContext.stderr).toContain('WORKDECK_ARTIFACT_CONTEXT');
+    expect(missingContext.stderr).toContain('artifact context file is unavailable');
     expect(`${missingContext.stdout}\n${missingContext.stderr}`).not.toContain(context.token);
 
     const timeoutResult = await runCli(

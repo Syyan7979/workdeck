@@ -46,8 +46,8 @@ const here =
   typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 const BASELINE_DIR = path.join(here, 'baseline');
 
-const serverPort = 8787;
-const webPort = 5173;
+const serverPort = Number(process.env['WORKDECK_TEST_SERVER_PORT'] ?? 8787);
+const webPort = Number(process.env['WORKDECK_TEST_WEB_PORT'] ?? 5173);
 const serverOrigin = `http://127.0.0.1:${serverPort}`;
 const webOrigin = `http://127.0.0.1:${webPort}`;
 const password = 'g2-visual-password';
@@ -202,9 +202,18 @@ test.describe.serial('production visual comparison vs reference baselines', () =
     const viteEntry = path.join(repoRoot, 'apps/web/node_modules/vite/bin/vite.js');
     viteProcess = spawn(
       process.execPath,
-      [viteEntry, '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'],
+      [
+        viteEntry,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(webPort),
+        '--strictPort',
+        '--bypass-lock',
+      ],
       {
         cwd: path.join(repoRoot, 'apps/web'),
+        env: { ...process.env, WORKDECK_PORT: String(serverPort) },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );

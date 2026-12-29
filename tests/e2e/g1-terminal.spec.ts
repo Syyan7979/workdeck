@@ -25,8 +25,8 @@ import { test, expect, type Page } from '@playwright/test';
 import { startSshd, type SshdHarness } from '../../apps/server/src/ssh-harness/sshd.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const serverPort = 8787;
-const webPort = 5173;
+const serverPort = Number(process.env['WORKDECK_TEST_SERVER_PORT'] ?? 8787);
+const webPort = Number(process.env['WORKDECK_TEST_WEB_PORT'] ?? 5173);
 const webOrigin = `http://127.0.0.1:${webPort}`;
 const serverOrigin = `http://127.0.0.1:${serverPort}`;
 const password = 'g1-test-password';
@@ -144,18 +144,28 @@ test.describe.serial('G1+G2 terminal full stack', () => {
       { label: 'server', child: serverProcess, lines: serverLines },
     ]);
 
-    // Web dev server: the sanctioned G1 path (5173 proxies /api +
+    // Web dev server: the sanctioned same-origin path (/api +
     // /terminal-stream). Spawn vite by its real JS entry with the current
     // node binary — no shell shim, no pnpm task-run state. --host 127.0.0.1
     // is REQUIRED: vite's default `localhost` bind is ::1-only here, which
-    // the 127.0.0.1 origin below could never reach. --strictPort makes a
-    // stale listener on 5173 fail loudly instead of drifting to 5174.
+    // the 127.0.0.1 origin below could never reach. Test ports are overrideable
+    // so a user's dev server can keep running; --strictPort keeps each test
+    // isolated instead of silently moving to a different port.
     const viteEntry = path.join(repoRoot, 'apps/web/node_modules/vite/bin/vite.js');
     viteProcess = spawn(
       process.execPath,
-      [viteEntry, '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'],
+      [
+        viteEntry,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(webPort),
+        '--strictPort',
+        '--bypass-lock',
+      ],
       {
         cwd: path.join(repoRoot, 'apps/web'),
+        env: { ...process.env, WORKDECK_PORT: String(serverPort) },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -360,10 +370,10 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     // ---- Font footer: the reference menu (10–22), current highlighted;
     // 16 is persisted server-side via PATCH and applied live to the pane.
     const fontButton = page.getByRole('button', { name: 'Adjust terminal font size' });
-    await expect(fontButton).toHaveText('14px');
+    await expect(fontButton).toHaveText('12px');
     await fontButton.click();
     await expect(page.locator('.wd-font-menu .menu')).toBeVisible();
-    await expect(page.locator('.wd-font-menu .menu .current-font')).toHaveText(/14px/);
+    await expect(page.locator('.wd-font-menu .menu .current-font')).toHaveText(/12px/);
     await page.locator('.wd-font-menu .menu').getByRole('button', { name: '16px' }).click();
     await expect(fontButton).toHaveText('16px');
 
@@ -400,7 +410,7 @@ test.describe.serial('G1+G2 terminal full stack', () => {
 
     // Restart → confirmed → running again.
     await page.locator('.terminal-header button[aria-label="Terminal options"]').click();
-    await page.getByRole('button', { name: 'Restart terminal' }).click();
+    await page.locator('.menu').getByRole('button', { name: 'Restart terminal' }).click();
     const restartDialog = page.getByRole('dialog', { name: 'Restart main?' });
     await expect(restartDialog).toBeVisible();
     await restartDialog.getByRole('button', { name: 'Confirm' }).click();
@@ -409,7 +419,7 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     // Delete → confirmed → the terminal is gone; the server performed the
     // selection fix-up and the workspace shows the approved empty state.
     await page.locator('.terminal-header button[aria-label="Terminal options"]').click();
-    await page.getByRole('button', { name: 'Delete terminal' }).click();
+    await page.locator('.menu').getByRole('button', { name: 'Delete terminal' }).click();
     const deleteDialog = page.getByRole('dialog', { name: 'Delete main?' });
     await expect(deleteDialog).toBeVisible();
     await expect(deleteDialog).toContainText(

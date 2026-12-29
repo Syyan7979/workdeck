@@ -6,6 +6,12 @@ A lightweight self-hosted browser terminal manager for parallel development, sco
 
 The historical static prototype is preserved byte-immutable under `design/reference/v1.1/`. The active successor design is `design/reference/v1.2/`; production reuses its approved layout/CSS foundations rather than redesigning. Notifications are available only from the bell popover; the Artifacts drawer retains its approved layout and adds client-side sorting.
 
+## Screenshots
+
+![Desktop workspace (1440×810)](docs/screenshots/workdeck-desktop.png)
+
+![Mobile workspace (390×844)](docs/screenshots/workdeck-mobile.png)
+
 ## Prerequisites
 
 - Node.js 26 (verified against v26.13.0)

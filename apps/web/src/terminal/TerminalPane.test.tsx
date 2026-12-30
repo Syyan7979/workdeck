@@ -1048,7 +1048,8 @@ it('shows one non-spammy error when an OSC 52 clipboard write is rejected', asyn
   expect(document.getElementById('toast')?.textContent).toBe('OpenCode clipboard write blocked by browser.');
 });
 
-it('suppresses the native terminal context menu and reports clipboard write rejection', async () => {
+it('keeps the desktop terminal context menu suppressed and reports clipboard write rejection', async () => {
+  setMobileMatchMedia(false);
   const writeText = vi.fn().mockRejectedValue(new Error('denied'));
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn(() => false) });
@@ -1065,6 +1066,18 @@ it('suppresses the native terminal context menu and reports clipboard write reje
     await Promise.resolve();
   });
   expect(document.getElementById('toast')?.textContent).toBe('Clipboard access denied.');
+});
+
+it('allows the native mobile context menu for long-press paste', async () => {
+  setMobileMatchMedia(true);
+  await renderPane();
+  const host = container.querySelector('.wd-term-host');
+  if (host === null) {
+    throw new Error('terminal host was not mounted');
+  }
+  const contextMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  host.dispatchEvent(contextMenu);
+  expect(contextMenu.defaultPrevented).toBe(false);
 });
 
 it('focuses desktop xterm after ready only for an explicit selection request', async () => {

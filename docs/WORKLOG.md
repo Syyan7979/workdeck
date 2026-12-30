@@ -647,6 +647,17 @@ challenge after a response. Added a deferred-response regression test.
   the runner; rerunning via `bash -lc` passed.
 - No commit.
 
+## 2026-12-30 — follow-up: mobile terminal paste
+
+Mobile long-press native context menus are allowed; desktop context-menu
+suppression remains. The mobile Paste helper reads the real clipboard and
+submits its contents via terminal input, with accessible failure handling.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/views/workspace/TerminalPaneSection.test.tsx src/pwa/pwaAssets.test.ts` — **3 files, 48 tests passed**.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
+- `git diff --check` — passed.
+- No commit.
+
 ## 2026-12-30 — v1.1.2 release preparation
 
 Updated `README.md` and `CHANGELOG.md` for v1.1.2 release preparation.
@@ -1650,3 +1661,16 @@ list.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx src/terminal/TerminalPane.test.tsx src/pwa/pwaAssets.test.ts` — passed, **3 files / 126 tests**.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
 - No commit.
+
+## 2026-12-31 — v1.1.3 release verification
+
+Release notes cover mobile terminal Paste. Fixed the stale
+`WorkspacePage` helper-button assertion to include **Paste**.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- The same bounded pnpm invocation with `typecheck` — passed.
+- The same bounded pnpm invocation with `build` — passed with the existing large-chunk warning.
+- The same bounded pnpm invocation with `test` initially failed on the stale helper-button assertion; after the fix, full repo tests passed: web **25 files / 361 tests**, server **30 / 267**, shared **5 / 85**, database **2 / 16**, scripts **19 passed**.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web test -- src/views/workspace/WorkspacePage.test.tsx src/views/workspace/TerminalPaneSection.test.tsx src/terminal/TerminalPane.test.tsx` — passed (**25 files / 361 tests**).
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.

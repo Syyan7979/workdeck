@@ -2,7 +2,7 @@
  * TerminalPaneSection mobile helper-key tests (G5): the reference key set,
  * byte sequences, armed Ctrl/Alt + physical keyboard modifier combinations
  * (including combined CSI modifier 7), mousedown blur prevention/refocus,
- * absence of clipboard helper UI, and non-interference with physical keys.
+ * clipboard helper behavior, and non-interference with physical keys.
  * TerminalPane is a test-local stub exposing send/focus spies.
  */
 import { act } from 'react';
@@ -173,13 +173,50 @@ describe('mobile helper keys', () => {
       '↓',
       '←',
       '→',
+      'Paste',
     ]);
-    expect(container?.querySelector('.kbd-bar')?.textContent).not.toContain('Paste');
     const ctrl = helper('Ctrl');
     const alt = helper('Alt');
     expect(ctrl.getAttribute('aria-pressed')).toBe('false');
     expect(alt.getAttribute('aria-pressed')).toBe('false');
     expect(helper('↑').getAttribute('type')).toBe('button');
+  });
+
+  it('reads real clipboard text through the terminal input path and refocuses xterm', async () => {
+    const text = 'clipboard text\r\nwith unicode ✓';
+    const readText = vi.fn(async () => text);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+    renderSection();
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => helper('Paste').dispatchEvent(down));
+    expect(down.defaultPrevented).toBe(true);
+    await act(async () => {
+      helper('Paste').click();
+      await Promise.resolve();
+    });
+    expect(readText).toHaveBeenCalledOnce();
+    expect(pane.send).toHaveBeenCalledWith(text);
+    expect(pane.focus).toHaveBeenCalled();
+  });
+
+  it('reports unsupported or denied clipboard access without sending terminal input', async () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    renderSection();
+    await act(async () => {
+      helper('Paste').click();
+      await Promise.resolve();
+    });
+    expect(toastText()).toBe('Clipboard access unavailable.');
+    expect(pane.send).not.toHaveBeenCalled();
+
+    const readText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+    await act(async () => {
+      helper('Paste').click();
+      await Promise.resolve();
+    });
+    expect(toastText()).toBe('Clipboard access denied.');
+    expect(pane.send).not.toHaveBeenCalled();
   });
 
   it('sends Esc/Tab/plain arrows and refocuses the terminal without stealing focus', () => {

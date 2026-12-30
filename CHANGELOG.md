@@ -1,5 +1,19 @@
 # Release notes
 
+## v1.1.3
+
+- Mobile terminal long-press now keeps the native context menu available for
+  paste. A helper Paste button also reads clipboard text into the terminal.
+
+### Verification
+
+- `pnpm lint`, `pnpm typecheck`, and `pnpm build` passed. The build retains the
+  existing large-chunk warning.
+- `pnpm test` did not pass: one existing workspace-flow assertion in
+  `apps/web/src/views/workspace/WorkspacePage.test.tsx` still expects the
+  previous helper-button list and fails because Paste is now present. The
+  interrupted server/scripts test processes were terminated after that failure.
+
 ## v1.1.2
 
 - Mobile visual-viewport scrolling no longer triggers repeated terminal refits

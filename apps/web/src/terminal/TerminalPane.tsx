@@ -374,7 +374,13 @@ export default function TerminalPane({
       touchScrollActive = false;
       selectionGesture = false;
     };
-    const onContextMenu = (event: Event): void => event.preventDefault();
+    const onContextMenu = (event: Event): void => {
+      // Mobile browsers provide the native selection/edit menu (including
+      // Paste) from this event. Keep suppressing the desktop terminal menu.
+      if (!isMobileViewport()) {
+        event.preventDefault();
+      }
+    };
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') {
         return true;

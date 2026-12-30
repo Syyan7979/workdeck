@@ -164,6 +164,26 @@ export default function TerminalPaneSection({
     }
   }
 
+  async function pasteFromClipboard(): Promise<void> {
+    const handle = inputHandle.current;
+    if (handle === null) {
+      showToast('Terminal input is not ready.');
+      return;
+    }
+    try {
+      const clipboard = navigator.clipboard;
+      if (clipboard === undefined || typeof clipboard.readText !== 'function') {
+        showToast('Clipboard access unavailable.');
+        return;
+      }
+      const text = await clipboard.readText();
+      handle.send(text);
+      focusTerminal();
+    } catch {
+      showToast('Clipboard access denied.');
+    }
+  }
+
   return (
     <section className="terminal-pane">
       <div className="terminal-header">
@@ -214,6 +234,14 @@ export default function TerminalPaneSection({
             </button>
           );
         })}
+        <button
+          type="button"
+          aria-label="Paste from clipboard"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => void pasteFromClipboard()}
+        >
+          Paste
+        </button>
       </div>
       <footer className="terminal-footer">
         <div className="row branch truncate">

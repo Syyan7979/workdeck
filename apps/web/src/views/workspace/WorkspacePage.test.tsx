@@ -1942,8 +1942,7 @@ describe('mobile flow', () => {
     renderWorkspace();
     click(container?.querySelectorAll('.terminal-card')[0]);
     const keys = [...(container?.querySelectorAll('.kbd-bar button') ?? [])];
-    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→']);
-    expect(container?.querySelector('.kbd-bar')?.textContent).not.toContain('Paste');
+    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→', 'Paste']);
     click(keys.find((k) => k.textContent === 'Esc'));
     click(keys.find((k) => k.textContent === 'Tab'));
     click(keys.find((k) => k.textContent === '↑'));

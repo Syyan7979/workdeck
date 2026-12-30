@@ -647,6 +647,17 @@ challenge after a response. Added a deferred-response regression test.
   the runner; rerunning via `bash -lc` passed.
 - No commit.
 
+## 2026-12-30 — v1.1.2 release preparation
+
+Updated `README.md` and `CHANGELOG.md` for v1.1.2 release preparation.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed, **745 tests**.
+- `git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
 ## 2026-12-28 — follow-up: focus newly selected attached terminal
 
 The first card click could fail to focus because its request was consumed by a
@@ -1168,6 +1179,7 @@ detail text now wraps within the Activity card and remains accessible.
 - Server Activity tests — **3 passed**; web ActivityDrawer/hook tests — **38
   passed**; web typecheck, lint, and diff check passed. Tests cover both filter
   states and UI All/Unread switching.
+
 - Server typecheck remains blocked by pre-existing errors in `auth.ts` and
   `stream.ts`. No commit.
 
@@ -1624,3 +1636,17 @@ modified.
 - The fresh Workdeck-managed TUI, live spool delivery, and real parallel task
   remain unverified. G6 deployment acceptance remains unverified.
 - `git diff --check` — passed.
+
+## 2026-12-30 — follow-up: mobile terminal scroll performance and Home navigation
+
+In `apps/web/src/terminal/TerminalPane.tsx` and
+`apps/web/src/terminal/TerminalPane.test.tsx`, scroll events no longer trigger
+repeated terminal fit/sendResize work; viewport resize still updates sizing.
+In `apps/web/src/views/workspace/WorkspacePage.tsx` and
+`apps/web/src/views/workspace/WorkspacePage.test.tsx`, Home now navigates
+directly to `/`; the mobile subheader still returns to the project's terminal
+list.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx src/terminal/TerminalPane.test.tsx src/pwa/pwaAssets.test.ts` — passed, **3 files / 126 tests**.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web typecheck` — passed.
+- No commit.

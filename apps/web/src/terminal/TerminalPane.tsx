@@ -654,9 +654,14 @@ export default function TerminalPane({
     const onViewportChange = (): void => {
       applyViewport();
     };
+    const onViewportScroll = (): void => {
+      if (!disposed) {
+        nudgeFocusedInputIntoView();
+      }
+    };
     const visualViewport = window.visualViewport ?? null;
     visualViewport?.addEventListener('resize', onViewportChange);
-    visualViewport?.addEventListener('scroll', onViewportChange);
+    visualViewport?.addEventListener('scroll', onViewportScroll);
     window.addEventListener('resize', onViewportChange);
     if (visualViewport !== null) {
       applyViewport();
@@ -698,7 +703,7 @@ export default function TerminalPane({
         inputHandle.current = null;
       }
       visualViewport?.removeEventListener('resize', onViewportChange);
-      visualViewport?.removeEventListener('scroll', onViewportChange);
+      visualViewport?.removeEventListener('scroll', onViewportScroll);
       window.removeEventListener('resize', onViewportChange);
       document.removeEventListener('mouseup', onSelectionRelease);
       document.removeEventListener('touchend', onTouchEnd);

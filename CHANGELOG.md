@@ -1,5 +1,18 @@
 # Release notes
 
+## v1.1.2
+
+- Mobile visual-viewport scrolling no longer triggers repeated terminal refits
+  and resize frames; viewport resizing still updates terminal sizing.
+- Home now navigates directly to the landing page, while the mobile terminal
+  subheader returns to the project's terminal list.
+
+### Verification
+
+- `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed; the
+  workspace suite reports 745 passing tests. The existing large-web-chunk build
+  warning remains.
+
 ## v1.1.1
 
 - Clicking an already-open Artifacts or Notifications control now closes its

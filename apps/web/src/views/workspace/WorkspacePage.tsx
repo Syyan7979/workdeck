@@ -409,18 +409,6 @@ export default function WorkspacePage() {
     setBulkTerminalsRunning(false);
   }
 
-  function handleBack(): void {
-    if (artifactsOpen) {
-      closeArtifacts();
-      return;
-    }
-    if (isMobile && mobileTerminalFocus && selected !== null) {
-      setMobileTerminalFocus(false);
-      return;
-    }
-    navigate('/');
-  }
-
   function handleSelect(terminal: Terminal): void {
     closeArtifacts();
     terminalFocusSequence.current += 1;
@@ -598,7 +586,7 @@ export default function WorkspacePage() {
     <div className="layout">
       <header className="topbar">
         <div className="row grow">
-          <button type="button" className="icon ghost home-nav-button" aria-label="Home" title="Home" onClick={handleBack}>
+          <button type="button" className="icon ghost home-nav-button" aria-label="Home" title="Home" onClick={() => navigate('/')}>
             <Icon name="home" />
           </button>
           <span className="desktop-only">

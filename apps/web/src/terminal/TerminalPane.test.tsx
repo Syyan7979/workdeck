@@ -116,8 +116,10 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     term: FakeTerminal | null = null;
     fitCols = 0;
     fitRows = 0;
+    fitCalls = 0;
 
     fit() {
+      this.fitCalls += 1;
       if (this.term !== null && this.fitCols > 0) {
         this.term.cols = this.fitCols;
         this.term.rows = this.fitRows;
@@ -674,7 +676,7 @@ it('exposes the imperative send path through inputHandle and clears it on dispos
   expect(handle.current).toBeNull();
 });
 
-it('refits, sends resize frames and publishes visualViewport height on keyboard/viewport changes, then cleans up', async () => {
+it('refits on viewport resize but only keeps focused input visible on viewport scroll, then cleans up', async () => {
   const viewport = makeVisualViewport({ height: 844, width: 390 });
   installVisualViewport(viewport);
   await renderPane();
@@ -698,14 +700,28 @@ it('refits, sends resize frames and publishes visualViewport height on keyboard/
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 52, rows: 20 });
   expect(document.documentElement.style.getPropertyValue('--wd-viewport-height')).toBe('420px');
 
-  // visualViewport scroll also refits and reports the new grid.
+  // Scrolling the visual viewport must not trigger costly terminal refits or
+  // resize frames, but it must still keep a focused input visible.
   fitAddon.fitCols = 60;
   fitAddon.fitRows = 18;
   viewport.offsetTop = 100;
+  const textarea = term.textarea;
+  if (textarea === null) {
+    throw new Error('xterm textarea was not mounted');
+  }
+  textarea.focus();
+  textarea.getBoundingClientRect = () =>
+    ({ top: 50, bottom: 70, left: 0, right: 100, width: 100, height: 20, x: 0, y: 50, toJSON: () => ({}) }) as DOMRect;
+  const scrollIntoView = vi.fn();
+  textarea.scrollIntoView = scrollIntoView;
+  const fitCallsBeforeScroll = fitAddon.fitCalls;
+  const framesBeforeScroll = ws.controlFrames.length;
   await act(async () => {
     viewport.dispatch('scroll');
   });
-  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 60, rows: 18 });
+  expect(fitAddon.fitCalls).toBe(fitCallsBeforeScroll);
+  expect(ws.controlFrames).toHaveLength(framesBeforeScroll);
+  expect(scrollIntoView).toHaveBeenCalledOnce();
   expect(viewport.listenerCount()).toBeGreaterThan(0);
 
   await act(async () => {

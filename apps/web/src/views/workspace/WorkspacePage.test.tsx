@@ -1118,13 +1118,10 @@ describe('workspace artifacts', () => {
     expect(container?.textContent).not.toContain('This activity is not associated with a terminal.');
   });
 
-  it('dismisses the artifact drawer on top Back before leaving the workspace', () => {
+  it('navigates directly Home with the artifact drawer open', () => {
     renderWorkspace();
     click(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="Home"]'));
-    expect(container?.querySelector('.artifact-panel')).toBeNull();
-    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
     click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
@@ -1896,7 +1893,7 @@ describe('SSH host reconnect', () => {
 });
 
 describe('mobile flow', () => {
-  it('focuses the selected terminal, lists via back, then returns to sessions', () => {
+  it('focuses the selected terminal, returns to the terminal list via its subheader, and Home navigates directly to landing', () => {
     api.env.mobile = true;
     renderWorkspace();
     // On the mobile list the workspace is NOT in terminal focus yet.
@@ -1904,29 +1901,25 @@ describe('mobile flow', () => {
     click(container?.querySelectorAll('.terminal-card')[0]);
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
     expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
-    // Back in focus: to the project terminal list.
-    expect(container?.querySelector('button[aria-label="Home"]')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="Home"]'));
+    // The terminal subheader returns to the project terminal list.
+    expect(container?.querySelector('button[aria-label="Terminal list"]')).not.toBeNull();
+    click(container?.querySelector('button[aria-label="Terminal list"]'));
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     expect(container?.querySelector('.workspace')?.className).not.toContain('mobile-terminal');
-    // Back on the list: to all sessions.
+    // Home always navigates to the landing page, including from focused terminal state.
+    click(container?.querySelectorAll('.terminal-card')[0]);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
     click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
-  it('closes an open artifact drawer before navigating on the mobile back control', () => {
+  it('navigates Home directly while an artifact drawer is open on mobile', () => {
     api.env.mobile = true;
     renderWorkspace();
     click(container?.querySelectorAll('.terminal-card')[0]);
     expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(true);
     click(container?.querySelector('.artifact-trigger'));
     expect(container?.querySelector('.artifact-panel')).not.toBeNull();
-    click(container?.querySelector('button[aria-label="Home"]'));
-    expect(container?.querySelector('.artifact-panel')).toBeNull();
-    expect(container?.querySelector('.workspace')?.className).toContain('mobile-terminal');
-    expect(container?.querySelector('[data-testid="wd-home"]')).toBeNull();
-    click(container?.querySelector('button[aria-label="Home"]'));
-    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
     click(container?.querySelector('button[aria-label="Home"]'));
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });

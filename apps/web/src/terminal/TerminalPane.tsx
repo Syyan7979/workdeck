@@ -73,6 +73,7 @@ const MOBILE_TUI_PAGE_STEP_PX = 160;
 const MOBILE_TUI_MAX_PAGES_PER_SWIPE = 4;
 const PAGE_UP_INPUT = '\x1b[5~';
 const PAGE_DOWN_INPUT = '\x1b[6~';
+const TERMINAL_FONT_FAMILY = 'Workdeck Noto Sans Mono';
 /** Term environment announced by the terminal (xterm-256color semantics). */
 const XTERM_THEME = {
   // --terminal token from the approved baseline, with its text color.
@@ -101,9 +102,13 @@ export default function TerminalPane({
   const hostRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<PaneStatus>('connecting');
   const [revoked, setRevoked] = useState(false);
+  const [observer, setObserver] = useState(false);
+  const [takeoverPending, setTakeoverPending] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const attachReady = useRef(false);
   const terminalInstance = useRef<Terminal | null>(null);
+  const takeoverRef = useRef<() => void>(() => {});
+  const takeoverPendingRef = useRef(false);
   const pendingFocusRequest = useRef(focusRequest);
 
   const focusIfSelectionStillOwnsFocus = (term: Terminal): void => {
@@ -140,6 +145,9 @@ export default function TerminalPane({
     setStatus('connecting');
     attachReady.current = false;
     setRevoked(false);
+    setObserver(false);
+    setTakeoverPending(false);
+    takeoverPendingRef.current = false;
     setErrorMessage(null);
     if (!workdeckAccessEnabled) {
       setStatus('error');
@@ -155,7 +163,9 @@ export default function TerminalPane({
 
     const term = new Terminal({
       fontSize: terminal.fontPx,
-      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
+      fontWeight: 400,
+      fontWeightBold: 700,
       scrollback: 4000,
       cursorBlink: true,
       theme: XTERM_THEME,
@@ -411,6 +421,30 @@ export default function TerminalPane({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    let disposed = false;
+    let initialFitComplete = false;
+    let fontLoad: Promise<unknown>;
+    try {
+      fontLoad =
+        typeof document.fonts?.load === 'function'
+          ? Promise.all([
+              document.fonts.load(`400 ${terminal.fontPx}px "${TERMINAL_FONT_FAMILY}"`),
+              document.fonts.load(`700 ${terminal.fontPx}px "${TERMINAL_FONT_FAMILY}"`),
+            ]).catch(() => undefined)
+          : Promise.resolve();
+    } catch {
+      fontLoad = Promise.resolve();
+    }
+    const fitTerminal = (): void => {
+      if (disposed || !initialFitComplete) {
+        return;
+      }
+      try {
+        fit.fit();
+      } catch {
+        // Zero-sized until layout settles; the ResizeObserver refits.
+      }
+    };
     host.addEventListener('mousedown', onSelectionStart);
     host.addEventListener('touchstart', onTouchStart);
     host.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -418,21 +452,29 @@ export default function TerminalPane({
     document.addEventListener('touchend', onTouchEnd);
     document.addEventListener('touchcancel', onTouchCancel);
     host.addEventListener('contextmenu', onContextMenu, true);
-    try {
-      fit.fit();
-    } catch {
-      // Zero-sized until layout settles; the ResizeObserver refits.
-    }
+    void fontLoad.then(() => {
+      if (disposed) {
+        return;
+      }
+      initialFitComplete = true;
+      try {
+        fit.fit();
+      } catch {
+        // Zero-sized until layout settles; the ResizeObserver refits.
+      }
+      sendResize();
+    });
     if (import.meta.env.DEV) {
       window.__wdTerm = term;
     }
 
-    let disposed = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let pingTimer: ReturnType<typeof setInterval> | undefined;
     let attempt = 0;
     let revokedWriter = false;
+    let observeOnly = false;
+    let observerFallback = false;
     let reattached = false;
     let terminalFailed = false;
     let lastCols = term.cols;
@@ -465,7 +507,7 @@ export default function TerminalPane({
       }
     };
     const sendResize = (): void => {
-      if (term.cols === lastCols && term.rows === lastRows) {
+      if (!initialFitComplete || (term.cols === lastCols && term.rows === lastRows)) {
         return;
       }
       lastCols = term.cols;
@@ -479,7 +521,7 @@ export default function TerminalPane({
      * input; writer-revoked panes go quiet.
      */
     const sendInput = (data: string): void => {
-      if (revokedWriter || socket === null || socket.readyState !== WebSocket.OPEN) {
+      if (observeOnly || revokedWriter || socket === null || socket.readyState !== WebSocket.OPEN) {
         return;
       }
       socket.send(encoder.encode(data));
@@ -508,7 +550,7 @@ export default function TerminalPane({
       }, delay);
     };
 
-    const attach = async (): Promise<void> => {
+    const attach = async (takeover = false): Promise<void> => {
       if (disposed) {
         return;
       }
@@ -517,10 +559,16 @@ export default function TerminalPane({
         const ticket = await requestAttachTicket(projectId, terminal.id, {
           cols: term.cols > 0 ? term.cols : 80,
           rows: term.rows > 0 ? term.rows : 24,
-          mode: 'write',
+          mode: takeover ? 'write' : observeOnly ? 'observe' : 'write',
+          ...(takeover ? { takeover: true } : {}),
         });
         if (disposed) {
           return;
+        }
+        terminalFailed = false;
+        if (takeover && socket !== null) {
+          socket.close(1000);
+          socket = null;
         }
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${protocol}//${window.location.host}/terminal-stream`);
@@ -540,6 +588,11 @@ export default function TerminalPane({
               case 'ready': {
                 attempt = 0;
                 revokedWriter = !parsed.data.writer;
+                observeOnly = !parsed.data.writer;
+                setObserver(!parsed.data.writer);
+                setTakeoverPending(false);
+                takeoverPendingRef.current = false;
+                setErrorMessage(null);
                 setRevoked(revokedWriter);
                 if (reattached) {
                   // Server resync "redraw": start from a clean screen.
@@ -548,11 +601,7 @@ export default function TerminalPane({
                 reattached = true;
                 setStatus('attached');
                 attachReady.current = true;
-                try {
-                  fit.fit();
-                } catch {
-                  // container may still be unsized; ResizeObserver refits
-                }
+                fitTerminal();
                 sendResize();
                 if (isMobileViewport()) {
                   focusTerminalInput();
@@ -565,12 +614,28 @@ export default function TerminalPane({
               }
               case 'writer-revoked':
                 revokedWriter = true;
+                observeOnly = true;
+                setObserver(true);
                 setRevoked(true);
                 break;
               case 'error':
-                // Policy failures (writer conflict, invalid ticket, …) are
-                // terminal for this connection: surfaced below and never
-                // blind-retried, matching the ApiError handling in attach().
+                if (takeover) {
+                  setTakeoverPending(false);
+                  takeoverPendingRef.current = false;
+                }
+                if (parsed.data.code === 'WRITER_CONFLICT' && !observeOnly) {
+                  // Keep this pane read-only; never displace the existing writer.
+                  observeOnly = true;
+                  observerFallback = true;
+                  setObserver(true);
+                  setRevoked(true);
+                  setStatus('reconnecting');
+                  terminalFailed = true;
+                  ws.close(1000);
+                  void attach();
+                  break;
+                }
+                // Other policy failures are terminal for this connection.
                 terminalFailed = true;
                 setStatus(parsed.data.code === 'TERMINAL_STOPPED' ? 'stopped' : 'error');
                 setErrorMessage(parsed.data.message);
@@ -588,8 +653,15 @@ export default function TerminalPane({
           if (disposed) {
             return;
           }
+          if (socket !== ws) {
+            return;
+          }
           socket = null;
           stopPing();
+          if (observerFallback) {
+            observerFallback = false;
+            return;
+          }
           if (terminalFailed) {
             return; // the server already explained this close: no blind retry
           }
@@ -607,10 +679,30 @@ export default function TerminalPane({
           // no blind retry (401s already routed to /login via apiFetch).
           setStatus(error.code === 'TERMINAL_STOPPED' ? 'stopped' : 'error');
           setErrorMessage(error.message);
+          if (takeover) {
+            setTakeoverPending(false);
+            takeoverPendingRef.current = false;
+          }
+          return;
+        }
+        if (takeover) {
+          setTakeoverPending(false);
+          takeoverPendingRef.current = false;
+          setStatus('attached');
+          setErrorMessage('Could not take over this terminal. You remain an observer; try again.');
           return;
         }
         scheduleReconnect(); // network-level failure: retry with backoff
       }
+    };
+    takeoverRef.current = () => {
+      if (disposed || !observeOnly || takeoverPendingRef.current) {
+        return;
+      }
+      setErrorMessage(null);
+      setTakeoverPending(true);
+      takeoverPendingRef.current = true;
+      void attach(true);
     };
 
     const nudgeFocusedInputIntoView = (): void => {
@@ -649,6 +741,7 @@ export default function TerminalPane({
       if (disposed) {
         return;
       }
+      takeoverRef.current = () => {};
       const viewport = window.visualViewport ?? null;
       if (viewport !== null) {
         if (!viewportStyleApplied) {
@@ -657,11 +750,7 @@ export default function TerminalPane({
         }
         rootStyle.setProperty('--wd-viewport-height', `${Math.max(0, Math.round(viewport.height))}px`);
       }
-      try {
-        fit.fit();
-      } catch {
-        // Zero-sized until layout settles.
-      }
+      fitTerminal();
       sendResize();
       nudgeFocusedInputIntoView();
     };
@@ -690,11 +779,7 @@ export default function TerminalPane({
       const visible = rect.width > 0 && rect.height > 0;
       const becameVisible = visible && !wasVisible;
       wasVisible = visible;
-      try {
-        fit.fit();
-      } catch {
-        return;
-      }
+      fitTerminal();
       sendResize();
       // On mobile the pane is hidden until the list → terminal transition;
       // focus the terminal input as soon as it actually becomes visible.
@@ -786,7 +871,19 @@ export default function TerminalPane({
       ) : null}
       {revoked ? (
         <div className="wd-term-overlay wd-term-dim" role="status">
-          <div className="notice">Read-only — another writer took over</div>
+          <div className="notice">
+            {observer ? 'Read-only — another writer is attached' : 'Read-only — another writer took over'}
+            {observer ? (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => takeoverRef.current()}
+                disabled={takeoverPending}
+              >
+                {takeoverPending ? 'Taking over…' : 'Take over'}
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
       {errorMessage !== null && status !== 'stopped' ? (

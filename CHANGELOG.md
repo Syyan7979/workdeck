@@ -1,5 +1,23 @@
 # Release notes
 
+## v1.2.1
+
+- Bundled Noto Sans Mono regular and bold WOFF fonts for xterm, including the
+  Apache-2.0 license. Initial terminal sizing waits for both font weights.
+- Writer conflicts now fall back to read-only observer sessions, which retain
+  output and reconnect in observe mode. Observers can explicitly take over;
+  they remain read-only until the new write attachment is ready.
+- Notification activity events now use full-width, left-aligned, top-aligned
+  layout while preserving long-text wrapping and feed scrolling.
+
+### Verification
+
+- Bounded `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed.
+  The workspace suite reports **762 tests**: shared 85, database 16, web 373,
+  server 269, and scripts 19. The build retains the existing large-chunk
+  warning; jsdom printed its existing canvas and environment-performance
+  notices during tests.
+
 ## v1.2.0
 
 - Reloading a project deep link now serves the web app shell, while unknown API

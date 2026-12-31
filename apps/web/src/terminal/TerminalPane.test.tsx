@@ -253,6 +253,7 @@ let ticketCounter = 0;
 
 const originalVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
 const originalMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+const originalDocumentFonts = Object.getOwnPropertyDescriptor(document, 'fonts');
 
 interface FakeVisualViewport {
   height: number;
@@ -366,7 +367,7 @@ function dispatchTouch(
 }
 
 async function renderPane(
-  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process']; runtime?: TerminalModel['runtime']; focusRequest?: { terminalId: string; sequence: number } | null; terminalId?: string } = {},
+  extra: { onRestartTerminal?: () => void; hostConnected?: boolean; workdeckAccessEnabled?: boolean; reconnectEpoch?: number; process?: TerminalModel['process']; runtime?: TerminalModel['runtime']; focusRequest?: { terminalId: string; sequence: number } | null; terminalId?: string; inputHandle?: { current: TerminalInputHandle | null } } = {},
 ): Promise<void> {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -449,6 +450,11 @@ afterEach(async () => {
   } else {
     Object.defineProperty(window, 'matchMedia', originalMatchMedia);
   }
+  if (originalDocumentFonts === undefined) {
+    delete (document as unknown as Record<string, unknown>)['fonts'];
+  } else {
+    Object.defineProperty(document, 'fonts', originalDocumentFonts);
+  }
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -467,6 +473,11 @@ it('requests a write-mode ticket, sends the attach control frame and pipes bytes
 
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   expect(ws.url.endsWith('/terminal-stream')).toBe(true);
+  expect(currentTerm().options).toMatchObject({
+    fontFamily: 'Workdeck Noto Sans Mono',
+    fontWeight: 400,
+    fontWeightBold: 700,
+  });
 
   await driveReady(ws);
   expect(paneStatus()).toBe('attached');
@@ -491,6 +502,64 @@ it('requests a write-mode ticket, sends the attach control frame and pipes bytes
     await vi.advanceTimersByTimeAsync(30_000);
   });
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'ping' });
+});
+
+it('waits for both bundled font weights before the first fit and resize', async () => {
+  let resolveFonts: (() => void) | undefined;
+  const fontsLoaded = new Promise<void>((resolve) => {
+    resolveFonts = resolve;
+  });
+  Object.defineProperty(document, 'fonts', {
+    configurable: true,
+    value: { load: vi.fn(() => fontsLoaded) },
+  });
+
+  await renderPane();
+  const term = currentTerm();
+  const fitAddon = term.addons[0];
+  if (fitAddon === undefined) {
+    throw new Error('FitAddon was not loaded');
+  }
+  expect(document.fonts.load).toHaveBeenCalledTimes(2);
+  expect(fitAddon.fitCalls).toBe(0);
+
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
+
+  await act(async () => {
+    resolveFonts?.();
+    await fontsLoaded;
+    await Promise.resolve();
+  });
+  expect(fitAddon.fitCalls).toBe(1);
+});
+
+it('does not run a delayed initial fit after the pane unmounts', async () => {
+  let resolveFonts: (() => void) | undefined;
+  const fontsLoaded = new Promise<void>((resolve) => {
+    resolveFonts = resolve;
+  });
+  Object.defineProperty(document, 'fonts', {
+    configurable: true,
+    value: { load: vi.fn(() => fontsLoaded) },
+  });
+
+  await renderPane();
+  const fitAddon = currentTerm().addons[0];
+  if (fitAddon === undefined) {
+    throw new Error('FitAddon was not loaded');
+  }
+  await act(async () => {
+    root?.unmount();
+  });
+  root = null;
+  await act(async () => {
+    resolveFonts?.();
+    await fontsLoaded;
+    await Promise.resolve();
+  });
+  expect(fitAddon.fitCalls).toBe(0);
 });
 
 it('sends a resize control frame when the FitAddon changes the grid', async () => {
@@ -534,7 +603,7 @@ it('stops sending input and dims the pane after writer-revoked', async () => {
     ws.message(JSON.stringify({ type: 'writer-revoked' }));
   });
 
-  expect(container.textContent).toContain('Read-only — another writer took over');
+  expect(container.textContent).toContain('Read-only — another writer is attached');
   expect(container.querySelector('.wd-term-dim')).not.toBeNull();
 
   await act(async () => {
@@ -590,32 +659,139 @@ it('surfaces server error control frames as a visible error', async () => {
   expect(container.textContent).toContain('Transport gone.');
 });
 
-it('does not blind-retry after a server error frame (policy failures are terminal)', async () => {
+it('falls back to read-only observer after writer conflict and blocks all input while retaining output', async () => {
+  const handle: { current: TerminalInputHandle | null } = { current: null };
+  await renderPane({ inputHandle: handle });
+  const writerSocket = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(writerSocket);
+
+  await act(async () => {
+    writerSocket.message(JSON.stringify({ type: 'error', code: 'WRITER_CONFLICT', message: 'another writer is attached' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(String((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body))).toEqual({
+    cols: 80,
+    rows: 24,
+    mode: 'observe',
+  });
+  const observerSocket = FakeWebSocketClass.instances[1] as FakeWebSocket;
+  await driveReady(observerSocket, false);
+  expect(container.textContent).toContain('Read-only — another writer is attached');
+
+  const term = currentTerm();
+  await act(async () => {
+    term.emitData('typing');
+    term.paste('paste');
+    handle.current?.send('helper');
+    observerSocket.message(new TextEncoder().encode('remote output'));
+  });
+  expect(observerSocket.binaryFrames).toHaveLength(0);
+  expect(term.written.at(-1)).toBeInstanceOf(Uint8Array);
+  expect(Array.from(term.written.at(-1) as Uint8Array)).toEqual(Array.from(new TextEncoder().encode('remote output')));
+
+  await act(async () => {
+    observerSocket.abnormalClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(JSON.parse(String((fetchMock.mock.calls[2] as unknown as [string, RequestInit])[1].body))).toMatchObject({
+    mode: 'observe',
+  });
+});
+
+it('lets an observer explicitly take over with a fresh ticket and upgrades only after ready', async () => {
+  await renderPane();
+  const writerSocket = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(writerSocket);
+  await act(async () => {
+    writerSocket.message(JSON.stringify({ type: 'error', code: 'WRITER_CONFLICT', message: 'another writer is attached' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  const observerSocket = FakeWebSocketClass.instances[1] as FakeWebSocket;
+  await driveReady(observerSocket, false);
+
+  const takeOver = container.querySelector<HTMLButtonElement>('button');
+  expect(takeOver?.textContent).toBe('Take over');
+  expect(takeOver?.getAttribute('aria-label')).toBeNull(); // visible button text is its accessible name
+
+  await act(async () => {
+    takeOver?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(JSON.parse(String((fetchMock.mock.calls[2] as unknown as [string, RequestInit])[1].body))).toMatchObject({
+    cols: 80,
+    rows: 24,
+    mode: 'write',
+    takeover: true,
+  });
+  expect(observerSocket.binaryFrames).toHaveLength(0);
+  const takeoverSocket = FakeWebSocketClass.instances[2] as FakeWebSocket;
+  await driveReady(takeoverSocket, true);
+  const term = currentTerm();
+  await act(async () => {
+    term.emitData('writer input');
+  });
+  expect(takeoverSocket.binaryFrames).toHaveLength(1);
+  expect(container.querySelector('button')).toBeNull();
+});
+
+it('remains an observer and reports a failed takeover request', async () => {
+  await renderPane();
+  const writerSocket = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(writerSocket);
+  await act(async () => {
+    writerSocket.message(JSON.stringify({ type: 'error', code: 'WRITER_CONFLICT', message: 'another writer is attached' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await driveReady(FakeWebSocketClass.instances[1] as FakeWebSocket, false);
+  fetchMock.mockImplementationOnce(async () =>
+    new Response(JSON.stringify({
+      error: { code: 'TAKEOVER_DENIED', message: 'Takeover denied.', retryable: false, requestId: 'request-1' },
+    }), {
+      status: 409,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
+
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('button')?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(paneStatus()).toBe('error');
+  expect(container.textContent).toContain('Read-only — another writer is attached');
+  expect(container.textContent).toContain('Takeover denied.');
+  expect(container.querySelector('button')?.textContent).toBe('Take over');
+  const term = currentTerm();
+  await act(async () => {
+    term.emitData('still read only');
+  });
+  expect((FakeWebSocketClass.instances[1] as FakeWebSocket).binaryFrames).toHaveLength(0);
+});
+
+it('surfaces a failed observer attach instead of silently retrying', async () => {
   await renderPane();
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
-
-  // A policy rejection (e.g. a live writer conflict) arrives as an error
-  // control frame; the server then closes with an abnormal code. Blindly
-  // reconnecting would death-loop ticket requests against the same
-  // rejection (observed in the e2e: reconnect spam until the REST rate
-  // limit 429'd the whole pane).
   await act(async () => {
     ws.message(JSON.stringify({ type: 'error', code: 'WRITER_CONFLICT', message: 'another writer is attached' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  const observer = FakeWebSocketClass.instances[1] as FakeWebSocket;
+  await driveReady(observer);
+  await act(async () => {
+    observer.message(JSON.stringify({ type: 'error', code: 'TRANSPORT_UNAVAILABLE', message: 'Observer unavailable.' }));
   });
   expect(paneStatus()).toBe('error');
-
-  await act(async () => {
-    ws.abnormalClose();
-  });
-  expect(paneStatus()).toBe('error'); // NOT 'reconnecting'
-
-  // Well past every reconnect backoff: no fresh ticket, no new socket.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(30_000);
-  });
-  expect(fetchMock).toHaveBeenCalledTimes(1);
-  expect(FakeWebSocketClass.instances.length).toBe(1);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain('Observer unavailable.');
 });
 
 it('shows stopped state without requesting an attach ticket', async () => {

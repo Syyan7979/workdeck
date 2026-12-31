@@ -5,6 +5,22 @@
  * existing component classes (.terminal-pane, .notice, .error, …).
  */
 
+@font-face {
+  font-family: 'Workdeck Noto Sans Mono';
+  src: url('/fonts/NotoSansMono-Regular.woff') format('woff');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Workdeck Noto Sans Mono';
+  src: url('/fonts/NotoSansMono-Bold.woff') format('woff');
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
 /* Keep only the reconnect dialog's secondary and primary actions split. */
 .host-reconnect-dialog-actions {
   display: flex;
@@ -42,6 +58,9 @@
 
 /* Activity details can contain artifact paths or filenames with no breakpoints. */
 .activity-event {
+  width: 100%;
+  align-items: flex-start;
+  text-align: left;
   min-width: 0;
   max-width: 100%;
   white-space: normal;

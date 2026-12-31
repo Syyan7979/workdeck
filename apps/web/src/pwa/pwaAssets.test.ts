@@ -152,6 +152,13 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
     expect(appCss).toMatch(/\.wd-term-host \.xterm\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s);
   });
 
+  it('bundles regular and bold Noto Sans Mono faces for the terminal', () => {
+    expect(appCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*'Workdeck Noto Sans Mono'[^}]*NotoSansMono-Regular\.woff[^}]*font-weight:\s*400/s);
+    expect(appCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*'Workdeck Noto Sans Mono'[^}]*NotoSansMono-Bold\.woff[^}]*font-weight:\s*700/s);
+    expect(existsSync(path.join(publicDir, 'fonts/NotoSansMono-Regular.woff'))).toBe(true);
+    expect(existsSync(path.join(publicDir, 'fonts/NotoSansMono-Bold.woff'))).toBe(true);
+  });
+
   it('leaves the sanctioned original.css copy free of G5 overrides', () => {
     expect(originalCss).not.toContain('--wd-viewport-height');
     expect(originalCss).not.toContain('overscroll-behavior');

@@ -3,6 +3,8 @@
  * mark read while ordinary runtime activity keeps its existing unavailable
  * behavior. Query hooks are local test doubles.
  */
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -206,6 +208,13 @@ describe('notification popover', () => {
     expect(event?.getAttribute('aria-label')).toContain(detail);
     expect(event?.querySelector('h3')?.classList.contains('activity-event-text')).toBe(true);
     expect(event?.querySelector('p')?.classList.contains('activity-event-text')).toBe(true);
+    const appCss = readFileSync(path.resolve(process.cwd(), 'src/styles/app.css'), 'utf8');
+    const eventStyles = appCss.match(/\.activity-event\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(eventStyles).toMatch(/width:\s*100%/);
+    expect(eventStyles).toMatch(/align-items:\s*flex-start/);
+    expect(eventStyles).toMatch(/text-align:\s*left/);
+    expect(appCss).toMatch(/\.activity-event-text\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+    expect(appCss).toMatch(/\.activity-popover\s+\.activity-feed\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s);
   });
 
   it('marks artifact activity read and delivers the event without treating it as a shell target', () => {

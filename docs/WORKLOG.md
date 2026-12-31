@@ -1490,6 +1490,28 @@ tracked manager startup logic. No global tmux settings changed.
 - `pnpm --filter @workdeck/server typecheck` — failed with Fastify typing errors in `apps/server/src/plugins/auth.ts` and `apps/server/src/terminal/stream.ts`, already observed in the earlier E2E/typecheck failure and not addressed by this change.
 - Changes remain uncommitted.
 
+## 2027-01-01 — v1.2.1 release verification
+
+Release additions: bundled Noto Sans Mono fonts loaded before fit, observer
+fallback/takeover, and notification event alignment.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**762 tests**: shared 85, database 16, web 373, server 269, scripts 19); jsdom canvas and environment-performance notices were printed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
+## 2027-01-01 — notification activity-event alignment
+
+Notification `.activity-event` is now full-width, left-aligned, and top-aligned,
+restoring the approved v1.2 visual hierarchy while retaining artifact wrapping
+and the scrollable feed.
+
+- `~/.config/opencode/scripts/opencode-bounded pnpm exec vitest run src/views/workspace/ActivityDrawer.test.tsx` — failed with Exec format error; equivalent `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs exec vitest run src/views/workspace/ActivityDrawer.test.tsx` — passed (**9 tests**).
+- `~/.config/opencode/scripts/opencode-bounded pnpm run typecheck` — failed with Exec format error; equivalent `~/.config/opencode/scripts/opencode-bounded node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs run typecheck` — passed.
+- Changes remain uncommitted.
+
 ## 2026-12-30 — mobile terminal touch scrolling
 
 Added native touch scrolling for mobile terminal scrollback, assuming scrolling
@@ -1675,6 +1697,32 @@ Release notes cover mobile terminal Paste. Fixed the stale
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
 
+## 2027-01-01 — observe-mode recovery after writer conflict
+
+On `WRITER_CONFLICT`, the client automatically requests a fresh observe-mode
+ticket. The second client remains read-only across reconnects, blocks terminal
+and helper input, continues displaying output, and never takes over the
+existing writer.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx` — passed (**35 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**shared 85, database 16, web 371, server 269, scripts 19**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- Changes remain uncommitted.
+
+## 2026-12-31 — bundled terminal font loading
+
+xterm now uses bundled Noto Sans Mono regular and bold WOFF faces, with the
+Apache-2.0 license included. The terminal awaits `document.fonts.load()` before
+its first FitAddon sizing. No browser or device validation was performed.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/pwa/pwaAssets.test.ts` — passed (**2 files / 43 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — initially failed in unrelated server SSH tests (timeouts, unexpected 202 vs 503, and scripts interrupted); standalone rerun of the same command passed: shared **85**, database **16**, web **370**, server **269**, scripts **19** (**759 total**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- Changes remain uncommitted.
+
 ## 2026-12-31 — follow-up: mobile terminal paging and paste paths
 
 Mobile swipe paging now follows xterm 6 active-buffer mode: the alternate
@@ -1755,3 +1803,16 @@ tablet/browser behavior remains unverified.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**756 tests**); jsdom canvas notices and the Vitest environment-performance note were printed.
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
+## 2027-01-01 — terminal writer takeover
+
+Observers have an accessible **Take over** control. It requests a fresh write
+ticket with `takeover: true`; input remains blocked until `ready`. On success,
+the prior writer is demoted via `writer-revoked`. On failure, the observer
+stays read-only and sees an error.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx` — passed (**37 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — initially failed on a server integration timeout during concurrent checks; passed on rerun.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- Changes remain uncommitted.

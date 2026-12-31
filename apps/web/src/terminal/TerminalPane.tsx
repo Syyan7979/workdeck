@@ -311,14 +311,22 @@ export default function TerminalPane({
       }
       selectionGesture = false;
     };
-    const isMobileOpenCode = (): boolean =>
-      terminal.runtime === 'opencode' && isMobileViewport();
+    const isMobileAlternateBuffer = (): boolean =>
+      isMobileViewport() && term.buffer.active.type === 'alternate';
+    const syncBufferAttribute = (): void => {
+      host.closest<HTMLElement>('.wd-term-pane')?.setAttribute(
+        'data-wd-buffer',
+        term.buffer.active.type,
+      );
+    };
+    syncBufferAttribute();
+    const bufferSubscription = term.buffer.onBufferChange(syncBufferAttribute);
     const onTouchStart = (event: TouchEvent): void => {
       onSelectionStart();
       touchStart = null;
       touchDeltaY = 0;
       touchScrollActive = false;
-      if (!isMobileOpenCode() || event.touches.length !== 1) {
+      if (!isMobileAlternateBuffer() || event.touches.length !== 1) {
         return;
       }
       const touch = event.touches[0];
@@ -327,7 +335,7 @@ export default function TerminalPane({
       }
     };
     const onTouchMove = (event: TouchEvent): void => {
-      if (!isMobileOpenCode() || touchStart === null || event.touches.length !== 1) {
+      if (!isMobileAlternateBuffer() || touchStart === null || event.touches.length !== 1) {
         return;
       }
       const touch = event.touches[0];
@@ -349,7 +357,7 @@ export default function TerminalPane({
       event.preventDefault();
     };
     const onTouchEnd = (event: TouchEvent): void => {
-      if (touchScrollActive && touchStart !== null) {
+      if (touchScrollActive && touchStart !== null && isMobileAlternateBuffer()) {
         const touch = event.changedTouches[0];
         const deltaY = touch === undefined ? touchDeltaY : touch.clientY - touchStart.y;
         if (Math.abs(deltaY) >= MOBILE_TUI_SWIPE_THRESHOLD_PX) {
@@ -726,6 +734,7 @@ export default function TerminalPane({
         }
       }
       observer.disconnect();
+      bufferSubscription.dispose();
       osc52Subscription.dispose();
       dataSubscription.dispose();
       try {
@@ -750,6 +759,7 @@ export default function TerminalPane({
       data-wd-status={status}
       data-wd-terminal-id={terminal.id}
       data-wd-runtime={terminal.runtime ?? 'shell'}
+      data-wd-buffer="normal"
     >
       <div ref={hostRef} className="wd-term-host" />
       {status === 'connecting' || status === 'reconnecting' ? (

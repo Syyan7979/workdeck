@@ -90,6 +90,7 @@ interface SectionExtraProps {
   reconnectEpoch?: number;
   onRestartTerminal?: () => void;
   hostConnected?: boolean;
+  runtime?: TerminalModel['runtime'];
 }
 
 function renderSection(extra: SectionExtraProps = {}): void {
@@ -103,7 +104,7 @@ function renderSection(extra: SectionExtraProps = {}): void {
     root?.render(
       <TerminalPaneSection
         projectId="p1"
-        terminal={terminalFixture}
+        terminal={{ ...terminalFixture, runtime: extra.runtime ?? terminalFixture.runtime }}
         onExitMobileFocus={onExitMobileFocus}
         onMenu={onMenu}
         onFontMenu={onFontMenu}
@@ -182,22 +183,25 @@ describe('mobile helper keys', () => {
     expect(helper('↑').getAttribute('type')).toBe('button');
   });
 
-  it('reads real clipboard text through the terminal input path and refocuses xterm', async () => {
-    const text = 'clipboard text\r\nwith unicode ✓';
-    const readText = vi.fn(async () => text);
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
-    renderSection();
-    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
-    act(() => helper('Paste').dispatchEvent(down));
-    expect(down.defaultPrevented).toBe(true);
-    await act(async () => {
-      helper('Paste').click();
-      await Promise.resolve();
-    });
-    expect(readText).toHaveBeenCalledOnce();
-    expect(pane.send).toHaveBeenCalledWith(text);
-    expect(pane.focus).toHaveBeenCalled();
-  });
+  it.each(['shell', 'claude', 'opencode'] as const)(
+    'reads real clipboard text through the shared terminal input path for %s and refocuses xterm',
+    async (runtime) => {
+      const text = 'clipboard text\r\nwith unicode ✓';
+      const readText = vi.fn(async () => text);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+      renderSection({ runtime });
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      act(() => helper('Paste').dispatchEvent(down));
+      expect(down.defaultPrevented).toBe(true);
+      await act(async () => {
+        helper('Paste').click();
+        await Promise.resolve();
+      });
+      expect(readText).toHaveBeenCalledOnce();
+      expect(pane.send).toHaveBeenCalledWith(text);
+      expect(pane.focus).toHaveBeenCalled();
+    },
+  );
 
   it('reports unsupported or denied clipboard access without sending terminal input', async () => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });

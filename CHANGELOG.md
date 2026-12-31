@@ -1,5 +1,19 @@
 # Release notes
 
+## v1.1.4
+
+- Mobile terminal swipe paging now follows xterm's active buffer: alternate
+  buffers use bounded PageUp/PageDown input for every runtime, while normal
+  buffers retain native scrollback.
+- The mobile Paste helper works through the shared terminal input path across
+  shell, Claude, and OpenCode runtimes.
+
+### Verification
+
+- `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed. The
+  workspace suite reports 750 passing tests. The build retains the existing
+  large-chunk warning.
+
 ## v1.1.3
 
 - Mobile terminal long-press now keeps the native context menu available for

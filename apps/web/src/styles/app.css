@@ -626,12 +626,12 @@
     max-width: 100%;
     overflow: hidden;
   }
-  .workspace.mobile-terminal .wd-term-host .xterm-viewport {
+  .workspace.mobile-terminal .wd-term-pane[data-wd-buffer="normal"] .wd-term-host .xterm-viewport {
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
-  .workspace.mobile-terminal .wd-term-pane[data-wd-runtime="opencode"] .wd-term-host .xterm-viewport {
+  .workspace.mobile-terminal .wd-term-pane[data-wd-buffer="alternate"] .wd-term-host .xterm-viewport {
     touch-action: none;
   }
   .kbd-bar {

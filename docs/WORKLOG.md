@@ -1674,3 +1674,28 @@ Release notes cover mobile terminal Paste. Fixed the stale
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web test -- src/views/workspace/WorkspacePage.test.tsx src/views/workspace/TerminalPaneSection.test.tsx src/terminal/TerminalPane.test.tsx` — passed (**25 files / 361 tests**).
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
+## 2026-12-31 — follow-up: mobile terminal paging and paste paths
+
+Mobile swipe paging now follows xterm 6 active-buffer mode: the alternate
+buffer uses bounded PageUp/PageDown for any runtime, while the normal buffer
+retains native scrollback. Paste helper and native mobile paste paths are
+covered across shell, Claude, and OpenCode.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/pwa/pwaAssets.test.ts src/views/workspace/TerminalPaneSection.test.tsx` — passed (**3 files, 50 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — full workspace passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- Changes are uncommitted.
+
+## 2026-12-31 — v1.1.4 release verification
+
+Updated `README.md` and `CHANGELOG.md` for mobile alternate-buffer paging
+across runtimes and cross-runtime paste.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**750 tests**); jsdom canvas notices and the Vitest environment-performance note were printed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.

@@ -36,11 +36,22 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     };
     options: Record<string, unknown>;
     addons: FakeFitAddon[] = [];
+    bufferType: 'normal' | 'alternate' = 'normal';
+    bufferHandlers = new Set<() => void>();
+    buffer = {
+      active: { type: 'normal' as 'normal' | 'alternate' },
+      onBufferChange: this.onBufferChange.bind(this),
+    };
     private readonly dataHandlers = new Set<(data: string) => void>();
 
     constructor(options: Record<string, unknown>) {
       this.options = options;
       FakeTerminalClass.instances.push(this);
+    }
+
+    onBufferChange(handler: () => void) {
+      this.bufferHandlers.add(handler);
+      return { dispose: () => this.bufferHandlers.delete(handler) };
     }
 
     onData(handler: (data: string) => void) {
@@ -108,6 +119,12 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
       for (const handler of this.dataHandlers) {
         handler(data);
       }
+    }
+
+    setBufferType(type: 'normal' | 'alternate') {
+      this.bufferType = type;
+      this.buffer.active.type = type;
+      for (const handler of this.bufferHandlers) handler();
     }
 
   }
@@ -782,33 +799,48 @@ it('does not auto-focus or intercept desktop ready', async () => {
   expect(currentTerm().focused).toBe(0);
 });
 
-it('maps vertical mobile OpenCode swipes to transcript page input', async () => {
-  setMobileMatchMedia(true);
-  await renderPane({ runtime: 'opencode' });
-  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
-  await driveReady(ws);
-  const host = container.querySelector('.wd-term-host');
-  if (host === null) {
-    throw new Error('terminal host was not mounted');
+it('maps vertical mobile alternate-buffer swipes for every runtime to bounded page input', async () => {
+  for (const runtime of ['shell', 'claude', 'opencode'] as const) {
+    setMobileMatchMedia(true);
+    await renderPane({ runtime });
+    const ws = FakeWebSocketClass.instances.at(-1) as FakeWebSocket;
+    await driveReady(ws);
+    const term = currentTerm();
+    term.setBufferType('alternate');
+    const host = container.querySelector('.wd-term-host');
+    if (host === null) {
+      throw new Error('terminal host was not mounted');
+    }
+
+    await act(async () => {
+      dispatchTouch(host, 'touchstart', 120, 280);
+      const move = dispatchTouch(host, 'touchmove', 120, 160);
+      expect(move.defaultPrevented).toBe(true);
+      dispatchTouch(document, 'touchend', 120, 160);
+    });
+    expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[6~'));
+
+    await act(async () => {
+      dispatchTouch(host, 'touchstart', 120, 160);
+      dispatchTouch(host, 'touchmove', 120, 280);
+      dispatchTouch(document, 'touchend', 120, 280);
+    });
+    expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[5~'));
+    expect(container.querySelector('.wd-term-pane')?.getAttribute('data-wd-buffer')).toBe('alternate');
+    await act(async () => {
+      dispatchTouch(host, 'touchstart', 120, 800);
+      dispatchTouch(host, 'touchmove', 120, 0);
+      dispatchTouch(document, 'touchend', 120, 0);
+    });
+    expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[6~'.repeat(4)));
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
   }
-
-  await act(async () => {
-    dispatchTouch(host, 'touchstart', 120, 280);
-    const move = dispatchTouch(host, 'touchmove', 120, 160);
-    expect(move.defaultPrevented).toBe(true);
-    dispatchTouch(document, 'touchend', 120, 160);
-  });
-  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[6~'));
-
-  await act(async () => {
-    dispatchTouch(host, 'touchstart', 120, 160);
-    dispatchTouch(host, 'touchmove', 120, 280);
-    dispatchTouch(document, 'touchend', 120, 280);
-  });
-  expect(ws.binaryFrames.at(-1)).toEqual(new TextEncoder().encode('\x1b[5~'));
 });
 
-it('does not map shell or desktop touch gestures to OpenCode page input', async () => {
+it('preserves native normal-buffer scrolling and desktop touch behavior', async () => {
   setMobileMatchMedia(true);
   await renderPane({ runtime: 'shell' });
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
@@ -819,10 +851,12 @@ it('does not map shell or desktop touch gestures to OpenCode page input', async 
   }
   await act(async () => {
     dispatchTouch(host, 'touchstart', 120, 280);
-    dispatchTouch(host, 'touchmove', 120, 160);
+    const move = dispatchTouch(host, 'touchmove', 120, 160);
+    expect(move.defaultPrevented).toBe(false);
     dispatchTouch(document, 'touchend', 120, 160);
   });
   expect(ws.binaryFrames).toHaveLength(0);
+  expect(container.querySelector('.wd-term-pane')?.getAttribute('data-wd-buffer')).toBe('normal');
 
   await act(async () => {
     root?.unmount();
@@ -1078,6 +1112,14 @@ it('allows the native mobile context menu for long-press paste', async () => {
   const contextMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
   host.dispatchEvent(contextMenu);
   expect(contextMenu.defaultPrevented).toBe(false);
+  const term = currentTerm();
+  const nativePaste = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(nativePaste, 'clipboardData', {
+    value: { getData: (type: string) => (type === 'text/plain' ? 'mobile pasted text' : '') },
+  });
+  term.textarea?.dispatchEvent(nativePaste);
+  expect(nativePaste.defaultPrevented).toBe(false);
+  expect(term.pasted).toEqual(['mobile pasted text']);
 });
 
 it('focuses desktop xterm after ready only for an explicit selection request', async () => {

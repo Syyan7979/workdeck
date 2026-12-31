@@ -1,5 +1,24 @@
 # Release notes
 
+## v1.2.0
+
+- Reloading a project deep link now serves the web app shell, while unknown API
+  routes and missing assets remain 404s.
+- Mobile layout detection now includes coarse-pointer devices up to 1200 CSS px,
+  covering tablet landscape without changing wider desktop layouts.
+- Mobile alternate-buffer swipe paging and the shared Paste input path continue
+  to work across runtimes. Clipboard reads now prevent duplicate taps, expose a
+  pending state, and report access errors clearly.
+- Terminal host and xterm widths are constrained to the available pane.
+
+### Verification
+
+- `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed. The
+  workspace suite reports 756 passing tests. The build retains the existing
+  large-chunk warning.
+- Automated tests cover the responsive viewport and terminal behaviors; physical
+  tablet/browser behavior has not been verified.
+
 ## v1.1.4
 
 - Mobile terminal swipe paging now follows xterm's active buffer: alternate

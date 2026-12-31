@@ -110,8 +110,10 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
   const appCss = readFileSync(path.join(webDir, 'src/styles/app.css'), 'utf8');
   const originalCss = readFileSync(path.join(webDir, 'src/styles/original.css'), 'utf8');
 
-  it('scopes viewport-height, safe-area and overflow hardening to the ≤680px breakpoint only', () => {
-    const mediaStart = appCss.indexOf('@media (max-width: 680px)');
+  it('scopes mobile layout to narrow or coarse-pointer viewports up to 1200px', () => {
+    const mediaStart = appCss.indexOf(
+      '@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px)',
+    );
     expect(mediaStart).toBeGreaterThanOrEqual(0);
     const mobileBlock = appCss.slice(mediaStart);
     expect(mobileBlock).toContain('height: var(--wd-viewport-height, 100dvh)');
@@ -126,7 +128,9 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
   });
 
   it('enables native vertical touch scrolling only on the focused terminal viewport', () => {
-    const mediaStart = appCss.indexOf('@media (max-width: 680px)');
+    const mediaStart = appCss.indexOf(
+      '@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px)',
+    );
     const mobileBlock = appCss.slice(mediaStart);
     const terminalViewportRule = mobileBlock.match(
       /\.workspace\.mobile-terminal \.wd-term-pane\[data-wd-buffer="normal"\] \.wd-term-host \.xterm-viewport\s*\{([^}]*)\}/,
@@ -141,6 +145,11 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
       /\.workspace\.mobile-terminal \.wd-term-pane\[data-wd-buffer="alternate"\] \.wd-term-host \.xterm-viewport\s*\{([^}]*)\}/,
     );
     expect(alternateViewportRule?.[1]).toContain('touch-action: none');
+  });
+
+  it('constrains the terminal host and xterm to the available pane width', () => {
+    expect(appCss).toMatch(/\.wd-term-host\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s);
+    expect(appCss).toMatch(/\.wd-term-host \.xterm\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s);
   });
 
   it('leaves the sanctioned original.css copy free of G5 overrides', () => {

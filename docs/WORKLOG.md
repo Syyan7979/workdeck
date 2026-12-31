@@ -1699,3 +1699,59 @@ across runtimes and cross-runtime paste.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**750 tests**); jsdom canvas notices and the Vitest environment-performance note were printed.
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
+## 2026-12-31 — project deep-link reload fallback
+
+The screenshot issue came from frontend `/projects/:id` deep links reaching
+Fastify on reload, which had no history fallback. Added a GET-only SPA fallback
+when the built web dist is available; it excludes API routes, WebSocket
+upgrades, and missing assets.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server exec vitest run src/app.test.ts` — passed (**3 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server test` — timed out in unrelated SSH tests.
+- Changes remain uncommitted.
+
+## 2026-12-31 — mobile viewport, paste, and terminal sizing
+
+The mobile predicate is now ≤680px or coarse pointer with height ≤600px across
+workspace, terminal gestures, and CSS. Paste reads stay directly inside the tap
+gesture with pending/duplicate protection and accessible errors. The terminal
+host/xterm is constrained to pane width; `original.css` is unchanged. Real
+device/browser behavior was not tested; verification was automated Vitest/jsdom
+only.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/views/workspace/WorkspacePage.test.tsx src/views/workspace/TerminalPaneSection.test.tsx src/pwa/pwaAssets.test.ts` — passed (**4 files, 141 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (including **366 web tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `git diff --check && git diff --stat -- apps/web/src/mobileViewport.ts apps/web/src/terminal/TerminalPane.tsx apps/web/src/terminal/TerminalPane.test.tsx apps/web/src/views/workspace/WorkspacePage.tsx apps/web/src/views/workspace/WorkspacePage.test.tsx apps/web/src/views/workspace/TerminalPaneSection.tsx apps/web/src/views/workspace/TerminalPaneSection.test.tsx apps/web/src/styles/app.css apps/web/src/pwa/pwaAssets.test.ts && git diff -- apps/web/src/mobileViewport.ts apps/web/src/terminal/TerminalPane.tsx apps/web/src/views/workspace/TerminalPaneSection.tsx apps/web/src/styles/app.css` — passed.
+- All changes remain uncommitted.
+
+## 2026-12-31 — mobile coarse-pointer breakpoint clarification
+
+Coarse-pointer devices up to **1200 CSS px** wide count as mobile, covering
+11-inch iPad landscape at about 1180–1194px; the 1366px coarse-pointer
+13-inch example remains desktop. Widths **≤680px** remain mobile regardless.
+`original.css` is unchanged. Tests simulate viewport and pointer media queries;
+no real iPad was tested.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx src/views/workspace/WorkspacePage.test.tsx src/pwa/pwaAssets.test.ts` — passed (**3 files / 129 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — first hit a concurrent server integration test timeout and scripts tests were interrupted; later standalone run passed.
+- Same bounded pnpm invocation with `typecheck` — initially failed during the concurrent run on test-only TypeScript narrowing; passed after the fix.
+- Same bounded pnpm invocation with `lint` — passed on rerun.
+- Changes remain uncommitted.
+
+## 2026-12-31 — v1.2.0 release verification
+
+Bundled the project deep-link fallback and landscape/iPad mobile viewport,
+terminal scrolling, paste, and width fixes; updated the release docs. Physical
+tablet/browser behavior remains unverified.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**756 tests**); jsdom canvas notices and the Vitest environment-performance note were printed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.

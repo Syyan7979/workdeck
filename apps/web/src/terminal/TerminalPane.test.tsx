@@ -316,7 +316,7 @@ function setMobileMatchMedia(mobile: boolean): void {
     configurable: true,
     writable: true,
     value: vi.fn((query: string) => ({
-      matches: mobile && query === '(max-width: 680px)',
+      matches: mobile && query === '(max-width: 680px), (pointer: coarse) and (max-width: 1200px)',
       media: query,
       onchange: null,
       addListener: vi.fn(),

@@ -80,6 +80,8 @@ export interface CreateAppOptions {
    * loopback logins working (browsers drop Secure cookies over http).
    */
   cookieSecure?: boolean;
+  /** Built web app directory; defaults to apps/web/dist. */
+  webDist?: string;
 }
 
 const FALSY_TRUST_PROXY = new Set(['', 'false', '0']);
@@ -209,9 +211,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   // Same-origin static serving of the built web app. Only registered when the
   // build output exists; in G0 the Vite dev server (port 5173 proxy) is the
   // primary development path.
-  const webDist = path.resolve(import.meta.dirname, '../../web/dist');
+  const webDist = path.resolve(options.webDist ?? path.resolve(import.meta.dirname, '../../web/dist'));
   if (fs.existsSync(webDist)) {
     await app.register(fastifyStatic, { root: webDist });
+    app.setNotFoundHandler((request, reply) => {
+      const pathname = new URL(request.url, 'http://localhost').pathname;
+      if (
+        request.method === 'GET' &&
+        !request.raw.headers.upgrade &&
+        !pathname.startsWith('/api') &&
+        !pathname.startsWith('/assets/') &&
+        !path.extname(pathname)
+      ) {
+        return reply.type('text/html').send(fs.createReadStream(path.join(webDist, 'index.html')));
+      }
+      return reply.code(404).send({ message: 'Not Found' });
+    });
   }
 
   return app;

@@ -55,7 +55,7 @@ const api = vi.hoisted(() => {
     } as unknown,
     error: null as unknown,
   };
-  const env = { mobile: false };
+  const env = { mobile: false, width: 1440, pointer: 'fine' };
   const state: {
     project: unknown;
     terminals: unknown[];
@@ -528,6 +528,8 @@ beforeEach(() => {
   };
   api.state.paneMounts = 0;
   api.env.mobile = false;
+  api.env.width = 1440;
+  api.env.pointer = 'fine';
   api.state.project = makeProject();
   api.state.terminals = [
     makeTerminal(),
@@ -560,7 +562,11 @@ beforeEach(() => {
   api.state.terminalActionFailures = [];
 
   window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-    matches: api.env.mobile && query === '(max-width: 680px)',
+    matches:
+      query === '(max-width: 680px), (pointer: coarse) and (max-width: 1200px)' &&
+      (api.env.mobile ||
+        api.env.width <= 680 ||
+        (api.env.pointer === 'coarse' && api.env.width <= 1200)),
     media: query,
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
@@ -1893,6 +1899,28 @@ describe('SSH host reconnect', () => {
 });
 
 describe('mobile flow', () => {
+  it('treats an 11-inch iPad landscape viewport as mobile but a wider 13-inch iPad as desktop', () => {
+    api.env.width = 1194;
+    api.env.pointer = 'coarse';
+    renderWorkspace();
+    const mobileQuery = '(max-width: 680px), (pointer: coarse) and (max-width: 1200px)';
+    expect(window.matchMedia).toHaveBeenCalledWith(mobileQuery);
+    expect(window.matchMedia(mobileQuery).matches).toBe(true);
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+
+    act(() => root?.unmount());
+    container?.remove();
+    root = null;
+    container = null;
+    useUiStore.getState().resetWorkspace();
+    api.env.width = 1366;
+    renderWorkspace();
+    expect(window.matchMedia).toHaveBeenCalledWith(mobileQuery);
+    expect(window.matchMedia(mobileQuery).matches).toBe(false);
+    expect(document.querySelector('.sessions-rail')).not.toBeNull();
+    expect(useUiStore.getState().workspace.mobileTerminalFocus).toBe(false);
+  });
+
   it('focuses the selected terminal, returns to the terminal list via its subheader, and Home navigates directly to landing', () => {
     api.env.mobile = true;
     renderWorkspace();

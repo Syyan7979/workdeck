@@ -45,6 +45,7 @@ import ActivityDrawer from './ActivityDrawer';
 import ArtifactsDrawer from './ArtifactsDrawer';
 import HostReconnectDialog from './HostReconnectDialog';
 import { useMediaQuery } from './useMediaQuery';
+import { MOBILE_VIEWPORT_QUERY } from '../../mobileViewport';
 import SessionsRail from './SessionsRail';
 
 // Keep older hook mocks (that predate reconnect) usable while still calling
@@ -115,7 +116,7 @@ export default function WorkspacePage() {
   const projectId = id === undefined ? null : id;
   const detail = useProject(projectId);
   const preferencesQuery = usePreferences();
-  const isMobile = useMediaQuery('(max-width: 680px)');
+  const isMobile = useMediaQuery(MOBILE_VIEWPORT_QUERY);
 
   const mobileTerminalFocus = useUiStore((state) => state.workspace.mobileTerminalFocus);
   const newTerminalOpen = useUiStore((state) => state.workspace.newTerminalOpen);

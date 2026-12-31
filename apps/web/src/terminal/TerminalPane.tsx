@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { WsServerFrameSchema, type Terminal as TerminalModel, type WsClientFrame } from '@workdeck/shared';
 import { ApiError, requestAttachTicket } from '../api/client';
 import { showToast } from '../components/toast';
+import { MOBILE_VIEWPORT_QUERY } from '../mobileViewport';
 
 declare global {
   interface Window {
@@ -56,7 +57,7 @@ function isMobileViewport(): boolean {
     return false;
   }
   try {
-    return window.matchMedia('(max-width: 680px)').matches;
+    return window.matchMedia(MOBILE_VIEWPORT_QUERY).matches;
   } catch {
     return false;
   }

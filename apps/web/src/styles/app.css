@@ -117,7 +117,7 @@
   margin: 6px 0 0;
   overflow-wrap: anywhere;
 }
-@media (max-width: 680px) {
+@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px) {
   .activity-popover {
     width: min(360px, calc(100vw - 16px));
     max-height: calc(100dvh - 70px);
@@ -440,7 +440,7 @@
   padding: 8px;
   font-size: 12px;
 }
-@media (max-width: 680px) {
+@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px) {
   .home-nav-button {
     margin-left: -10px;
   }
@@ -460,7 +460,13 @@
 }
 .wd-term-host {
   flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+}
+.wd-term-host .xterm {
+  width: 100%;
+  min-width: 0;
 }
 
 /* Connecting / read-only overlays sit above the xterm canvas. */
@@ -547,7 +553,7 @@
 .wd-font-menu .menu button .grow {
   text-align: left;
 }
-@media (max-width: 680px) {
+@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px) {
   .wd-font-menu .menu {
     width: 132px;
     min-width: 132px;
@@ -596,7 +602,7 @@
 }
 
 /*
- * G5 mobile keyboard and safe-area overrides (≤680px only; original.css is
+ * G5 mobile keyboard and safe-area overrides (mobile viewport; original.css is
  * untouched and desktop keeps its existing 100dvh geometry). TerminalPane
  * publishes --wd-viewport-height from visualViewport so the focused terminal
  * shrinks above the virtual keyboard; the helper bar scrolls inside its own
@@ -605,7 +611,7 @@
  * already full-screen with an independently scrolling feed and flex:none
  * footer; these only constrain min-widths so long paths cannot widen the page.
  */
-@media (max-width: 680px) {
+@media (max-width: 680px), (pointer: coarse) and (max-width: 1200px) {
   /*
    * Scope the visualViewport-driven height to the focused terminal
    * workspace: keyboard resize events previously resized every .layout

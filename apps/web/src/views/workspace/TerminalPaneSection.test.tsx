@@ -223,6 +223,62 @@ describe('mobile helper keys', () => {
     expect(pane.send).not.toHaveBeenCalled();
   });
 
+  it('allows a successful retry after a denied read and sends the successful text exactly once', async () => {
+    const readText = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error('permission denied'))
+      .mockResolvedValueOnce('retry clipboard text');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+    renderSection();
+
+    await act(async () => {
+      helper('Paste').click();
+      await Promise.resolve();
+    });
+    expect(toastText()).toBe('Clipboard access denied.');
+    expect(pane.send).not.toHaveBeenCalled();
+    expect(helperButtons().find((button) => button.textContent === 'Paste')?.disabled).toBe(false);
+
+    await act(async () => {
+      helper('Paste').click();
+      await Promise.resolve();
+    });
+    expect(readText).toHaveBeenCalledTimes(2);
+    expect(pane.send).toHaveBeenCalledTimes(1);
+    expect(pane.send).toHaveBeenCalledWith('retry clipboard text');
+  });
+
+  it('shows a pending accessible state and ignores duplicate taps while reading', async () => {
+    let resolveRead: ((text: string) => void) | undefined;
+    const readText = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+    renderSection();
+
+    act(() => {
+      helper('Paste').click();
+      helper('Paste').click();
+    });
+    expect(readText).toHaveBeenCalledOnce();
+    const pendingButton = container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Paste from clipboard"]',
+    );
+    expect(pendingButton?.disabled).toBe(true);
+    expect(pendingButton?.getAttribute('aria-busy')).toBe('true');
+    expect(pendingButton?.textContent).toBe('Reading clipboard…');
+
+    await act(async () => {
+      resolveRead?.('one tap');
+      await Promise.resolve();
+    });
+    expect(pane.send).toHaveBeenCalledOnce();
+    expect(pane.send).toHaveBeenCalledWith('one tap');
+  });
+
   it('sends Esc/Tab/plain arrows and refocuses the terminal without stealing focus', () => {
     renderSection();
     for (const key of ['Esc', 'Tab', '↑', '↓', '←', '→']) {

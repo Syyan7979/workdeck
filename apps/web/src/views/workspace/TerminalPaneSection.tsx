@@ -67,8 +67,10 @@ export default function TerminalPaneSection({
   workdeckAccessEnabled,
 }: TerminalPaneSectionProps) {
   const inputHandle = useRef<TerminalInputHandle | null>(null);
+  const pastePendingRef = useRef(false);
   // Ctrl/Alt helper toggles arm the NEXT helper key for arrow sequences.
   const [armed, setArmed] = useState<ModifierState>(NO_MODIFIERS);
+  const [pastePending, setPastePending] = useState(false);
   // Physical keyboard modifiers are tracked read-only (capture-phase
   // listeners without preventDefault) so they combine with helper taps and
   // never interfere with xterm's own physical keyboard input.
@@ -165,11 +167,14 @@ export default function TerminalPaneSection({
   }
 
   async function pasteFromClipboard(): Promise<void> {
+    if (pastePendingRef.current) return;
     const handle = inputHandle.current;
     if (handle === null) {
       showToast('Terminal input is not ready.');
       return;
     }
+    pastePendingRef.current = true;
+    setPastePending(true);
     try {
       const clipboard = navigator.clipboard;
       if (clipboard === undefined || typeof clipboard.readText !== 'function') {
@@ -181,6 +186,9 @@ export default function TerminalPaneSection({
       focusTerminal();
     } catch {
       showToast('Clipboard access denied.');
+    } finally {
+      pastePendingRef.current = false;
+      setPastePending(false);
     }
   }
 
@@ -237,10 +245,12 @@ export default function TerminalPaneSection({
         <button
           type="button"
           aria-label="Paste from clipboard"
+          aria-busy={pastePending}
+          disabled={pastePending}
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => void pasteFromClipboard()}
         >
-          Paste
+          {pastePending ? 'Reading clipboard…' : 'Paste'}
         </button>
       </div>
       <footer className="terminal-footer">

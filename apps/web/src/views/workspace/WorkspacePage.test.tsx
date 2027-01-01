@@ -1757,21 +1757,46 @@ describe('SSH host reconnect', () => {
     expect(api.calls.some((call) => call.name === 'updateProject')).toBe(false);
   });
 
-  it('offers Reconnect SSH host from the terminal action menu for SSH hosts only', async () => {
+  it('keeps host reconnect in the project header and removes it from terminal actions', async () => {
     api.state.project = makeProject({ host: sshHost });
     renderWorkspace();
+    expect(hostReconnectButton()).not.toBeNull();
     click(container?.querySelectorAll('.terminal-card .dots')[0] ?? null);
     const menu = container?.querySelector('.menu');
     const reconnectItem = [...(menu?.querySelectorAll('button') ?? [])].find((button) =>
       button.textContent?.includes('Reconnect SSH host'),
     );
-    expect(reconnectItem).toBeDefined();
-    click(reconnectItem);
-    await settle();
-    expect(container?.querySelector('.menu')).toBeNull();
-    expect(container?.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe(
-      'Reconnect SSH host',
-    );
+    expect(reconnectItem).toBeUndefined();
+  });
+
+  it.each([
+    ['disconnected', { ...sshHost, connection: 'disconnected' as const, workdeckAccessEnabled: true }],
+    ['Workdeck access disabled', { ...sshHost, connection: 'connected' as const, workdeckAccessEnabled: false }],
+  ])('disables terminal actions when SSH is %s', async (_label, blockedHost) => {
+    api.state.project = makeProject({ host: blockedHost });
+    renderWorkspace();
+    expect(container?.querySelectorAll('.terminal-card').length).toBe(2);
+    expect(container?.querySelector<HTMLButtonElement>('.new-terminal')?.disabled).toBe(true);
+    expect(container?.querySelector<HTMLButtonElement>('.sidebar-bulk-action-restart')?.disabled).toBe(true);
+    expect(container?.querySelector<HTMLButtonElement>('.sidebar-bulk-action-stop')?.disabled).toBe(true);
+    expect(container?.textContent).toContain('Reconnect from the project header');
+    const selectionCount = api.calls.filter((call) => call.name === 'updateProject').length;
+    click(container?.querySelector('.terminal-card'));
+    expect(api.calls.filter((call) => call.name === 'updateProject')).toHaveLength(selectionCount);
+    click(container?.querySelectorAll('.terminal-card .dots')[0] ?? null);
+    const actionButtons = [...(container?.querySelectorAll<HTMLButtonElement>('.menu button') ?? [])];
+    expect(actionButtons.find((button) => button.textContent?.includes('Stop terminal'))?.disabled).toBe(true);
+    click(container?.querySelector('.menu button[disabled]'));
+    expect(container?.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('leaves local terminal actions available', () => {
+    renderWorkspace();
+    expect(container?.querySelector<HTMLButtonElement>('.new-terminal')?.disabled).toBe(false);
+    expect(container?.querySelector<HTMLButtonElement>('.sidebar-bulk-action-restart')?.disabled).toBe(false);
+    click(container?.querySelectorAll('.terminal-card .dots')[0] ?? null);
+    expect([...(container?.querySelectorAll<HTMLButtonElement>('.menu button') ?? [])]
+      .find((button) => button.textContent?.includes('Stop terminal'))?.disabled).toBe(false);
   });
 
   it('does not offer the SSH reconnect menu item for local hosts', () => {

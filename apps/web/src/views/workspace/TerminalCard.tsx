@@ -24,6 +24,7 @@ export interface TerminalCardProps {
   selected: boolean;
   /** Real per-terminal count from GET /projects/:id/artifacts countsByTerminal. */
   artifactCount?: number;
+  accessDisabled?: boolean | undefined;
   onSelect: () => void;
   onArtifacts?: () => void;
   onMenu: (anchorRect: CardAnchorRect) => void;
@@ -33,6 +34,7 @@ export default function TerminalCard({
   terminal,
   selected,
   artifactCount = 0,
+  accessDisabled = false,
   onSelect,
   onArtifacts,
   onMenu,
@@ -44,12 +46,15 @@ export default function TerminalCard({
       tabIndex={0}
       role="button"
       aria-label={`Terminal ${terminal.name}`}
-      onClick={onSelect}
+      aria-disabled={accessDisabled}
+      onClick={() => {
+        if (!accessDisabled) onSelect();
+      }}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) {
           return;
         }
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (!accessDisabled && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault();
           onSelect();
         }

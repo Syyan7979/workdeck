@@ -1,5 +1,20 @@
 # Release notes
 
+## v1.2.2
+
+- SSH terminal actions now require a connected host with Workdeck access
+  enabled. Terminal lists remain visible while unavailable, and reconnection
+  stays in the project header; local terminal actions are unchanged.
+- Claude artifact instructions now use the generation-specific absolute
+  Workdeck CLI path, avoiding dependence on the managed session's `PATH`.
+
+### Verification
+
+- Bounded `pnpm lint`, `pnpm typecheck`, `pnpm build`, and `pnpm test` passed.
+  The workspace suite reports **767 tests**: shared 85, database 16, web 378,
+  server 269, and scripts 19. The build retains the large-chunk warning; tests
+  printed the existing jsdom canvas and environment-performance notices.
+
 ## v1.2.1
 
 - Bundled Noto Sans Mono regular and bold WOFF fonts for xterm, including the

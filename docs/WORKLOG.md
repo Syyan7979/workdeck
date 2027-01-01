@@ -1816,3 +1816,43 @@ stays read-only and sees an error.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
 - Changes remain uncommitted.
+
+
+## 2027-01-01 — generation-specific artifact CLI instructions
+
+Claude's artifact instructions/skill now use `{{WORKDECK_ARTIFACT_CLI}}`,
+rendered by runtime-activity into the generation-specific absolute executable.
+Token scope and security are unchanged.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/server exec vitest run src/terminal/runtime-activity.test.ts` — passed (**2 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (all workspace suites).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `git diff --check` — passed.
+- Changes remain uncommitted.
+
+## 2027-01-01 — SSH terminal connection gating
+
+SSH-backed terminal actions now require the host to be `connected` and
+`workdeckAccessEnabled`. Host lists remain visible with guidance; per-terminal
+reconnect is removed, with the host header remaining the reconnect entry point.
+Local hosts are unaffected.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/views/workspace/WorkspacePage.test.tsx src/terminal/TerminalPane.test.tsx` — passed (**131 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (all workspace suites).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- Changes remain uncommitted.
+
+## 2027-01-01 — v1.2.2 release verification
+
+Release additions: SSH terminal actions are gated on connected hosts with
+Workdeck access enabled; Claude receives generation-scoped artifact CLI
+instructions using the runtime-rendered absolute executable.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed with the existing large-chunk warning.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**767 tests**); jsdom canvas and environment-performance notices were printed.
+- `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
+- No commit, tag, push, publication, or deployment had occurred at the time of this entry.

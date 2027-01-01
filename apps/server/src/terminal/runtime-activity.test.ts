@@ -27,7 +27,7 @@ describe('runtime activity bridge', () => {
     bridge.setService(service);
     const terminal = { id: 'terminal-1', cwd: dataDir, runtime: 'claude' as const };
     const host = { kind: 'local' as const, hostname: null, port: null, username: null };
-    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash');
+    const launch = await bridge.prepare(host, 'project-1', terminal, '/bin/bash', '/private/bin/workdeck');
     expect(launch?.command).toContain('claude --settings');
     expect(launch?.command).toContain('--plugin-dir');
     expect(launch?.command).toContain('--append-system-prompt-file');
@@ -37,8 +37,11 @@ describe('runtime activity bridge', () => {
     const claudeSkill = path.join(generationRoot, 'plugin', 'skills', 'workdeck-artifact', 'SKILL.md');
     const claudeInstructions = path.join(generationRoot, 'artifact-instructions.md');
     expect(fs.readFileSync(claudeSkill, 'utf8')).toContain('intentional final deliverable files or ZIPs');
-    expect(fs.readFileSync(claudeSkill, 'utf8')).toContain('workdeck artifact add <path...>');
+    expect(fs.readFileSync(claudeSkill, 'utf8')).toContain('/private/bin/workdeck artifact add <path...>');
+    expect(fs.readFileSync(claudeSkill, 'utf8')).not.toContain('`workdeck artifact add <path...>');
     expect(fs.readFileSync(claudeInstructions, 'utf8')).toContain('invoke the Workdeck artifact skill');
+    expect(fs.readFileSync(claudeInstructions, 'utf8')).toContain('/private/bin/workdeck artifact add <path...>');
+    expect(fs.readFileSync(claudeInstructions, 'utf8')).not.toContain('`workdeck artifact add <path...>');
     expect(fs.existsSync(path.join(dataDir, '.claude'))).toBe(false);
     expect(fs.existsSync(path.join(dataDir, 'CLAUDE.md'))).toBe(false);
     bridge.started(host, 'project-1', terminal, launch!);

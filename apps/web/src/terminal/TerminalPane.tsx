@@ -149,9 +149,13 @@ export default function TerminalPane({
     setTakeoverPending(false);
     takeoverPendingRef.current = false;
     setErrorMessage(null);
-    if (!workdeckAccessEnabled) {
+    if (!hostConnected || !workdeckAccessEnabled) {
       setStatus('error');
-      setErrorMessage('Workdeck access is disabled. The remote tmux session is still running; Connect the SSH host from the header to reattach.');
+      setErrorMessage(
+        !workdeckAccessEnabled
+          ? 'Workdeck access is disabled. The remote tmux session is still running; Connect the SSH host from the header to reattach.'
+          : 'SSH host is not connected. Reconnect the SSH host from the header to reattach.',
+      );
       return;
     }
     if (terminal.process === 'stopped') {
@@ -837,7 +841,7 @@ export default function TerminalPane({
       }
       term.dispose();
     };
-  }, [projectId, terminal.id, terminal.fontPx, terminal.process, terminal.runtime, reconnectEpoch, workdeckAccessEnabled]);
+  }, [projectId, terminal.id, terminal.fontPx, terminal.process, terminal.runtime, reconnectEpoch, hostConnected, workdeckAccessEnabled]);
 
   return (
     <div
@@ -857,7 +861,7 @@ export default function TerminalPane({
         <div className="wd-term-overlay" role="status">
           <div className="notice">
             <span>Terminal is stopped.</span>
-            {hostConnected ? (
+            {hostConnected && workdeckAccessEnabled ? (
               onRestartTerminal !== undefined ? (
                 <button type="button" className="ghost" onClick={onRestartTerminal}>
                   Restart terminal

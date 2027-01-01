@@ -363,6 +363,9 @@ export default function WorkspacePage() {
 
   const project: Project = detail.data.project;
   const terminals: Terminal[] = detail.data.terminals;
+  const terminalAccessAvailable =
+    project.host.kind === 'local' ||
+    (project.host.connection === 'connected' && project.host.workdeckAccessEnabled);
 
   // The server's selection is the truth; a dangling/absent selection falls
   // back to the first card for display (the reference's behavior).
@@ -374,7 +377,7 @@ export default function WorkspacePage() {
   const working = terminals.filter((terminal) => terminal.activity === 'working').length;
 
   async function executeBulkTerminalAction(): Promise<void> {
-    if (bulkTerminalAction === null || bulkTerminalsRunning) return;
+    if (bulkTerminalAction === null || bulkTerminalsRunning || !terminalAccessAvailable) return;
     const action = bulkTerminalAction;
     const targets = action === 'stop'
       ? terminals.filter((terminal) => terminal.process !== 'stopped')
@@ -411,6 +414,7 @@ export default function WorkspacePage() {
   }
 
   function handleSelect(terminal: Terminal): void {
+    if (!terminalAccessAvailable) return;
     closeArtifacts();
     terminalFocusSequence.current += 1;
     setTerminalFocusRequest({ terminalId: terminal.id, sequence: terminalFocusSequence.current });
@@ -481,6 +485,7 @@ export default function WorkspacePage() {
     }
     const { kind, terminal } = confirm;
     setConfirm(null);
+    if ((kind === 'stop' || kind === 'restart') && !terminalAccessAvailable) return;
     if (kind === 'stop') {
       stopTerminal.mutate(
         { projectId: project.id, terminalId: terminal.id },
@@ -693,8 +698,7 @@ export default function WorkspacePage() {
                 className="sidebar-bulk-action sidebar-bulk-action-restart"
                 aria-label={`Restart all terminals in ${project.name}`}
                 title={`Restart all terminals in ${project.name}`}
-                disabled={terminals.length === 0 || bulkTerminalsRunning ||
-                  (project.host.kind === 'ssh' && project.host.connection !== 'connected')}
+                disabled={terminals.length === 0 || bulkTerminalsRunning || !terminalAccessAvailable}
                 onClick={() => setBulkTerminalAction('restart')}
               >
                 <Icon name="reset" />
@@ -704,8 +708,7 @@ export default function WorkspacePage() {
                 className="sidebar-bulk-action sidebar-bulk-action-stop"
                 aria-label={`Stop all terminals in ${project.name}`}
                 title={`Stop all terminals in ${project.name}`}
-                disabled={terminals.length === 0 || bulkTerminalsRunning ||
-                  (project.host.kind === 'ssh' && project.host.connection !== 'connected')}
+                disabled={terminals.length === 0 || bulkTerminalsRunning || !terminalAccessAvailable}
                 onClick={() => setBulkTerminalAction('stop')}
               >
                 <Icon name="stop" />
@@ -720,10 +723,15 @@ export default function WorkspacePage() {
             </span>
           </div>
           {bulkTerminalsRunning ? <div className="sidebar-bulk-status" role="status">Applying action to {project.name} terminals…</div> : null}
-          <button type="button" className="new-terminal primary" onClick={() => setNewTerminalOpen(true)}>
+          <button type="button" className="new-terminal primary" disabled={!terminalAccessAvailable} onClick={() => setNewTerminalOpen(true)}>
             <Icon name="plus" />
             New terminal
           </button>
+          {!terminalAccessAvailable ? (
+            <p className="sidebar-bulk-status" role="status">
+              Terminal access is unavailable. Reconnect from the project header.
+            </p>
+          ) : null}
           <div className="terminal-list">
             {terminals.length > 0 ? (
               terminals.map((terminal) => (
@@ -731,6 +739,7 @@ export default function WorkspacePage() {
                   key={terminal.id}
                   terminal={terminal}
                   selected={terminal.id === selectedId}
+                  accessDisabled={!terminalAccessAvailable}
                   artifactCount={countsByTerminal[terminal.id] ?? 0}
                   onSelect={() => handleSelect(terminal)}
                   onArtifacts={() => openArtifacts(terminal.id)}
@@ -767,7 +776,7 @@ export default function WorkspacePage() {
               </div>
               <h2>No terminals yet</h2>
               <p>Create a terminal to start working on this project.</p>
-              <button type="button" className="primary" onClick={() => setNewTerminalOpen(true)}>
+              <button type="button" className="primary" disabled={!terminalAccessAvailable} onClick={() => setNewTerminalOpen(true)}>
                 <Icon name="plus" />
                 Create terminal
               </button>
@@ -815,21 +824,10 @@ export default function WorkspacePage() {
             <Icon name="copy" />
             Copy directory
           </button>
-          {project.host.kind === 'ssh' ? (
-            <button
-              type="button"
-              onClick={() => {
-                setTerminalMenu(null);
-                openHostReconnect(project.host);
-              }}
-            >
-              <Icon name="reset" />
-              Reconnect SSH host
-            </button>
-          ) : null}
           {terminalMenu.terminal.process === 'stopped' ? (
             <button
               type="button"
+              disabled={!terminalAccessAvailable}
               onClick={() => {
                 setConfirm({ kind: 'restart', terminal: terminalMenu.terminal });
                 setTerminalMenu(null);
@@ -841,6 +839,7 @@ export default function WorkspacePage() {
           ) : (
             <button
               type="button"
+              disabled={!terminalAccessAvailable}
               onClick={() => {
                 setConfirm({ kind: 'stop', terminal: terminalMenu.terminal });
                 setTerminalMenu(null);
@@ -950,7 +949,7 @@ export default function WorkspacePage() {
       {newTerminalOpen ? (
         <NewTerminalModal
           project={project}
-          workdeckAccessEnabled={project.host.kind === 'local' || project.host.workdeckAccessEnabled}
+          workdeckAccessEnabled={terminalAccessAvailable}
           onClose={() => setNewTerminalOpen(false)}
           onCreated={handleTerminalCreated}
         />

@@ -394,7 +394,23 @@ it('does not request an attach ticket when Workdeck host access is disabled', as
   expect(fetchMock).not.toHaveBeenCalled();
   expect(FakeWebSocketClass.instances).toHaveLength(0);
   expect(container.textContent).toContain('remote tmux session is still running');
-  expect(container.textContent).toContain('Connect the SSH host from the header');
+  expect(container.textContent).toContain('SSH host from the header');
+});
+
+it('does not attach or offer inline restart while the SSH host is disconnected', async () => {
+  const onRestartTerminal = vi.fn();
+  await renderPane({ hostConnected: false, process: 'stopped', onRestartTerminal });
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(FakeWebSocketClass.instances).toHaveLength(0);
+  expect(container.querySelector('button')).toBeNull();
+  expect(container.textContent).toContain('SSH host from the header');
+});
+
+it('does not offer inline restart when Workdeck access is disabled', async () => {
+  const onRestartTerminal = vi.fn();
+  await renderPane({ workdeckAccessEnabled: false, process: 'stopped', onRestartTerminal });
+  expect(container.querySelector('button')).toBeNull();
+  expect(container.textContent).toContain('SSH host from the header');
 });
 
 async function driveReady(ws: FakeWebSocket, writer = true): Promise<void> {
@@ -1346,7 +1362,7 @@ it('keeps a first selection focus request for the newly selected terminal instea
 });
 
 it('does not offer a reconnect CTA for non-stopped terminal errors', async () => {
-  await renderPane({ hostConnected: false });
+  await renderPane({ hostConnected: true });
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
 

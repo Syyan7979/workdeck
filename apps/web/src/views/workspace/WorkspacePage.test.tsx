@@ -3,7 +3,7 @@
  * and the query hooks are stubbed with test-local fakes that exist only in
  * this file: the hooks mock records every mutation call and applies
  * terminal patches to a mutable fixture so re-renders reflect reality; the
- * pane stub captures the imperative kbd-bar send path. The UI store and
+ * pane stub captures the imperative terminal input path. The UI store and
  * the toast element are real (store-level assertions only).
  */
 import { act } from 'react';
@@ -29,6 +29,8 @@ function WorkspaceLocationProbe() {
 const api = vi.hoisted(() => {
   const calls: Array<{ name: string; vars: unknown }> = [];
   const sent: string[] = [];
+  const sentKeys: Array<{ key: string; modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean } }> = [];
+  const accessoryModifiers: Array<{ ctrl: boolean; alt: boolean; shift: boolean }> = [];
   const clipboardWrites: string[] = [];
   const invalidateReconnectCalls: string[] = [];
   const reconnect = {
@@ -150,7 +152,7 @@ const api = vi.hoisted(() => {
     isPending: false,
   });
 
-  return { calls, sent, clipboardWrites, invalidateReconnectCalls, reconnect, disconnect, updateHost, env, state, mutation, record };
+  return { calls, sent, sentKeys, accessoryModifiers, clipboardWrites, invalidateReconnectCalls, reconnect, disconnect, updateHost, env, state, mutation, record };
 });
 
 vi.mock('../../api/hooks', async () => {
@@ -281,7 +283,14 @@ vi.mock('../../terminal/TerminalPane', async () => {
     projectId: string;
     terminal: { id: string; fontPx: number };
     focusRequest?: { terminalId: string; sequence: number } | null;
-    inputHandle?: { current: { send: (data: string) => void } | null };
+    inputHandle?: { current: {
+      send: (data: string) => void;
+      focus: () => void;
+      blur: () => void;
+      sendKey: (key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }) => boolean;
+      paste: (text: string) => boolean;
+      setAccessoryModifiers: (modifiers: { ctrl: boolean; alt: boolean; shift: boolean }, onConsumed?: () => void) => void;
+    } | null };
     onRestartTerminal?: (() => void) | undefined;
     hostConnected?: boolean | undefined;
   }) => {
@@ -293,6 +302,19 @@ vi.mock('../../terminal/TerminalPane', async () => {
         props.inputHandle.current = {
           send: (data: string) => {
             api.sent.push(data);
+          },
+          focus: () => {},
+          blur: () => {},
+          sendKey: (key, modifiers) => {
+            api.sentKeys.push({ key, modifiers });
+            return true;
+          },
+          paste: (text) => {
+            api.sent.push(text);
+            return true;
+          },
+          setAccessoryModifiers: (modifiers) => {
+            api.accessoryModifiers.push(modifiers);
           },
         };
       }
@@ -505,6 +527,8 @@ function toastText(): string {
 beforeEach(() => {
   api.calls.length = 0;
   api.sent.length = 0;
+  api.sentKeys.length = 0;
+  api.accessoryModifiers.length = 0;
   api.clipboardWrites.length = 0;
   api.invalidateReconnectCalls.length = 0;
   api.reconnect.calls.length = 0;
@@ -1990,24 +2014,29 @@ describe('mobile flow', () => {
     expect(container?.querySelector('[data-testid="wd-home"]')).not.toBeNull();
   });
 
-  it('wires the kbd-bar through the pane send path with real byte sequences', () => {
+  it('wires the mobile terminal keys through the pane input handle with accessory modifiers', () => {
     api.env.mobile = true;
     renderWorkspace();
     click(container?.querySelectorAll('.terminal-card')[0]);
-    const keys = [...(container?.querySelectorAll('.kbd-bar button') ?? [])];
-    expect(keys.map((k) => k.textContent)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', '↑', '↓', '←', '→', 'Paste']);
-    click(keys.find((k) => k.textContent === 'Esc'));
-    click(keys.find((k) => k.textContent === 'Tab'));
-    click(keys.find((k) => k.textContent === '↑'));
-    expect(api.sent).toEqual(['\x1b', '\t', '\x1b[A']);
-    // Ctrl arms the next helper key: arrows send the modified sequence.
-    click(keys.find((k) => k.textContent === 'Ctrl'));
-    expect(toastText()).toBe('Ctrl set for next key');
-    click(keys.find((k) => k.textContent === '→'));
-    expect(api.sent.at(-1)).toBe('\x1b[1;5C');
-    // The modifier was consumed and cleared.
-    click(keys.find((k) => k.textContent === '↓'));
-    expect(api.sent.at(-1)).toBe('\x1b[B');
+    const key = (label: string) => container?.querySelector(`.mobile-toolbar-scroll button[aria-label="${label}"]`);
+    expect(container?.querySelectorAll('.mobile-toolbar-scroll button')).toHaveLength(29);
+    click(key('Escape'));
+    click(key('Tab'));
+    click(key('ArrowUp'));
+    expect(api.sentKeys.slice(0, 3)).toEqual([
+      { key: 'Escape', modifiers: { ctrl: false, alt: false, shift: false } },
+      { key: 'Tab', modifiers: { ctrl: false, alt: false, shift: false } },
+      { key: 'ArrowUp', modifiers: { ctrl: false, alt: false, shift: false } },
+    ]);
+    click(key('Control'));
+    expect(api.accessoryModifiers.at(-1)).toEqual({ ctrl: true, alt: false, shift: false });
+    click(key('ArrowRight'));
+    expect(api.sentKeys.at(-1)).toEqual({
+      key: 'ArrowRight',
+      modifiers: { ctrl: true, alt: false, shift: false },
+    });
+    expect(api.sent).toEqual([]);
+    expect(api.accessoryModifiers.at(-1)).toEqual({ ctrl: false, alt: false, shift: false });
   });
 
 });

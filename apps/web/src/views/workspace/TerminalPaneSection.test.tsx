@@ -1,9 +1,7 @@
 /**
- * TerminalPaneSection mobile helper-key tests (G5): the reference key set,
- * byte sequences, armed Ctrl/Alt + physical keyboard modifier combinations
- * (including combined CSI modifier 7), mousedown blur prevention/refocus,
- * clipboard helper behavior, and non-interference with physical keys.
- * TerminalPane is a test-local stub exposing send/focus spies.
+ * TerminalPaneSection mobile toolbar coverage: key inventory and input handle
+ * behavior, accessory modifiers, pointer gestures, clipboard, and restart wiring.
+ * TerminalPane is a test-local stub exposing the imperative input handle.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -157,6 +155,11 @@ function clickButton(label: string): void {
   act(() => button.click());
 }
 
+function pointer(button: HTMLButtonElement, type: string, clientX = 0, clientY = 0): void {
+  const event = Object.assign(new Event(type, { bubbles: true }), { clientX, clientY });
+  act(() => button.dispatchEvent(event));
+}
+
 beforeEach(() => {
   pane.send.mockReset();
   pane.sendKey.mockReset().mockReturnValue(true);
@@ -211,26 +214,57 @@ describe('mobile terminal toolbar', () => {
     expect(container?.querySelector<HTMLButtonElement>('button[aria-label="Alt"]')?.dataset['modifierState']).toBe('inactive');
     clickButton('Control');
     expect(container?.querySelector<HTMLButtonElement>('button[aria-label="Control"]')?.dataset['modifierState']).toBe('inactive');
+    expect(pane.setAccessoryModifiers).toHaveBeenCalledWith({ ctrl: false, alt: false, shift: false }, expect.any(Function));
+    expect(pane.send).not.toHaveBeenCalled();
+  });
+
+  it('resets armed accessory modifiers when the host disconnects', () => {
+    renderSection({ hostConnected: true });
+    clickButton('Control');
+    expect(container?.querySelector<HTMLButtonElement>('button[aria-label="Control"]')?.dataset['modifierState']).toBe('armed');
+    act(() => root?.render(
+      <TerminalPaneSection
+        projectId="p1"
+        terminal={terminalFixture}
+        onExitMobileFocus={onExitMobileFocus}
+        onMenu={onMenu}
+        onFontMenu={onFontMenu}
+        hostConnected={false}
+      />,
+    ));
+    expect(container?.querySelector<HTMLButtonElement>('button[aria-label="Control"]')?.dataset['modifierState']).toBe('inactive');
+    expect(pane.setAccessoryModifiers).toHaveBeenLastCalledWith({ ctrl: false, alt: false, shift: false }, expect.any(Function));
   });
 
   it('does not send key input for a horizontal swipe and cancels repeat when the pointer releases', () => {
     vi.useFakeTimers();
     renderSection();
     const key = container!.querySelector<HTMLButtonElement>('button[aria-label="ArrowLeft"]')!;
-    act(() => key.dispatchEvent(new Event('scroll', { bubbles: true })));
+    pointer(key, 'pointerdown');
+    pointer(key, 'pointermove', 20);
+    pointer(key, 'pointerup', 20);
     expect(pane.sendKey).not.toHaveBeenCalled();
-    clickButton('ArrowLeft');
-    expect(pane.sendKey).toHaveBeenCalledTimes(1);
-    act(() => vi.advanceTimersByTime(399));
-    expect(pane.sendKey).toHaveBeenCalledTimes(1);
-    act(() => vi.advanceTimersByTime(1));
+    pointer(key, 'pointerdown');
+    expect(pane.sendKey).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(400));
     expect(pane.sendKey).toHaveBeenCalledTimes(1);
     act(() => vi.advanceTimersByTime(75));
     expect(pane.sendKey).toHaveBeenCalledTimes(2);
-    act(() => key.dispatchEvent(new Event('pointerup', { bubbles: true })));
+    pointer(key, 'pointerup');
     act(() => vi.advanceTimersByTime(500));
     expect(pane.sendKey).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
+  });
+
+  it('defers an ordinary pointer tap until pointer release', () => {
+    renderSection();
+    const key = container!.querySelector<HTMLButtonElement>('button[aria-label="Tab"]')!;
+    pointer(key, 'pointerdown');
+    expect(pane.sendKey).not.toHaveBeenCalled();
+    pointer(key, 'pointerup');
+    expect(pane.sendKey).toHaveBeenCalledOnce();
+    expect(pane.sendKey).toHaveBeenCalledWith('Tab', { ctrl: false, alt: false, shift: false });
+    expect(pane.send).not.toHaveBeenCalled();
   });
 
   it('does not repeat Enter or Escape', () => {

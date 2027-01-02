@@ -39,14 +39,6 @@ export interface TerminalPaneSectionProps {
 type Modifier = 'ctrl' | 'alt' | 'shift';
 type ModifierMode = 'inactive' | 'armed' | 'locked';
 type ModifierState = Record<Modifier, ModifierMode>;
-interface ToolbarInput {
-  send(data: string): void;
-  focus(): void;
-  blur?(): void;
-  sendKey?(key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }): boolean;
-  paste?(text: string): boolean;
-  setAccessoryModifiers?(modifiers: { ctrl: boolean; alt: boolean; shift: boolean }, onConsumed?: () => void): void;
-}
 const KEY_ITEMS = [
   ['esc', 'Escape'], ['ctrl', 'Control'], ['alt', 'Alt'], ['tab', 'Tab'], ['enter', 'Enter'],
   ['left', 'ArrowLeft'], ['right', 'ArrowRight'], ['up', 'ArrowUp'], ['down', 'ArrowDown'],
@@ -82,7 +74,15 @@ export default function TerminalPaneSection({
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [panel, setPanel] = useState<'composer' | 'snippets' | 'more' | null>(null);
   const repeatRef = useRef<{ timer: number; key: string } | null>(null);
-  const pointerHandled = useRef(false);
+  const pointerGesture = useRef<{
+    key: string;
+    startX: number;
+    startY: number;
+    scrolling: boolean;
+    repeated: boolean;
+    timer: number | null;
+  } | null>(null);
+  const suppressClick = useRef(false);
   // Physical keyboard modifiers are tracked read-only (capture-phase
   // listeners without preventDefault) so they combine with helper taps and
   // never interfere with xterm's own physical keyboard input.
@@ -90,7 +90,7 @@ export default function TerminalPaneSection({
 
   function publishModifiers(next: ModifierState): void {
     setModifiers(next);
-    (inputHandle.current as (TerminalInputHandle & ToolbarInput) | null)?.setAccessoryModifiers?.({
+    inputHandle.current?.setAccessoryModifiers({
       ctrl: next.ctrl !== 'inactive', alt: next.alt !== 'inactive', shift: next.shift !== 'inactive',
     }, () => setModifiers((current) => ({
       ctrl: current.ctrl === 'armed' ? 'inactive' : current.ctrl,
@@ -102,6 +102,22 @@ export default function TerminalPaneSection({
   function stopRepeat(): void {
     if (repeatRef.current !== null) window.clearInterval(repeatRef.current.timer);
     repeatRef.current = null;
+  }
+
+  function endPointerGesture(sendTap: boolean): void {
+    const gesture = pointerGesture.current;
+    if (gesture === null) return;
+    if (gesture.timer !== null) window.clearTimeout(gesture.timer);
+    if (sendTap && !gesture.scrolling && !gesture.repeated) {
+      if (gesture.key === 'Control' || gesture.key === 'Alt' || gesture.key === 'Shift') {
+        toggleModifier(gesture.key === 'Control' ? 'ctrl' : gesture.key.toLowerCase() as Modifier);
+      } else {
+        focusTerminal();
+        sendInput(gesture.key);
+      }
+    }
+    pointerGesture.current = null;
+    stopRepeat();
   }
 
   useEffect(() => {
@@ -134,6 +150,7 @@ export default function TerminalPaneSection({
 
   useEffect(() => {
     stopRepeat();
+    endPointerGesture(false);
     publishModifiers(EMPTY_MODIFIERS);
     setPanel(null);
   }, [terminal.id, hostConnected, workdeckAccessEnabled]);
@@ -152,7 +169,7 @@ export default function TerminalPaneSection({
   }
 
   function sendInput(key: string): void {
-    const handle = inputHandle.current as (TerminalInputHandle & ToolbarInput) | null;
+    const handle = inputHandle.current;
     if (handle === null) return;
     const applicable = key !== 'Escape' && key !== 'F1' && !/^F\d+$/.test(key);
     const effective = {
@@ -160,31 +177,13 @@ export default function TerminalPaneSection({
       alt: physical.current.alt || (applicable && modifiers.alt !== 'inactive'),
       shift: physical.current.shift || (applicable && modifiers.shift !== 'inactive'),
     };
-    handle.sendKey?.(key, effective);
-    if (handle.sendKey === undefined) handle.send(key);
+    handle.sendKey(key, effective);
     if (applicable) {
       publishModifiers({
         ctrl: modifiers.ctrl === 'armed' ? 'inactive' : modifiers.ctrl,
         alt: modifiers.alt === 'armed' ? 'inactive' : modifiers.alt,
         shift: modifiers.shift === 'armed' ? 'inactive' : modifiers.shift,
       });
-    }
-  }
-
-  function pressKey(key: string): void {
-    if (key === 'Control' || key === 'Alt' || key === 'Shift') {
-      toggleModifier(key === 'Control' ? 'ctrl' : key.toLowerCase() as Modifier);
-      return;
-    }
-    focusTerminal();
-    sendInput(key);
-    if (REPEAT_KEYS.has(key)) {
-      stopRepeat();
-      const timer = window.setTimeout(() => {
-        const interval = window.setInterval(() => sendInput(key), 75);
-        repeatRef.current = { timer: interval, key };
-      }, 400);
-      repeatRef.current = { timer, key };
     }
   }
 
@@ -204,9 +203,7 @@ export default function TerminalPaneSection({
         return;
       }
       const text = await clipboard.readText();
-      const typedHandle = handle as TerminalInputHandle & ToolbarInput;
-      if (typedHandle.paste !== undefined) typedHandle.paste(text);
-      else handle.send(text);
+      handle.paste(text);
       focusTerminal();
     } catch {
       showToast('Clipboard access denied.');
@@ -260,19 +257,51 @@ export default function TerminalPaneSection({
         <div className="mobile-toolbar-scroll" aria-label="Terminal keys" onScroll={stopRepeat} onTouchStart={stopRepeat}>
           {KEY_ITEMS.map(([key, inputKey]) => {
             const modifier = inputKey === 'Control' ? 'ctrl' : inputKey === 'Alt' ? 'alt' : inputKey === 'Shift' ? 'shift' : null;
-            return <button key={key} type="button" aria-label={inputKey} aria-pressed={modifier === null ? undefined : modifiers[modifier] !== 'inactive'} data-modifier-state={modifier === null ? undefined : modifiers[modifier]} onMouseDown={(event) => event.preventDefault()} onPointerDown={() => {
-              pointerHandled.current = true;
-              pressKey(inputKey);
-            }} onPointerUp={stopRepeat} onPointerCancel={stopRepeat} onPointerLeave={stopRepeat} onClick={() => {
-              if (pointerHandled.current) { pointerHandled.current = false; return; }
-              pressKey(inputKey);
+            return <button key={key} type="button" aria-label={inputKey} aria-pressed={modifier === null ? undefined : modifiers[modifier] !== 'inactive'} data-modifier-state={modifier === null ? undefined : modifiers[modifier]} onMouseDown={(event) => event.preventDefault()} onPointerDown={(event) => {
+              suppressClick.current = true;
+              endPointerGesture(false);
+              const gesture = {
+                key: inputKey,
+                startX: event.clientX,
+                startY: event.clientY,
+                scrolling: false,
+                repeated: false,
+                timer: null as number | null,
+              };
+              pointerGesture.current = gesture;
+              if (REPEAT_KEYS.has(inputKey)) {
+                gesture.timer = window.setTimeout(() => {
+                  if (pointerGesture.current !== gesture || gesture.scrolling) return;
+                  gesture.repeated = true;
+                  focusTerminal();
+                  sendInput(inputKey);
+                  const interval = window.setInterval(() => sendInput(inputKey), 75);
+                  repeatRef.current = { timer: interval, key: inputKey };
+                }, 400);
+              }
+            }} onPointerMove={(event) => {
+              const gesture = pointerGesture.current;
+              if (gesture !== null && Math.abs(event.clientX - gesture.startX) > 8 && Math.abs(event.clientX - gesture.startX) > Math.abs(event.clientY - gesture.startY)) {
+                gesture.scrolling = true;
+                endPointerGesture(false);
+              }
+            }} onPointerUp={() => endPointerGesture(true)} onPointerCancel={() => endPointerGesture(false)} onPointerLeave={() => {
+              if (pointerGesture.current !== null) endPointerGesture(false);
+            }} onClick={() => {
+              if (suppressClick.current) { suppressClick.current = false; return; }
+              if (inputKey === 'Control' || inputKey === 'Alt' || inputKey === 'Shift') {
+                toggleModifier(inputKey === 'Control' ? 'ctrl' : inputKey.toLowerCase() as Modifier);
+              } else {
+                focusTerminal();
+                sendInput(inputKey);
+              }
             }}>{KEY_LABELS[inputKey] ?? key}</button>;
           })}
         </div>
         <div className="mobile-toolbar-fixed mobile-toolbar-right">
           <button type="button" aria-label="More terminal utilities" aria-expanded={panel === 'more'} onClick={() => setPanel(panel === 'more' ? null : 'more')}><Icon name="more" /></button>
           <button type="button" aria-label={keyboardVisible ? 'Hide keyboard' : 'Show keyboard'} aria-pressed={keyboardVisible} onClick={() => {
-            const handle = inputHandle.current as (TerminalInputHandle & ToolbarInput) | null;
+            const handle = inputHandle.current;
             if (keyboardVisible) { handle?.blur?.(); setKeyboardVisible(false); }
             else { handle?.focus(); setKeyboardVisible(true); }
           }}><Icon name="keyboard" /></button>

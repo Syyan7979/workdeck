@@ -37,6 +37,7 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     options: Record<string, unknown>;
     addons: FakeFitAddon[] = [];
     bufferType: 'normal' | 'alternate' = 'normal';
+    modes = { applicationCursorKeysMode: false, applicationKeypadMode: false };
     bufferHandlers = new Set<() => void>();
     buffer = {
       active: { type: 'normal' as 'normal' | 'alternate' },
@@ -74,6 +75,10 @@ const { FakeTerminal: FakeTerminalClass, FakeFitAddon: FakeFitAddonClass, FakeRe
     paste(text: string) {
       this.pasted.push(text);
       this.emitData(text);
+    }
+
+    input(data: string) {
+      this.emitData(data);
     }
 
     write(data: string | Uint8Array) {
@@ -959,6 +964,64 @@ it('exposes the imperative send path through inputHandle and clears it on dispos
   });
   root = null;
   expect(handle.current).toBeNull();
+});
+
+it('encodes accessory keys according to xterm modes and preserves the binary input pipeline', async () => {
+  const handle: { current: TerminalInputHandle | null } = { current: null };
+  await renderPane({ inputHandle: handle });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const term = FakeTerminalClass.instances[0] as FakeTerminal;
+  const sendKey = (key: string, modifiers?: Parameters<TerminalInputHandle['sendKey']>[1]) =>
+    handle.current?.sendKey(key, modifiers);
+
+  expect(sendKey('ArrowUp')).toBe(true);
+  expect(sendKey('ArrowUp', { ctrl: true, shift: true })).toBe(true);
+  expect(sendKey('Tab', { shift: true })).toBe(true);
+  for (const key of ['Escape', 'Delete', 'Insert', 'Home', 'End', 'PageUp', 'PageDown',
+    'ArrowDown', 'ArrowLeft', 'ArrowRight']) expect(sendKey(key)).toBe(true);
+  for (let i = 1; i <= 12; i += 1) expect(sendKey(`F${i}`)).toBe(true);
+  expect(sendKey('Enter')).toBe(true);
+  expect(sendKey('Backspace')).toBe(true);
+  expect(sendKey('q', { ctrl: true })).toBe(true);
+  expect(sendKey('x', { alt: true, meta: true })).toBe(true);
+  term.modes.applicationCursorKeysMode = true;
+  expect(sendKey('ArrowUp')).toBe(true);
+  term.modes.applicationKeypadMode = true;
+  expect(sendKey('Numpad1')).toBe(true);
+  const values = ws.binaryFrames.map((frame) => new TextDecoder().decode(frame));
+  expect(values).toEqual([
+    '\x1b[A', '\x1b[1;6A', '\x1b[Z',
+    '\x1b', '\x1b[3~', '\x1b[2~', '\x1b[H', '\x1b[F', '\x1b[5~', '\x1b[6~',
+    '\x1b[B', '\x1b[D', '\x1b[C',
+    '\x1bOP', '\x1bOQ', '\x1bOR', '\x1bOS',
+    '\x1b[15~', '\x1b[17~', '\x1b[18~', '\x1b[19~', '\x1b[20~',
+    '\x1b[21~', '\x1b[23~', '\x1b[24~', '\r', '\x7f', '\x11', '\x1bx', '\x1bOA', '\x1bOq',
+  ]);
+});
+
+it('routes paste through xterm and ignores composition and unavailable input contexts', async () => {
+  const handle: { current: TerminalInputHandle | null } = { current: null };
+  await renderPane({ inputHandle: handle });
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  await driveReady(ws);
+  const term = FakeTerminalClass.instances[0] as FakeTerminal;
+  expect(handle.current?.paste('composed clipboard')).toBe(true);
+  expect(term.pasted).toEqual(['composed clipboard']);
+  const consumed = vi.fn();
+  handle.current?.setAccessoryModifiers({ ctrl: true, alt: false, shift: false }, consumed);
+  const compose = new KeyboardEvent('keydown', { key: 'Process', bubbles: true });
+  expect(term.keyHandler?.(compose)).toBe(true);
+  expect(consumed).not.toHaveBeenCalled();
+  const shortcut = new KeyboardEvent('keydown', { key: 'a', bubbles: true });
+  expect(term.keyHandler?.(shortcut)).toBe(false);
+  expect(consumed).toHaveBeenCalledOnce();
+  expect(ws.binaryFrames.map((frame) => new TextDecoder().decode(frame))).toEqual(['composed clipboard', '\x01']);
+  await act(async () => {
+    ws.message(JSON.stringify({ type: 'writer-revoked' }));
+  });
+  expect(handle.current?.sendKey('Enter')).toBe(false);
+  expect(handle.current?.paste('blocked')).toBe(false);
 });
 
 it('refits on viewport resize but only keeps focused input visible on viewport scroll, then cleans up', async () => {

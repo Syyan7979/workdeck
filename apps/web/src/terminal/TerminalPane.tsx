@@ -6,6 +6,7 @@ import { WsServerFrameSchema, type Terminal as TerminalModel, type WsClientFrame
 import { ApiError, requestAttachTicket } from '../api/client';
 import { showToast } from '../components/toast';
 import { MOBILE_VIEWPORT_QUERY } from '../mobileViewport';
+import { encodeTerminalKey, type TerminalKeyModifiers } from './encodeTerminalKey';
 
 declare global {
   interface Window {
@@ -50,6 +51,13 @@ export interface TerminalPaneProps {
 export interface TerminalInputHandle {
   send(data: string): void;
   focus(): void;
+  blur(): void;
+  sendKey(key: string, modifiers?: TerminalKeyModifiers): boolean;
+  paste(text: string): boolean;
+  setAccessoryModifiers(
+    modifiers: { ctrl: boolean; alt: boolean; shift: boolean },
+    onConsumed?: () => void,
+  ): void;
 }
 
 function isMobileViewport(): boolean {
@@ -408,6 +416,26 @@ export default function TerminalPane({
       if (event.type !== 'keydown') {
         return true;
       }
+      if (
+        accessoryModifiers.ctrl || accessoryModifiers.alt || accessoryModifiers.shift
+      ) {
+        if (!event.isComposing && event.key !== 'Process') {
+          const consumed = sendKey(event.key, {
+            ctrl: accessoryModifiers.ctrl || event.ctrlKey,
+            alt: accessoryModifiers.alt || event.altKey,
+            shift: accessoryModifiers.shift || event.shiftKey,
+            meta: event.metaKey,
+          });
+          if (consumed) {
+            event.preventDefault();
+            accessoryModifiers = { ctrl: false, alt: false, shift: false };
+            const onConsumed = accessoryConsumed;
+            accessoryConsumed = undefined;
+            onConsumed?.();
+            return false;
+          }
+        }
+      }
       const key = event.key.toLowerCase();
       const paste = key === 'v' && (event.ctrlKey || event.metaKey);
       if (paste) {
@@ -499,6 +527,9 @@ export default function TerminalPane({
         // jsdom/older shells may not implement xterm focus; never fatal.
       }
     };
+    const blurTerminalInput = (): void => {
+      if (!disposed) term.textarea?.blur();
+    };
 
     const sendControl = (frame: WsClientFrame): void => {
       if (socket !== null && socket.readyState === WebSocket.OPEN) {
@@ -537,8 +568,44 @@ export default function TerminalPane({
       }
       socket.send(encoder.encode(data));
     };
+    let accessoryModifiers = { ctrl: false, alt: false, shift: false };
+    let accessoryConsumed: (() => void) | undefined;
+    const resetAccessoryModifiers = (): void => {
+      accessoryModifiers = { ctrl: false, alt: false, shift: false };
+      accessoryConsumed = undefined;
+    };
+    const canInput = (): boolean =>
+      !disposed && !observeOnly && !revokedWriter && socket !== null && socket.readyState === WebSocket.OPEN;
+    const sendKey = (key: string, modifiers: TerminalKeyModifiers = {}): boolean => {
+      if (!canInput()) return false;
+      const sequence = encodeTerminalKey(
+        key,
+        modifiers,
+        term.modes,
+        '\x7f',
+        '\r',
+      );
+      if (sequence === null) return false;
+      term.input(sequence, true);
+      return true;
+    };
+    const paste = (text: string): boolean => {
+      if (!canInput()) return false;
+      term.paste(text);
+      return true;
+    };
     if (inputHandle !== undefined) {
-      inputHandle.current = { send: sendInput, focus: focusTerminalInput };
+      inputHandle.current = {
+        send: sendInput,
+        focus: focusTerminalInput,
+        blur: blurTerminalInput,
+        sendKey,
+        paste,
+        setAccessoryModifiers: (modifiers, onConsumed) => {
+          accessoryModifiers = { ...modifiers };
+          accessoryConsumed = onConsumed;
+        },
+      };
     }
 
     const dataSubscription = term.onData((data) => {
@@ -624,6 +691,7 @@ export default function TerminalPane({
                 break;
               }
               case 'writer-revoked':
+                resetAccessoryModifiers();
                 revokedWriter = true;
                 observeOnly = true;
                 setObserver(true);
@@ -661,6 +729,7 @@ export default function TerminalPane({
           }
         };
         ws.onclose = (event: CloseEvent) => {
+          resetAccessoryModifiers();
           if (disposed) {
             return;
           }
@@ -815,6 +884,7 @@ export default function TerminalPane({
 
     return () => {
       disposed = true;
+      resetAccessoryModifiers();
       if (visibleRefitFrame !== undefined) {
         cancelAnimationFrame(visibleRefitFrame);
       }

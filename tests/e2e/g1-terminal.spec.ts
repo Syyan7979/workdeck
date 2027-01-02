@@ -340,12 +340,37 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     // ---- The pane attaches to a real tmux session via the WS byte relay.
     await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 60_000 });
     await waitForPrompt(page);
+    const fontVerification = await page.evaluate(async () => {
+      const family = 'Workdeck Noto Sans Mono';
+      const fontSize = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm?.options.fontSize;
+      if (typeof fontSize !== 'number') throw new Error('xterm font size is unavailable');
+      const urls = ['/fonts/NotoSansMono-Regular.woff', '/fonts/NotoSansMono-Bold.woff'];
+      const responses = await Promise.all(urls.map(async (url) => (await fetch(url)).ok));
+      const loaded = await Promise.all([
+        document.fonts.load(`400 ${fontSize}px "${family}"`),
+        document.fonts.load(`700 ${fontSize}px "${family}"`),
+      ]);
+      return {
+        responses,
+        regularLoaded: loaded[0].length > 0 && document.fonts.check(`400 ${fontSize}px "${family}"`),
+        boldLoaded: loaded[1].length > 0 && document.fonts.check(`700 ${fontSize}px "${family}"`),
+        configuredFamily: (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm?.options.fontFamily,
+      };
+    });
+    expect(fontVerification.responses).toEqual([true, true]);
+    expect(fontVerification.regularLoaded).toBe(true);
+    expect(fontVerification.boldLoaded).toBe(true);
+    expect(fontVerification.configuredFamily).toBe('Workdeck Noto Sans Mono');
 
     // Type through the real PTY; read the echo back from the buffer.
     await page.locator('.wd-term-host').click();
     await page.keyboard.type('echo wd-g1-e2e-ok');
     await page.keyboard.press('Enter');
     await waitForBufferText(page, 'wd-g1-e2e-ok');
+    await page.locator('.wd-term-host').click();
+    await page.keyboard.type(`printf "%s\\n" "it's-preserved"`);
+    await page.keyboard.press('Enter');
+    await waitForBufferText(page, "it's-preserved");
 
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: webOrigin });
     await page.locator('.wd-term-host').dispatchEvent('mousedown');
@@ -483,6 +508,7 @@ function waitForBufferText(page: Page, text: string): Promise<void> {
 
 /** Structural type of the dev-only window.__wdTerm hook (e2e assertions). */
 interface WdTestTerm {
+  options: { fontFamily?: string; fontSize?: number };
   selectAll(): void;
   getSelection(): string;
   buffer: {

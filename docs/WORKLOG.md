@@ -669,6 +669,25 @@ Updated `README.md` and `CHANGELOG.md` for v1.1.2 release preparation.
 - `git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
 
+## 2027-01-02 — observer terminal UX, resize, and font validation
+
+Observer takeover is now a compact, in-flow, undimmed row. Resize is refit
+after the host becomes visible, and the grid is sent after socket readiness.
+Browser E2E verifies regular/bold font URLs, loaded font faces at terminal
+size, the configured xterm family, and an apostrophe in the terminal buffer.
+It does not verify pixel-level glyph appearance or device rendering; deployment
+and visual punctuation are not claimed as resolved.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx` — passed (**41 tests**) after the final fix.
+- `pnpm test:e2e tests/e2e/g1-terminal.spec.ts` — blocked/timed out because an existing listener occupied port 8787.
+- `WORKDECK_TEST_SERVER_PORT=18787 WORKDECK_TEST_WEB_PORT=15173 ~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test:e2e tests/e2e/g1-terminal.spec.ts` — first attempt hit a clipboard assertion timeout; rerun passed (**3 tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed: shared **85**, database **16**, web **380**, server **269**, scripts **19** tests.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed (`eslint .`).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed (all workspace targets).
+- Warnings: jsdom canvas `getContext`/performance messages; the 868.39 kB web chunk exceeds 500 kB. No check failed.
+- Changes remain uncommitted; no commit SHA.
+
 ## 2026-12-28 — follow-up: focus newly selected attached terminal
 
 The first card click could fail to focus because its request was consumed by a

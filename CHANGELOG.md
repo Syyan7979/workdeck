@@ -1,5 +1,23 @@
 # Release notes
 
+## v1.2.3 — 2027-01-02
+
+- Added a compact observer takeover control that does not dim terminal output.
+- Terminal fit and resize now run reliably after pane visibility changes and
+  socket readiness.
+- Added real-browser checks for the bundled terminal fonts; pixel-level glyph
+  appearance was not verified.
+
+### Verification
+
+- Final `pnpm test`, `pnpm typecheck`, `pnpm lint`, and `pnpm build` passed.
+  The full test suite reports **769 tests**: shared 85, database 16, web 380,
+  server 269, and scripts 19. Focused TerminalPane Vitest passed (41 tests).
+- The Playwright spec passed (3 tests) on alternate ports after a
+  clipboard-timeout retry. Test output included jsdom canvas and
+  environment-performance notices; the build reported the existing web chunk
+  larger than 500 kB warning.
+
 ## v1.2.2
 
 - SSH terminal actions now require a connected host with Workdeck access

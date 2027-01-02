@@ -484,6 +484,7 @@ export default function TerminalPane({
     let lastCols = term.cols;
     let lastRows = term.rows;
     let wasVisible = false;
+    let visibleRefitFrame: number | undefined;
     let viewportStyleApplied = false;
     let previousViewportHeight = '';
     const rootStyle = document.documentElement.style;
@@ -511,7 +512,13 @@ export default function TerminalPane({
       }
     };
     const sendResize = (): void => {
-      if (!initialFitComplete || (term.cols === lastCols && term.rows === lastRows)) {
+      if (
+        !initialFitComplete ||
+        !attachReady.current ||
+        socket === null ||
+        socket.readyState !== WebSocket.OPEN ||
+        (term.cols === lastCols && term.rows === lastRows)
+      ) {
         return;
       }
       lastCols = term.cols;
@@ -783,8 +790,19 @@ export default function TerminalPane({
       const visible = rect.width > 0 && rect.height > 0;
       const becameVisible = visible && !wasVisible;
       wasVisible = visible;
-      fitTerminal();
-      sendResize();
+      if (visible) {
+        if (visibleRefitFrame !== undefined) {
+          cancelAnimationFrame(visibleRefitFrame);
+        }
+        visibleRefitFrame = requestAnimationFrame(() => {
+          visibleRefitFrame = undefined;
+          if (disposed) {
+            return;
+          }
+          fitTerminal();
+          sendResize();
+        });
+      }
       // On mobile the pane is hidden until the list → terminal transition;
       // focus the terminal input as soon as it actually becomes visible.
       if (becameVisible && isMobileViewport()) {
@@ -797,6 +815,9 @@ export default function TerminalPane({
 
     return () => {
       disposed = true;
+      if (visibleRefitFrame !== undefined) {
+        cancelAnimationFrame(visibleRefitFrame);
+      }
       attachReady.current = false;
       terminalInstance.current = null;
       stopPing();
@@ -851,6 +872,21 @@ export default function TerminalPane({
       data-wd-runtime={terminal.runtime ?? 'shell'}
       data-wd-buffer="normal"
     >
+      {revoked ? (
+        <div className="wd-term-readonly" role="status">
+          <span>{observer ? 'Read-only — another writer is attached' : 'Read-only — another writer took over'}</span>
+          {observer ? (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => takeoverRef.current()}
+              disabled={takeoverPending}
+            >
+              {takeoverPending ? 'Taking over…' : 'Take over'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div ref={hostRef} className="wd-term-host" />
       {status === 'connecting' || status === 'reconnecting' ? (
         <div className="wd-term-overlay" aria-live="polite">
@@ -870,23 +906,6 @@ export default function TerminalPane({
             ) : (
               <span>Reconnect the SSH host from the header before restarting this terminal.</span>
             )}
-          </div>
-        </div>
-      ) : null}
-      {revoked ? (
-        <div className="wd-term-overlay wd-term-dim" role="status">
-          <div className="notice">
-            {observer ? 'Read-only — another writer is attached' : 'Read-only — another writer took over'}
-            {observer ? (
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => takeoverRef.current()}
-                disabled={takeoverPending}
-              >
-                {takeoverPending ? 'Taking over…' : 'Take over'}
-              </button>
-            ) : null}
           </div>
         </div>
       ) : null}

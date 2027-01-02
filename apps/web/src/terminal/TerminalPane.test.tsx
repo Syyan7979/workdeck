@@ -551,6 +551,35 @@ it('waits for both bundled font weights before the first fit and resize', async 
   expect(fitAddon.fitCalls).toBe(1);
 });
 
+it('sends the fitted grid after socket ready when fonts finish loading first', async () => {
+  let resolveFonts: (() => void) | undefined;
+  const fontsLoaded = new Promise<void>((resolve) => {
+    resolveFonts = resolve;
+  });
+  Object.defineProperty(document, 'fonts', {
+    configurable: true,
+    value: { load: vi.fn(() => fontsLoaded) },
+  });
+
+  await renderPane();
+  const term = currentTerm();
+  const fitAddon = term.addons[0];
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  if (fitAddon === undefined) throw new Error('FitAddon was not loaded');
+  fitAddon.fitCols = 132;
+  fitAddon.fitRows = 42;
+
+  await act(async () => {
+    resolveFonts?.();
+    await fontsLoaded;
+    await Promise.resolve();
+  });
+  expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
+
+  await driveReady(ws);
+  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 132, rows: 42 });
+});
+
 it('does not run a delayed initial fit after the pane unmounts', async () => {
   let resolveFonts: (() => void) | undefined;
   const fontsLoaded = new Promise<void>((resolve) => {
@@ -596,15 +625,27 @@ it('sends a resize control frame when the FitAddon changes the grid', async () =
   // FitAddon recomputes 120x40 (window resize), ResizeObserver reports it.
   fitAddon.fitCols = 120;
   fitAddon.fitRows = 40;
+  const host = container.querySelector('.wd-term-host');
+  if (host === null) throw new Error('no terminal host');
+  vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+    width: 900, height: 600, top: 0, left: 0, right: 900, bottom: 600, x: 0, y: 0, toJSON: () => ({}),
+  });
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
 
   await act(async () => {
     observer.trigger();
+    frame?.(0);
   });
 
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 120, rows: 40 });
 });
 
-it('stops sending input and dims the pane after writer-revoked', async () => {
+it('stops sending input without obscuring the terminal after writer-revoked', async () => {
   await renderPane();
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   await driveReady(ws);
@@ -620,12 +661,47 @@ it('stops sending input and dims the pane after writer-revoked', async () => {
   });
 
   expect(container.textContent).toContain('Read-only — another writer is attached');
-  expect(container.querySelector('.wd-term-dim')).not.toBeNull();
+  expect(container.querySelector('.wd-term-dim')).toBeNull();
+  expect(container.querySelector('.wd-term-readonly')).not.toBeNull();
+  expect(container.querySelector('.wd-term-readonly')?.nextElementSibling).toBe(container.querySelector('.wd-term-host'));
 
   await act(async () => {
     term.emitData('after');
   });
   expect(ws.binaryFrames.length).toBe(1); // no new input was sent
+});
+
+it('refits on the next frame when a hidden host becomes visible after socket and font readiness', async () => {
+  let rect = { width: 0, height: 0 };
+  let pendingFrame: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    pendingFrame = callback;
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  const term = currentTerm();
+  const fitAddon = term.addons[0];
+  const host = container.querySelector('.wd-term-host');
+  const observer = FakeResizeObserverClass.instances.at(-1);
+  if (fitAddon === undefined || host === null || observer === undefined) throw new Error('terminal setup incomplete');
+  vi.spyOn(host, 'getBoundingClientRect').mockImplementation(() => ({
+    ...rect, top: 0, left: 0, right: rect.width, bottom: rect.height, x: 0, y: 0, toJSON: () => ({}),
+  }));
+  fitAddon.fitCols = 0;
+  await driveReady(ws);
+  expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
+
+  rect = { width: 1000, height: 700 };
+  fitAddon.fitCols = 140;
+  fitAddon.fitRows = 44;
+  await act(async () => {
+    observer.trigger();
+    expect(pendingFrame).toBeDefined();
+    pendingFrame?.(0);
+  });
+  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 140, rows: 44 });
 });
 
 it('reconnects with a fresh ticket after an abnormal close and clears on the resync redraw', async () => {

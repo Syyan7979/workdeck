@@ -159,6 +159,39 @@ describe('mobile keyboard/safe-area CSS overrides', () => {
     expect(existsSync(path.join(publicDir, 'fonts/NotoSansMono-Bold.woff'))).toBe(true);
   });
 
+  it('bundles Unicode and Nerd Font terminal fallback assets with their license', () => {
+    const serviceWorker = readFileSync(path.join(publicDir, 'sw.js'), 'utf8');
+    expect(appCss).toContain("font-family: 'Workdeck TUI Symbols'");
+    expect(appCss).toContain("url('/fonts/NotoSansSymbols2-Subset.woff')");
+    expect(appCss).toContain("font-family: 'Workdeck Nerd Font'");
+    expect(appCss).toContain("url('/fonts/JetBrainsMonoNerdFontMono-Subset.woff')");
+    expect(appCss).toContain('unicode-range: U+2300-27FF');
+    expect(appCss).toContain('unicode-range: U+E0A0-E0FF, U+F0000-F1AFF');
+    expect(serviceWorker).toContain("new Set(['script', 'style', 'font', 'image', 'manifest'])");
+    for (const asset of [
+      'fonts/NotoSansSymbols2-Subset.woff',
+      'fonts/JetBrainsMonoNerdFontMono-Subset.woff',
+      'fonts/LICENSE-NotoSansSymbols2.txt',
+      'fonts/LICENSE-JetBrainsMonoNerdFont.txt',
+    ]) {
+      const file = path.join(publicDir, asset);
+      expect(existsSync(file), `${asset} must be included in the PWA public assets`).toBe(true);
+      expect(statSync(file).size).toBeGreaterThan(0);
+    }
+    expect(readFileSync(path.join(publicDir, 'fonts/LICENSE-JetBrainsMonoNerdFont.txt'), 'utf8')).toContain(
+      'SIL OPEN FONT LICENSE Version 1.1',
+    );
+  });
+
+  it('configures xterm to use Noto first, then the symbol and Nerd Font fallbacks', () => {
+    const terminalPane = readFileSync(path.join(webDir, 'src/terminal/TerminalPane.tsx'), 'utf8');
+    expect(terminalPane).toMatch(
+      /const TERMINAL_FONT_FAMILY\s*=\s*[\s\S]*?"Workdeck Noto Sans Mono", "Workdeck TUI Symbols", "Workdeck Nerd Font", monospace/,
+    );
+    expect(terminalPane).toContain('document.fonts.load(`400 ${terminal.fontPx}px "Workdeck TUI Symbols"`');
+    expect(terminalPane).toContain('document.fonts.load(`400 ${terminal.fontPx}px "Workdeck Nerd Font"`');
+  });
+
   it('leaves the sanctioned original.css copy free of G5 overrides', () => {
     expect(originalCss).not.toContain('--wd-viewport-height');
     expect(originalCss).not.toContain('overscroll-behavior');

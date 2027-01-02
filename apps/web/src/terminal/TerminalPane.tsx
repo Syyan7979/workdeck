@@ -81,7 +81,8 @@ const MOBILE_TUI_PAGE_STEP_PX = 160;
 const MOBILE_TUI_MAX_PAGES_PER_SWIPE = 4;
 const PAGE_UP_INPUT = '\x1b[5~';
 const PAGE_DOWN_INPUT = '\x1b[6~';
-const TERMINAL_FONT_FAMILY = 'Workdeck Noto Sans Mono';
+const TERMINAL_FONT_FAMILY =
+  '"Workdeck Noto Sans Mono", "Workdeck TUI Symbols", "Workdeck Nerd Font", monospace';
 /** Term environment announced by the terminal (xterm-256color semantics). */
 const XTERM_THEME = {
   // --terminal token from the approved baseline, with its text color.
@@ -460,23 +461,15 @@ export default function TerminalPane({
       fontLoad =
         typeof document.fonts?.load === 'function'
           ? Promise.all([
-              document.fonts.load(`400 ${terminal.fontPx}px "${TERMINAL_FONT_FAMILY}"`),
-              document.fonts.load(`700 ${terminal.fontPx}px "${TERMINAL_FONT_FAMILY}"`),
+              document.fonts.load(`400 ${terminal.fontPx}px "Workdeck Noto Sans Mono"`),
+              document.fonts.load(`700 ${terminal.fontPx}px "Workdeck Noto Sans Mono"`),
+              document.fonts.load(`400 ${terminal.fontPx}px "Workdeck TUI Symbols"`, '★☆✓✗⏵⏸⏺'),
+              document.fonts.load(`400 ${terminal.fontPx}px "Workdeck Nerd Font"`, '\u{e0a0}\u{e0b0}'),
             ]).catch(() => undefined)
           : Promise.resolve();
     } catch {
       fontLoad = Promise.resolve();
     }
-    const fitTerminal = (): void => {
-      if (disposed || !initialFitComplete) {
-        return;
-      }
-      try {
-        fit.fit();
-      } catch {
-        // Zero-sized until layout settles; the ResizeObserver refits.
-      }
-    };
     host.addEventListener('mousedown', onSelectionStart);
     host.addEventListener('touchstart', onTouchStart);
     host.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -489,12 +482,7 @@ export default function TerminalPane({
         return;
       }
       initialFitComplete = true;
-      try {
-        fit.fit();
-      } catch {
-        // Zero-sized until layout settles; the ResizeObserver refits.
-      }
-      sendResize();
+      scheduleLayoutFit();
     });
     if (import.meta.env.DEV) {
       window.__wdTerm = term;
@@ -512,7 +500,9 @@ export default function TerminalPane({
     let lastCols = term.cols;
     let lastRows = term.rows;
     let wasVisible = false;
-    let visibleRefitFrame: number | undefined;
+    let layoutFitFrame: number | undefined;
+    let stableRect: { width: number; height: number } | undefined;
+    let layoutFitAttempts = 0;
     let viewportStyleApplied = false;
     let previousViewportHeight = '';
     const rootStyle = document.documentElement.style;
@@ -555,6 +545,31 @@ export default function TerminalPane({
       lastCols = term.cols;
       lastRows = term.rows;
       sendControl({ type: 'resize', cols: term.cols, rows: term.rows });
+    };
+    const scheduleLayoutFit = (): void => {
+      if (disposed || !initialFitComplete || layoutFitFrame !== undefined) return;
+      stableRect = undefined;
+      layoutFitAttempts = 0;
+      const checkLayout = (): void => {
+        layoutFitFrame = undefined;
+        if (disposed || !initialFitComplete) return;
+        const rect = host.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const current = { width: rect.width, height: rect.height };
+        layoutFitAttempts += 1;
+        if (stableRect?.width === current.width && stableRect.height === current.height) {
+          try {
+            fit.fit();
+          } catch {
+            // A later layout notification retries if xterm cannot fit yet.
+          }
+          sendResize();
+          return;
+        }
+        stableRect = current;
+        if (layoutFitAttempts < 8) layoutFitFrame = requestAnimationFrame(checkLayout);
+      };
+      layoutFitFrame = requestAnimationFrame(checkLayout);
     };
 
     /**
@@ -679,8 +694,7 @@ export default function TerminalPane({
                 reattached = true;
                 setStatus('attached');
                 attachReady.current = true;
-                fitTerminal();
-                sendResize();
+                scheduleLayoutFit();
                 if (isMobileViewport()) {
                   focusTerminalInput();
                 } else {
@@ -830,8 +844,7 @@ export default function TerminalPane({
         }
         rootStyle.setProperty('--wd-viewport-height', `${Math.max(0, Math.round(viewport.height))}px`);
       }
-      fitTerminal();
-      sendResize();
+      scheduleLayoutFit();
       nudgeFocusedInputIntoView();
     };
 
@@ -860,17 +873,9 @@ export default function TerminalPane({
       const becameVisible = visible && !wasVisible;
       wasVisible = visible;
       if (visible) {
-        if (visibleRefitFrame !== undefined) {
-          cancelAnimationFrame(visibleRefitFrame);
-        }
-        visibleRefitFrame = requestAnimationFrame(() => {
-          visibleRefitFrame = undefined;
-          if (disposed) {
-            return;
-          }
-          fitTerminal();
-          sendResize();
-        });
+        if (layoutFitFrame !== undefined) cancelAnimationFrame(layoutFitFrame);
+        layoutFitFrame = undefined;
+        scheduleLayoutFit();
       }
       // On mobile the pane is hidden until the list → terminal transition;
       // focus the terminal input as soon as it actually becomes visible.
@@ -879,14 +884,15 @@ export default function TerminalPane({
       }
     });
     observer.observe(host);
+    if (host.parentElement !== null) observer.observe(host.parentElement);
 
     void attach();
 
     return () => {
       disposed = true;
       resetAccessoryModifiers();
-      if (visibleRefitFrame !== undefined) {
-        cancelAnimationFrame(visibleRefitFrame);
+      if (layoutFitFrame !== undefined) {
+        cancelAnimationFrame(layoutFitFrame);
       }
       attachReady.current = false;
       terminalInstance.current = null;

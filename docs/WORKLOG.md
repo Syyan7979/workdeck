@@ -1926,3 +1926,32 @@ instructions using the runtime-rendered absolute executable.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**767 tests**); jsdom canvas and environment-performance notices were printed.
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
+
+## 2027-01-02 — follow-up: browser-side terminal glyph fallbacks
+
+Noto Sans Mono remains the primary terminal font. Bundled browser fallbacks
+Noto Sans Symbols 2 and JetBrainsMono Nerd Font Mono with their OFL 1.1
+license/source files. Representative standard TUI symbols and U+E0A0/U+E0B0
+were render-tested; arbitrary PUA glyphs are not guaranteed. Apostrophe
+browser rendering was also checked. No server install, deployment, or version
+change occurred; changes remain uncommitted.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs` — full `test`, `typecheck`, `lint`, and `build` passed; test suite had no failures.
+- `WORKDECK_TEST_SERVER_PORT=18880 WORKDECK_TEST_WEB_PORT=15175 ~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test:e2e tests/e2e/g1-terminal.spec.ts` — passed (**3 tests**). Earlier attempt on ports 18879/15174 timed out during terminal echo; rerun passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/pwa/pwaAssets.test.ts` — passed (**11 tests**) after attribution.
+
+## 2027-01-02 — follow-up: final first-render TUI sizing
+
+First-render sizing now waits for two consecutive equal, nonzero host sizes,
+observes both host and parent geometry, and applies the final resize after fit
+and socket readiness. The desktop Playwright assertion was strengthened after
+review to compare the terminal grid against measured host/cell geometry before
+viewport resize. Reviewer found no remaining gaps. Changes remain uncommitted,
+unreleased, and undeployed.
+
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs --filter @workdeck/web exec vitest run src/terminal/TerminalPane.test.tsx -t "waits through interim visible geometry"` — passed (**1 targeted test**).
+- `WORKDECK_TEST_SERVER_PORT=18788 WORKDECK_TEST_WEB_PORT=15174 ~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test:e2e --grep "login → wizard → workspace"` — passed (**1 E2E test**); a prior broader run passed **4 tests**, including the mobile suite.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**799 tests plus 19 script tests**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed. Warnings: jsdom canvas `getContext()` / performance notices and a **879.53 kB** Vite chunk exceeding **500 kB**; no failures.

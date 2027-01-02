@@ -1,5 +1,25 @@
 # Release notes
 
+## v1.3.1 — 2027-01-02
+
+- Added browser-side fallback fonts for common TUI symbols and Powerline
+  glyphs. This does not guarantee coverage for all arbitrary private-use-area
+  (PUA) glyphs.
+- Terminal sizing now waits for stable visible geometry and sends the final
+  grid after the socket is ready.
+- Added a browser assertion for the first-render desktop terminal grid.
+
+### Verification
+
+- Full `pnpm test` passed: **799 tests**, plus **19 script tests**.
+  Typecheck, lint, and build passed. The focused terminal unit test passed
+  (**1 target**), and the focused initial-grid Playwright e2e passed
+  (**1 test**).
+- The earlier browser-font e2e passed (**3 tests**) on alternate ports.
+  Test output included jsdom canvas `getContext` and environment-performance
+  notices; the build reported a **879.53 kB** Vite chunk over the **500 kB**
+  warning threshold.
+
 ## v1.3.0 — 2027-01-02
 
 - Redesigned the mobile terminal accessory toolbar with composer, snippet,

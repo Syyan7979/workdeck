@@ -392,6 +392,12 @@ async function renderPane(
       />,
     );
   });
+  const host = container.querySelector('.wd-term-host');
+  if (host !== null) {
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+      width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600, x: 0, y: 0, toJSON: () => ({}),
+    });
+  }
 }
 
 it('does not request an attach ticket when Workdeck host access is disabled', async () => {
@@ -495,7 +501,7 @@ it('requests a write-mode ticket, sends the attach control frame and pipes bytes
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
   expect(ws.url.endsWith('/terminal-stream')).toBe(true);
   expect(currentTerm().options).toMatchObject({
-    fontFamily: 'Workdeck Noto Sans Mono',
+    fontFamily: '"Workdeck Noto Sans Mono", "Workdeck TUI Symbols", "Workdeck Nerd Font", monospace',
     fontWeight: 400,
     fontWeightBold: 700,
   });
@@ -541,7 +547,7 @@ it('waits for both bundled font weights before the first fit and resize', async 
   if (fitAddon === undefined) {
     throw new Error('FitAddon was not loaded');
   }
-  expect(document.fonts.load).toHaveBeenCalledTimes(2);
+  expect(document.fonts.load).toHaveBeenCalledTimes(4);
   expect(fitAddon.fitCalls).toBe(0);
 
   const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
@@ -552,8 +558,9 @@ it('waits for both bundled font weights before the first fit and resize', async 
     resolveFonts?.();
     await fontsLoaded;
     await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(40);
   });
-  expect(fitAddon.fitCalls).toBe(1);
+  expect(fitAddon.fitCalls).toBeGreaterThan(0);
 });
 
 it('sends the fitted grid after socket ready when fonts finish loading first', async () => {
@@ -582,6 +589,9 @@ it('sends the fitted grid after socket ready when fonts finish loading first', a
   expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
 
   await driveReady(ws);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(40);
+  });
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 132, rows: 42 });
 });
 
@@ -645,6 +655,7 @@ it('sends a resize control frame when the FitAddon changes the grid', async () =
   await act(async () => {
     observer.trigger();
     frame?.(0);
+    frame?.(16);
   });
 
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 120, rows: 40 });
@@ -705,8 +716,49 @@ it('refits on the next frame when a hidden host becomes visible after socket and
     observer.trigger();
     expect(pendingFrame).toBeDefined();
     pendingFrame?.(0);
+    pendingFrame?.(16);
   });
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 140, rows: 44 });
+});
+
+it('waits through interim visible geometry and resizes to the settled first-render grid', async () => {
+  let rect = { width: 0, height: 0 };
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  await renderPane();
+  const ws = FakeWebSocketClass.instances[0] as FakeWebSocket;
+  const term = currentTerm();
+  const fitAddon = term.addons[0];
+  const host = container.querySelector('.wd-term-host');
+  const observer = FakeResizeObserverClass.instances.at(-1);
+  if (fitAddon === undefined || host === null || observer === undefined) throw new Error('terminal setup incomplete');
+  vi.spyOn(host, 'getBoundingClientRect').mockImplementation(() => ({
+    ...rect, top: 0, left: 0, right: rect.width, bottom: rect.height, x: 0, y: 0, toJSON: () => ({}),
+  }));
+  fitAddon.fitCols = 0;
+  await driveReady(ws);
+  expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
+
+  rect = { width: 700, height: 400 };
+  await act(async () => {
+    observer.trigger();
+    frames.shift()?.(0);
+  });
+  expect(ws.controlFrames.some((frame) => frame.type === 'resize')).toBe(false);
+
+  rect = { width: 1100, height: 720 };
+  fitAddon.fitCols = 150;
+  fitAddon.fitRows = 48;
+  await act(async () => {
+    frames.shift()?.(16);
+    frames.shift()?.(32);
+  });
+  expect(fitAddon.fitCalls).toBeGreaterThan(0);
+  expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 150, rows: 48 });
 });
 
 it('reconnects with a fresh ticket after an abnormal close and clears on the resync redraw', async () => {
@@ -1044,6 +1096,7 @@ it('refits on viewport resize but only keeps focused input visible on viewport s
   viewport.height = 420;
   await act(async () => {
     viewport.dispatch('resize');
+    await vi.advanceTimersByTimeAsync(40);
   });
   expect(ws.controlFrames.at(-1)).toEqual({ type: 'resize', cols: 52, rows: 20 });
   expect(document.documentElement.style.getPropertyValue('--wd-viewport-height')).toBe('420px');

@@ -340,27 +340,122 @@ test.describe.serial('G1+G2 terminal full stack', () => {
     // ---- The pane attaches to a real tmux session via the WS byte relay.
     await expect(page.locator('.wd-term-pane')).toBeVisible({ timeout: 60_000 });
     await waitForPrompt(page);
+    const firstRenderGrid = await page.evaluate(() => {
+      const term = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm;
+      const host = document.querySelector('.wd-term-host');
+      if (term === undefined || !(host instanceof HTMLElement)) {
+        throw new Error('initial terminal or host is unavailable');
+      }
+      const rect = host.getBoundingClientRect();
+      const core = term as unknown as {
+        _core?: {
+          _renderService?: {
+            dimensions?: { css?: { cell?: { width?: number; height?: number } } };
+          };
+        };
+      };
+      const cell = core._core?._renderService?.dimensions?.css?.cell;
+      if (typeof cell?.width !== 'number' || typeof cell.height !== 'number' || cell.width <= 0 || cell.height <= 0) {
+        throw new Error('xterm cell dimensions are unavailable');
+      }
+      return {
+        width: rect.width,
+        height: rect.height,
+        cols: term.cols,
+        rows: term.rows,
+        expectedCols: Math.floor(rect.width / cell.width),
+        expectedRows: Math.floor(rect.height / cell.height),
+      };
+    });
+    expect(firstRenderGrid.width, 'terminal host should have desktop width on first render').toBeGreaterThan(500);
+    expect(firstRenderGrid.height, 'terminal host should have desktop height on first render').toBeGreaterThan(300);
+    expect(firstRenderGrid.cols, 'terminal grid should match the measured desktop host width').toBeGreaterThanOrEqual(
+      firstRenderGrid.expectedCols - 2,
+    );
+    expect(firstRenderGrid.cols, 'terminal grid should not exceed the measured desktop host width').toBeLessThanOrEqual(
+      firstRenderGrid.expectedCols,
+    );
+    expect(firstRenderGrid.rows, 'terminal grid should match the measured desktop host height').toBeGreaterThanOrEqual(
+      firstRenderGrid.expectedRows - 1,
+    );
+    expect(firstRenderGrid.rows, 'terminal grid should not exceed the measured desktop host height').toBeLessThanOrEqual(
+      firstRenderGrid.expectedRows,
+    );
     const fontVerification = await page.evaluate(async () => {
+      const term = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm;
       const family = 'Workdeck Noto Sans Mono';
-      const fontSize = (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm?.options.fontSize;
+      const fontSize = term?.options.fontSize;
       if (typeof fontSize !== 'number') throw new Error('xterm font size is unavailable');
-      const urls = ['/fonts/NotoSansMono-Regular.woff', '/fonts/NotoSansMono-Bold.woff'];
+      const urls = [
+        '/fonts/NotoSansMono-Regular.woff',
+        '/fonts/NotoSansMono-Bold.woff',
+        '/fonts/NotoSansSymbols2-Subset.woff',
+        '/fonts/JetBrainsMonoNerdFontMono-Subset.woff',
+      ];
       const responses = await Promise.all(urls.map(async (url) => (await fetch(url)).ok));
       const loaded = await Promise.all([
         document.fonts.load(`400 ${fontSize}px "${family}"`),
         document.fonts.load(`700 ${fontSize}px "${family}"`),
+        document.fonts.load(`400 ${fontSize}px "Workdeck TUI Symbols"`, '★☆✓✗⏵⏸⏺'),
+        document.fonts.load(`400 ${fontSize}px "Workdeck Nerd Font"`, '\u{e0a0}\u{e0b0}'),
       ]);
+      const samples = ['★', '☆', '✓', '✗', '⏵', '⏸', '⏺', '\u{e0a0}', '\u{e0b0}', "'", '’'];
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 64;
+      const context = canvas.getContext('2d');
+      if (context === null) throw new Error('canvas 2D context is unavailable');
+      context.font = `${fontSize}px "Workdeck Noto Sans Mono", "Workdeck TUI Symbols", "Workdeck Nerd Font", monospace`;
+      context.fillStyle = '#fff';
+      context.textBaseline = 'top';
+      const rendered = samples.map((sample) => {
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.fillText(sample, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let ink = 0;
+        for (let index = 3; index < pixels.length; index += 4) {
+          if ((pixels[index] ?? 0) > 0) ink += 1;
+        }
+        return { sample, ink, width: context.measureText(sample).width };
+      });
+      context.font = `${fontSize}px "Workdeck Noto Sans Mono"`;
+      const primaryApostrophes = ["'", '’'].map((sample) => {
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.fillText(sample, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let ink = 0;
+        for (let index = 3; index < pixels.length; index += 4) {
+          if ((pixels[index] ?? 0) > 0) ink += 1;
+        }
+        return { sample, ink, width: context.measureText(sample).width };
+      });
       return {
         responses,
         regularLoaded: loaded[0].length > 0 && document.fonts.check(`400 ${fontSize}px "${family}"`),
         boldLoaded: loaded[1].length > 0 && document.fonts.check(`700 ${fontSize}px "${family}"`),
-        configuredFamily: (window as unknown as { __wdTerm?: WdTestTerm }).__wdTerm?.options.fontFamily,
+        symbolsLoaded: loaded[2].length > 0,
+        nerdLoaded: loaded[3].length > 0,
+        configuredFamily: term?.options.fontFamily,
+        rendered,
+        primaryApostrophes,
       };
     });
-    expect(fontVerification.responses).toEqual([true, true]);
+    expect(fontVerification.responses).toEqual([true, true, true, true]);
     expect(fontVerification.regularLoaded).toBe(true);
     expect(fontVerification.boldLoaded).toBe(true);
-    expect(fontVerification.configuredFamily).toBe('Workdeck Noto Sans Mono');
+    expect(fontVerification.symbolsLoaded).toBe(true);
+    expect(fontVerification.nerdLoaded).toBe(true);
+    expect(fontVerification.configuredFamily).toBe(
+      '"Workdeck Noto Sans Mono", "Workdeck TUI Symbols", "Workdeck Nerd Font", monospace',
+    );
+    expect(fontVerification.rendered).toHaveLength(11);
+    for (const glyph of fontVerification.rendered) {
+      expect(glyph.ink, `glyph ${glyph.sample} must render pixels`).toBeGreaterThan(0);
+      expect(glyph.width, `glyph ${glyph.sample} must have nonzero advance width`).toBeGreaterThan(0);
+    }
+    for (const apostrophe of fontVerification.primaryApostrophes) {
+      expect(apostrophe.ink, `primary Noto glyph ${apostrophe.sample} must render pixels`).toBeGreaterThan(0);
+    }
 
     // Type through the real PTY; read the echo back from the buffer.
     await page.locator('.wd-term-host').click();
@@ -509,6 +604,8 @@ function waitForBufferText(page: Page, text: string): Promise<void> {
 /** Structural type of the dev-only window.__wdTerm hook (e2e assertions). */
 interface WdTestTerm {
   options: { fontFamily?: string; fontSize?: number };
+  cols: number;
+  rows: number;
   selectAll(): void;
   getSelection(): string;
   buffer: {

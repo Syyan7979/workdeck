@@ -21,6 +21,24 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: 'Workdeck TUI Symbols';
+  src: url('/fonts/NotoSansSymbols2-Subset.woff') format('woff');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+2300-27FF;
+}
+
+@font-face {
+  font-family: 'Workdeck Nerd Font';
+  src: url('/fonts/JetBrainsMonoNerdFontMono-Subset.woff') format('woff');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+E0A0-E0FF, U+F0000-F1AFF;
+}
+
 /* Keep only the reconnect dialog's secondary and primary actions split. */
 .host-reconnect-dialog-actions {
   display: flex;

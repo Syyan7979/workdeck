@@ -306,7 +306,7 @@ vi.mock('../../terminal/TerminalPane', async () => {
           focus: () => {},
           blur: () => {},
           sendKey: (key, modifiers) => {
-            api.sentKeys.push({ key, modifiers });
+            api.sentKeys.push(modifiers === undefined ? { key } : { key, modifiers });
             return true;
           },
           paste: (text) => {

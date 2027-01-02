@@ -267,19 +267,16 @@ test.describe.serial('G5 mobile/PWA full stack', () => {
     });
     await waitForPrompt(page);
 
-    // Complete mobile helper key bar in the reference order.
-    const helper = page.locator('.kbd-bar');
+    // Complete mobile terminal toolbar: fixed utility groups and scrollable key inventory.
+    const helper = page.locator('.mobile-terminal-toolbar');
     await expect(helper).toBeVisible();
-    await expect(helper.locator('button')).toHaveText([
-      'Esc',
-      'Tab',
-      'Ctrl',
-      'Alt',
-      '↑',
-      '↓',
-      '←',
-      '→',
+    await expect(helper.locator('.mobile-toolbar-scroll button')).toHaveText([
+      'esc', 'ctrl', 'alt', 'tab', '↵', '←', '→', '↑', '↓', 'shift', 'home', 'end',
+      'pgup', 'pgdn', 'ins', 'del', '⌫', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6',
+      'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
     ]);
+    await expect(helper.locator('.mobile-toolbar-left button')).toHaveCount(3);
+    await expect(helper.locator('.mobile-toolbar-right button')).toHaveCount(2);
 
     // No page-wide horizontal scroll at 390px (helper bar scrolls internally).
     const widthCheck = await page.evaluate(() => ({

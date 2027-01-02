@@ -1,5 +1,23 @@
 # Release notes
 
+## v1.3.2 — 2027-01-02
+
+- Fixed mobile terminal fitting to use the measured xterm scrollbar reservation,
+  avoiding a phantom 14px reservation on overlay-scrollbar browsers. At 390px,
+  this yields 55 columns instead of 53; the full-width host and PTY
+  `stty size` now match.
+- Tests confirm terminal alignment with no page overflow. Physical-device
+  behavior remains unverified.
+
+### Verification
+
+- Focused G5 mobile e2e passed (**1 test**). Full `pnpm test` passed
+  (**783 tests**: shared 85, database 16, web 394, server 269, scripts 19);
+  typecheck, lint, and build passed. `git diff --check` passed.
+- Test output included jsdom canvas `getContext()` and performance advisory
+  notices. The build reported a **879.94 kB** Vite chunk over the **500 kB**
+  warning threshold.
+
 ## v1.3.1 — 2027-01-02
 
 - Added browser-side fallback fonts for common TUI symbols and Powerline

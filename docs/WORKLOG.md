@@ -1955,3 +1955,21 @@ unreleased, and undeployed.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
 - `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed. Warnings: jsdom canvas `getContext()` / performance notices and a **879.53 kB** Vite chunk exceeding **500 kB**; no failures.
+
+## 2027-01-02 — follow-up: mobile terminal width/grid
+
+At **390×844**, no outer CSS offset was found: workspace, pane, wrapper, and
+host all measured left **0** / right **390**, and document/body were **390px**.
+The client xterm fit path reserved **14px** despite the measured overlay
+scrollbar being **0px**, producing **53** columns instead of **55**. Fix now
+uses measured host/padding/actual scrollbar width. Final test measured **390px**
+usable width and **55** xterm columns; real PTY `stty size` matched. Full-width
+mobile behavior is retained. No physical-device validation; changes remain
+uncommitted, unreleased, and undeployed. Reviewer confirmed no remaining gaps.
+
+- `WORKDECK_TEST_SERVER_PORT=18787 WORKDECK_TEST_WEB_PORT=15173 ~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test:e2e tests/e2e/g5-mobile-pwa.spec.ts` — passed (**1 test**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs test` — passed (**shared 85, database 16, web 394, server 269; scripts 19**).
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs typecheck` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs lint` — passed.
+- `~/.config/opencode/scripts/opencode-bounded /usr/bin/node /home/yaniverse/.local/lib/node_modules/pnpm/bin/pnpm.mjs build` — passed. Warnings: jsdom canvas `getContext()` / performance advisory and a **879.94 kB** Vite chunk exceeding **500 kB**; no failures.
+- `git diff --check` — passed.

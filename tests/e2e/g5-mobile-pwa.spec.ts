@@ -267,6 +267,113 @@ test.describe.serial('G5 mobile/PWA full stack', () => {
     });
     await waitForPrompt(page);
 
+    // The terminal remains full-width on mobile, and xterm's grid must fit
+    // the actual host width before the first later viewport change.
+    const mobileGrid = await page.evaluate(() => {
+      const term = (window as unknown as {
+        __wdTerm?: {
+          cols: number;
+          _core?: { _renderService?: { dimensions?: { css?: { cell?: { width?: number } } } } };
+        };
+      }).__wdTerm;
+      const host = document.querySelector('.wd-term-host');
+      if (term === undefined || !(host instanceof HTMLElement)) {
+        throw new Error('initial mobile terminal or host is unavailable');
+      }
+      const cellWidth = term._core?._renderService?.dimensions?.css?.cell?.width;
+      if (typeof cellWidth !== 'number' || cellWidth <= 0) {
+        throw new Error('xterm cell width is unavailable');
+      }
+      const hostStyle = getComputedStyle(host);
+      const xterm = host.querySelector('.xterm');
+      if (!(xterm instanceof HTMLElement)) throw new Error('xterm element is unavailable');
+      const xtermStyle = getComputedStyle(xterm);
+      const viewport = xterm.querySelector('.xterm-viewport');
+      if (!(viewport instanceof HTMLElement)) throw new Error('xterm viewport is unavailable');
+      const fitWidth = Number.parseInt(hostStyle.width, 10);
+      const xtermPadding =
+        Number.parseFloat(xtermStyle.paddingLeft) + Number.parseFloat(xtermStyle.paddingRight);
+      const reservedScrollbarWidth = viewport.offsetWidth - viewport.clientWidth;
+      const usableWidth = fitWidth - xtermPadding - reservedScrollbarWidth;
+      return {
+        cols: term.cols,
+        fitWidth,
+        xtermPadding,
+        reservedScrollbarWidth,
+        usableWidth,
+        expectedCols: Math.max(2, Math.floor(usableWidth / cellWidth)),
+      };
+    });
+    const mobileGeometry = await page.evaluate(() => {
+      const bounds = (selector: string): { left: number; right: number; width: number } => {
+        const element = document.querySelector(selector);
+        if (!(element instanceof HTMLElement)) throw new Error(`${selector} is unavailable`);
+        const rect = element.getBoundingClientRect();
+        return { left: rect.left, right: rect.right, width: rect.width };
+      };
+      return {
+        viewportWidth: window.innerWidth,
+        documentWidth: document.documentElement.scrollWidth,
+        bodyWidth: document.body.scrollWidth,
+        workspace: bounds('.workspace.mobile-terminal'),
+        pane: bounds('.workspace.mobile-terminal .terminal-pane'),
+        terminal: bounds('.workspace.mobile-terminal .wd-term-pane'),
+        host: bounds('.workspace.mobile-terminal .wd-term-host'),
+      };
+    });
+    console.log(`[mobile terminal grid] ${JSON.stringify(mobileGrid)}`);
+    console.log(`[mobile terminal geometry] ${JSON.stringify(mobileGeometry)}`);
+    expect(mobileGeometry.documentWidth, 'document should not overflow horizontally').toBeLessThanOrEqual(390);
+    expect(mobileGeometry.bodyWidth, 'body should not overflow horizontally').toBeLessThanOrEqual(390);
+    expect(mobileGeometry.workspace.left, 'mobile workspace should begin at the viewport edge').toBeCloseTo(0, 0);
+    expect(mobileGeometry.workspace.right, 'mobile workspace should fill the viewport').toBeCloseTo(390, 0);
+    for (const [name, bounds] of [
+      ['terminal pane', mobileGeometry.pane],
+      ['terminal wrapper', mobileGeometry.terminal],
+      ['terminal host', mobileGeometry.host],
+    ] as const) {
+      expect(bounds.left, `${name} should align with the workspace left edge`).toBeCloseTo(
+        mobileGeometry.workspace.left,
+        0,
+      );
+      expect(bounds.right, `${name} should align with the workspace right edge`).toBeCloseTo(
+        mobileGeometry.workspace.right,
+        0,
+      );
+    }
+    expect(
+      mobileGrid.cols,
+      `xterm columns should exactly fit usable host width (${mobileGrid.fitWidth}px host width - ${mobileGrid.xtermPadding}px xterm padding - ${mobileGrid.reservedScrollbarWidth}px scrollbar reservation = ${mobileGrid.usableWidth}px usable)`,
+    ).toBe(mobileGrid.expectedCols);
+
+    // Ask the real shell for its PTY dimensions and verify the server/tmux
+    // resize path received the same column count as the browser's xterm grid.
+    await page.locator('.wd-term-host').click();
+    await page.keyboard.type('stty size');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(
+      ({ cols }: { cols: number }) => {
+        const term = (window as unknown as {
+          __wdTerm?: {
+            buffer: {
+              active: {
+                length: number;
+                getLine(i: number): { translateToString(trimRight?: boolean): string } | undefined;
+              };
+            };
+          };
+        }).__wdTerm;
+        if (term === undefined) return false;
+        for (let i = 0; i < term.buffer.active.length; i += 1) {
+          const line = term.buffer.active.getLine(i)?.translateToString(true) ?? '';
+          if (new RegExp(`^\\d+ ${cols}$`).test(line.trim())) return true;
+        }
+        return false;
+      },
+      { cols: mobileGrid.cols },
+      { timeout: 30_000 },
+    );
+
     // Complete mobile terminal toolbar: fixed utility groups and scrollable key inventory.
     const helper = page.locator('.mobile-terminal-toolbar');
     await expect(helper).toBeVisible();

@@ -560,6 +560,29 @@ export default function TerminalPane({
         if (stableRect?.width === current.width && stableRect.height === current.height) {
           try {
             fit.fit();
+            const xterm = host.querySelector('.xterm');
+            const viewport = xterm?.querySelector('.xterm-viewport');
+            const cellWidth = (
+              term as unknown as {
+                _core?: { _renderService?: { dimensions?: { css?: { cell?: { width?: number } } } } };
+              }
+            )._core?._renderService?.dimensions?.css?.cell?.width;
+            if (
+              xterm instanceof HTMLElement &&
+              viewport instanceof HTMLElement &&
+              typeof cellWidth === 'number' &&
+              cellWidth > 0
+            ) {
+              const xtermStyle = getComputedStyle(xterm);
+              const xtermPadding =
+                Number.parseFloat(xtermStyle.paddingLeft) + Number.parseFloat(xtermStyle.paddingRight);
+              const scrollbarWidth = viewport.offsetWidth - viewport.clientWidth;
+              const cols = Math.max(
+                2,
+                Math.floor((host.clientWidth - xtermPadding - scrollbarWidth) / cellWidth),
+              );
+              if (term.cols !== cols) term.resize(cols, term.rows);
+            }
           } catch {
             // A later layout notification retries if xterm cannot fit yet.
           }

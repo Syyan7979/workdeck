@@ -1,5 +1,27 @@
 # Release notes
 
+## v1.3.0 — 2027-01-02
+
+- Redesigned the mobile terminal accessory toolbar with composer, snippet,
+  clipboard, and More controls. Terminal input continues through the active
+  writer path: `TerminalInputHandle` sends it over the binary WebSocket to the
+  active writer PTY.
+- Added minimal localStorage-backed snippet persistence. Physical iOS Safari
+  behavior, including clipboard fallback, was not verified.
+
+### Verification
+
+- Combined verification passed: frozen install, workspace typecheck, lint,
+  build, and tests (**780**: shared 85, database 16, web 391, server 269,
+  scripts 19); web suite (**26 files, 391 tests**); e2e (**4**); visual tests
+  (**20 passed, 2 skipped**). Focused checks also passed for terminal input
+  (43), panels (4), toolbar (6), final wire (22), and a 110-test regression
+  rerun; associated typechecks passed.
+- Browser-emulated e2e used the default **390×844** viewport. Viewports
+  320, 375, 402, 430, and 768, and live interactions with Claude Code,
+  OpenCode, tmux, Vim, Nano, and SSH were not individually tested. Physical
+  iOS Safari was unavailable. No mobile screenshots were captured.
+
 ## v1.2.3 — 2027-01-02
 
 - Added a compact observer takeover control that does not dim terminal output.

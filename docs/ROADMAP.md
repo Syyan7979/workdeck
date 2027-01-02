@@ -108,3 +108,5 @@ named as limitations in docs/WORKLOG.md.
 These are runtime fixes/features on top of the G6 code-ready baseline. G6 remains
 **CODE READY — DEPLOYMENT ACCEPTANCE PAUSED** (not COMPLETE), and all paused
 deployment/failure-matrix items above are unchanged.
+
+- Mobile terminal accessory toolbar redesign: applied from base `7b10b8e30857` through `e0a72d6fccbb118f50b008c8db3983509f980d3e`; combined verification passed. Physical iOS Safari and specified individual viewport widths/runtime interactions remain unverified. Details and test outcomes are in docs/WORKLOG.md.

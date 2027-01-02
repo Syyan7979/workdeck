@@ -1521,6 +1521,57 @@ fallback/takeover, and notification event alignment.
 - `~/.config/opencode/scripts/opencode-bounded git diff --check` — passed.
 - No commit, tag, push, publication, or deployment had occurred at the time of this entry.
 
+## 2027-01-02 — mobile terminal accessory toolbar redesign
+
+Applied from base `7b10b8e30857` through final HEAD
+`e0a72d6fccbb118f50b008c8db3983509f980d3e` in this order:
+`cbf81d146c2f6d58e4d580c27eb9b8e2b36a6da9`,
+`02ab9c9154ebac46728d81073c293056afbcd5ca`,
+`fe337efed046519c3ea8253d6df2ce800d280956`,
+`346a239bb2865dc6359c870a67cf6ee995858bf0`,
+`c3a4adbdceaa3663b8286d2e5b504e1630142283`,
+`da5606e6b7a9ff2139a25f1549660c9d89861b70`,
+`4ed70e68db2b67ba3d843bbcb224297527d00516`,
+`1d6bd9d7385f5eace7c190c78b9dec39648773de`,
+`e0a72d6fccbb118f50b008c8db3983509f980d3e`.
+
+The existing accessory bar is in `TerminalPaneSection.tsx`; input flows through
+`TerminalInputHandle` in `TerminalPane.tsx` to the active writer PTY over a
+binary WebSocket. Existing browser viewport integration uses `VisualViewport`
+and `FitAddon`. The supplied implementation context planned minimal snippet
+persistence in localStorage; there was no prior local snippet-persistence
+precedent.
+
+- Final combined verification passed with
+  `~/.config/opencode/scripts/opencode-bounded bash /tmp/opencode/workdeck-mt-wire-verify.sh`
+  in integration worktree
+  `/home/yaniverse/Projects/workdeck/.git/worktrees/mt-wire-0c134918`.
+  The verifier created a local task-run-state directory and ran
+  `pnpm install --frozen-lockfile`, then:
+  - `pnpm -r typecheck` — all packages passed.
+  - `pnpm lint` (`eslint .`) — passed.
+  - `pnpm -r build` — passed.
+  - `pnpm test` — passed: shared 85, database 16, web 391, server 269,
+    scripts 19 (**780 total**).
+  - `pnpm --filter @workdeck/web test` — passed (**26 files, 391 tests**).
+  - `pnpm test:e2e` — passed (**4**); dynamically selected
+    `WORKDECK_TEST_SERVER_PORT` and `WORKDECK_TEST_WEB_PORT` because defaults
+    were occupied.
+  - `pnpm test:visual` — **20 passed, 2 skipped**.
+- Focused results supplied: terminal input **43 passed + typecheck**; panels
+  **4 passed + typecheck**; toolbar **6 passed + typecheck**; final wire
+  **22 passed + web typecheck**; regression rerun **110 focused passed**;
+  final web suite **391 passed**. Existing helper test files are
+  `TerminalPaneSection.test.tsx` and `TerminalPane.test.tsx`.
+- Verification script: `/tmp/opencode/workdeck-mt-wire-verify.sh`.
+  Integration log: `.git/worktrees/mt-wire-0c134918/opencode-verify.log`.
+- Limits and evidence: e2e used browser emulation, with default viewport
+  **390×844**. The requested widths **320, 375, 402, 430, and 768** and live
+  interactions with Claude Code, OpenCode, tmux, Vim, Nano, and SSH were not
+  individually tested. Two visual reference comparisons were skipped. No
+  mobile screenshots were captured. Physical iOS Safari is unavailable, so
+  physical-device clipboard fallback and iOS Safari behavior remain unverified.
+
 ## 2027-01-01 — notification activity-event alignment
 
 Notification `.activity-event` is now full-width, left-aligned, and top-aligned,

@@ -407,7 +407,8 @@ describe('mobile terminal toolbar', () => {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     act(() => { setter?.call(composer, 'multiline\ntext'); composer.dispatchEvent(new Event('input', { bubbles: true })); });
     clickButton('Close terminal utilities');
-    expect(container?.querySelector('[role="dialog"]')?.hasAttribute('hidden')).toBe(true);
+    expect(container?.querySelector('.mt-utilities')?.hasAttribute('hidden')).toBe(true);
+    expect(container?.querySelector('.mt-utilities')?.getAttribute('role')).toBeNull();
     clickButton('More terminal utilities');
     expect(container?.querySelector('[role="dialog"]')).not.toBeNull();
     clickButton('Ctrl');

@@ -60,7 +60,7 @@ export default function MobileTerminalUtilities({ panel, currentTerminalId, targ
   };
   const hidden = panel === null;
   return (
-    <section ref={dialog} className="mt-utilities" role="dialog" aria-label={panel === 'composer' ? 'Terminal composer' : panel === 'snippets' ? 'Terminal snippets' : 'Terminal keys'} aria-modal="false" tabIndex={-1} hidden={hidden}>
+    <section ref={dialog} className="mt-utilities" role={hidden ? undefined : 'dialog'} aria-label={hidden ? undefined : panel === 'composer' ? 'Terminal composer' : panel === 'snippets' ? 'Terminal snippets' : 'Terminal keys'} aria-modal="false" tabIndex={-1} hidden={hidden}>
       <header className="mt-utilities-head"><strong>{panel === 'composer' ? 'Composer' : panel === 'snippets' ? 'Snippets' : 'More keys'}</strong><button type="button" className="icon ghost" aria-label="Close terminal utilities" onClick={onClose}>×</button></header>
       {!allowed && <p className="mt-utilities-warning" role="status">Select the terminal this panel was opened for before sending input.</p>}
       {panel === 'composer' && <>

@@ -102,6 +102,7 @@ let onMenu: ReturnType<typeof vi.fn<(anchorRect: CardAnchorRect) => void>>;
 let onFontMenu: ReturnType<typeof vi.fn<(anchorRect: CardAnchorRect) => void>>;
 
 interface SectionExtraProps {
+  terminalId?: string;
   reconnectEpoch?: number;
   onRestartTerminal?: () => void;
   hostConnected?: boolean;
@@ -119,7 +120,7 @@ function renderSection(extra: SectionExtraProps = {}): void {
     root?.render(
       <TerminalPaneSection
         projectId="p1"
-        terminal={{ ...terminalFixture, runtime: extra.runtime ?? terminalFixture.runtime }}
+        terminal={{ ...terminalFixture, id: extra.terminalId ?? terminalFixture.id, runtime: extra.runtime ?? terminalFixture.runtime }}
         onExitMobileFocus={onExitMobileFocus}
         onMenu={onMenu}
         onFontMenu={onFontMenu}
@@ -314,7 +315,8 @@ describe('mobile terminal toolbar', () => {
       helper('Paste').click();
       await Promise.resolve();
     });
-    expect(toastText()).toBe('Clipboard access unavailable.');
+    expect(toastText().toLowerCase()).toContain('paste manually');
+    expect(container?.querySelector('[role="dialog"]')?.textContent?.toLowerCase()).toContain('paste manually');
     expect(pane.send).not.toHaveBeenCalled();
 
     const readText = vi.fn().mockRejectedValue(new Error('denied'));
@@ -323,7 +325,8 @@ describe('mobile terminal toolbar', () => {
       helper('Paste').click();
       await Promise.resolve();
     });
-    expect(toastText()).toBe('Clipboard access denied.');
+    expect(toastText().toLowerCase()).toContain('paste manually');
+    expect(container?.querySelector('[role="dialog"]')?.textContent?.toLowerCase()).toContain('paste manually');
     expect(pane.send).not.toHaveBeenCalled();
   });
 
@@ -339,7 +342,7 @@ describe('mobile terminal toolbar', () => {
       helper('Paste').click();
       await Promise.resolve();
     });
-    expect(toastText()).toBe('Clipboard access denied.');
+    expect(toastText().toLowerCase()).toContain('paste manually');
     expect(pane.send).not.toHaveBeenCalled();
     expect(container?.querySelector<HTMLButtonElement>('button[aria-label="Paste from clipboard"]')?.disabled).toBe(false);
 
@@ -393,6 +396,40 @@ describe('mobile terminal toolbar', () => {
     });
     act(() => window.dispatchEvent(event));
     expect(event.defaultPrevented).toBe(false);
+    expect(pane.send).not.toHaveBeenCalled();
+    expect(pane.sendKey).not.toHaveBeenCalled();
+  });
+
+  it('mounts utilities persistently and routes insert and More shortcuts to the active terminal handle', () => {
+    renderSection();
+    clickButton('Open composer');
+    const composer = container!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Composed terminal text"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    act(() => { setter?.call(composer, 'multiline\ntext'); composer.dispatchEvent(new Event('input', { bubbles: true })); });
+    clickButton('Close terminal utilities');
+    expect(container?.querySelector('[role="dialog"]')?.hasAttribute('hidden')).toBe(true);
+    clickButton('More terminal utilities');
+    expect(container?.querySelector('[role="dialog"]')).not.toBeNull();
+    clickButton('Ctrl');
+    expect(pane.sendKey).not.toHaveBeenCalledWith('Ctrl', expect.anything());
+    clickButton('Ctrl+C');
+    expect(pane.sendKey).toHaveBeenCalledWith('C', { ctrl: true, alt: false, shift: false, meta: undefined });
+    clickButton('Open composer');
+    act(() => container!.querySelector<HTMLButtonElement>('.mt-utilities-actions button:first-child')!.click());
+    expect(pane.send).toHaveBeenCalledWith('multiline\ntext');
+  });
+
+  it('blocks utility submission when the active terminal changes after opening the panel', () => {
+    renderSection();
+    clickButton('Open composer');
+    const composer = container!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Composed terminal text"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    act(() => { setter?.call(composer, 'unsafe'); composer.dispatchEvent(new Event('input', { bubbles: true })); });
+    act(() => root?.render(
+      <TerminalPaneSection projectId="p1" terminal={{ ...terminalFixture, id: 't2' }} onExitMobileFocus={onExitMobileFocus} onMenu={onMenu} onFontMenu={onFontMenu} />,
+    ));
+    expect(container?.querySelector('[role="status"]')?.textContent).toContain('Select the terminal');
+    expect(container?.querySelector<HTMLButtonElement>('.mt-utilities-actions button')?.disabled).toBe(true);
     expect(pane.send).not.toHaveBeenCalled();
     expect(pane.sendKey).not.toHaveBeenCalled();
   });

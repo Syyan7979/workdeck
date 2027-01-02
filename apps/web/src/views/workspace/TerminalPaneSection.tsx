@@ -16,6 +16,7 @@ import { showToast } from '../../components/toast';
 import TerminalPane, { type TerminalInputHandle } from '../../terminal/TerminalPane';
 import { shortPath } from './status';
 import type { CardAnchorRect } from './TerminalCard';
+import MobileTerminalUtilities from './MobileTerminalUtilities';
 import './MobileTerminalToolbar.css';
 
 export interface TerminalPaneSectionProps {
@@ -67,12 +68,15 @@ export default function TerminalPaneSection({
   workdeckAccessEnabled,
 }: TerminalPaneSectionProps) {
   const inputHandle = useRef<TerminalInputHandle | null>(null);
+  const activeTerminalId = useRef(terminal.id);
+  activeTerminalId.current = terminal.id;
   const pastePendingRef = useRef(false);
   // Accessory modifiers are shared with xterm and apply to the next key.
   const [modifiers, setModifiers] = useState<ModifierState>(EMPTY_MODIFIERS);
   const [pastePending, setPastePending] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [panel, setPanel] = useState<'composer' | 'snippets' | 'more' | null>(null);
+  const [panelTarget, setPanelTarget] = useState<string | null>(null);
   const repeatRef = useRef<{ timer: number; key: string } | null>(null);
   const pointerGesture = useRef<{
     key: string;
@@ -152,7 +156,6 @@ export default function TerminalPaneSection({
     stopRepeat();
     endPointerGesture(false);
     publishModifiers(EMPTY_MODIFIERS);
-    setPanel(null);
   }, [terminal.id, hostConnected, workdeckAccessEnabled]);
 
   function focusTerminal(): void {
@@ -168,16 +171,17 @@ export default function TerminalPaneSection({
     publishModifiers({ ...modifiers, [kind]: nextState });
   }
 
-  function sendInput(key: string): void {
+  function sendInput(key: string, requested?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }): boolean {
     const handle = inputHandle.current;
-    if (handle === null) return;
+    if (handle === null) return false;
     const applicable = key !== 'Escape' && key !== 'F1' && !/^F\d+$/.test(key);
     const effective = {
-      ctrl: physical.current.ctrl || (applicable && modifiers.ctrl !== 'inactive'),
-      alt: physical.current.alt || (applicable && modifiers.alt !== 'inactive'),
-      shift: physical.current.shift || (applicable && modifiers.shift !== 'inactive'),
+      ctrl: requested?.ctrl || physical.current.ctrl || (applicable && modifiers.ctrl !== 'inactive'),
+      alt: requested?.alt || physical.current.alt || (applicable && modifiers.alt !== 'inactive'),
+      shift: requested?.shift || physical.current.shift || (applicable && modifiers.shift !== 'inactive'),
+      ...(requested?.meta === undefined ? {} : { meta: requested.meta }),
     };
-    handle.sendKey(key, effective);
+    const sent = handle.sendKey(key, effective);
     if (applicable) {
       publishModifiers({
         ctrl: modifiers.ctrl === 'armed' ? 'inactive' : modifiers.ctrl,
@@ -185,6 +189,7 @@ export default function TerminalPaneSection({
         shift: modifiers.shift === 'armed' ? 'inactive' : modifiers.shift,
       });
     }
+    return sent;
   }
 
   async function pasteFromClipboard(): Promise<void> {
@@ -199,14 +204,19 @@ export default function TerminalPaneSection({
     try {
       const clipboard = navigator.clipboard;
       if (clipboard === undefined || typeof clipboard.readText !== 'function') {
-        showToast('Clipboard access unavailable.');
+        setPanelTarget(terminal.id);
+        setPanel('composer');
+        showToast('Clipboard unavailable. Paste manually into the composer using your device text-field paste menu.');
         return;
       }
       const text = await clipboard.readText();
+      if (activeTerminalId.current !== terminal.id || inputHandle.current !== handle) return;
       handle.paste(text);
       focusTerminal();
     } catch {
-      showToast('Clipboard access denied.');
+      setPanelTarget(terminal.id);
+      setPanel('composer');
+      showToast('Clipboard access denied. Paste manually into the composer using your device text-field paste menu.');
     } finally {
       pastePendingRef.current = false;
       setPastePending(false);
@@ -250,8 +260,8 @@ export default function TerminalPaneSection({
       />
       <div className="mobile-terminal-toolbar" aria-label="Terminal controls">
         <div className="mobile-toolbar-fixed mobile-toolbar-left">
-          <button type="button" aria-label="Open composer" onClick={() => setPanel('composer')}><Icon name="edit" /></button>
-          <button type="button" aria-label="Open snippets" onClick={() => setPanel('snippets')}><Icon name="codefile" /></button>
+          <button type="button" aria-label="Open composer" onClick={() => { setPanelTarget(terminal.id); setPanel('composer'); }}><Icon name="edit" /></button>
+          <button type="button" aria-label="Open snippets" onClick={() => { setPanelTarget(terminal.id); setPanel('snippets'); }}><Icon name="codefile" /></button>
           <button type="button" aria-label="Paste from clipboard" aria-busy={pastePending} disabled={pastePending} onClick={() => void pasteFromClipboard()}><Icon name="copy" /></button>
         </div>
         <div className="mobile-toolbar-scroll" aria-label="Terminal keys" onScroll={stopRepeat} onTouchStart={stopRepeat}>
@@ -299,7 +309,7 @@ export default function TerminalPaneSection({
           })}
         </div>
         <div className="mobile-toolbar-fixed mobile-toolbar-right">
-          <button type="button" aria-label="More terminal utilities" aria-expanded={panel === 'more'} onClick={() => setPanel(panel === 'more' ? null : 'more')}><Icon name="more" /></button>
+          <button type="button" aria-label="More terminal utilities" aria-expanded={panel === 'more'} onClick={() => { if (panel === 'more') setPanel(null); else { setPanelTarget(terminal.id); setPanel('more'); } }}><Icon name="more" /></button>
           <button type="button" aria-label={keyboardVisible ? 'Hide keyboard' : 'Show keyboard'} aria-pressed={keyboardVisible} onClick={() => {
             const handle = inputHandle.current;
             if (keyboardVisible) { handle?.blur?.(); setKeyboardVisible(false); }
@@ -307,6 +317,26 @@ export default function TerminalPaneSection({
           }}><Icon name="keyboard" /></button>
         </div>
       </div>
+      <MobileTerminalUtilities
+        panel={panel}
+        currentTerminalId={terminal.id}
+        targetTerminalId={panelTarget}
+        onClose={() => setPanel(null)}
+        onKey={(key, requested) => {
+          if (panelTarget !== terminal.id) return false;
+          focusTerminal();
+          return sendInput(key, requested);
+        }}
+        onModifier={(kind) => {
+          if (panelTarget === terminal.id) toggleModifier(kind);
+        }}
+        onPaste={(text) => {
+          if (panelTarget !== terminal.id || !inputHandle.current) return false;
+          const inserted = inputHandle.current.paste(text);
+          focusTerminal();
+          return inserted;
+        }}
+      />
       <footer className="terminal-footer">
         <div className="row branch truncate">
           <Icon name="branch" />

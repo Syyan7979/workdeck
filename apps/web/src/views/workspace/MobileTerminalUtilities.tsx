@@ -8,6 +8,7 @@ export interface MobileTerminalUtilitiesProps {
   onClose(): void;
   onKey(key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }): boolean;
   onPaste(text: string): boolean;
+  onModifier(kind: 'ctrl' | 'alt' | 'shift'): void;
 }
 
 interface Snippet { id: string; name: string; content: string }
@@ -23,15 +24,15 @@ function loadSnippets(): Snippet[] {
   } catch { return []; }
 }
 
-const keyGroups: Array<{ name: string; keys: Array<{ label: string; key: string; modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean } }> }> = [
-  { name: 'Modifiers', keys: ['Ctrl', 'Alt', 'Shift'].map((label) => ({ label, key: label, modifiers: { [label.toLowerCase()]: true } })) },
+const keyGroups: Array<{ name: string; keys: Array<{ label: string; key: string; modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean }; modifier?: 'ctrl' | 'alt' | 'shift' }> }> = [
+  { name: 'Modifiers', keys: ['Ctrl', 'Alt', 'Shift'].map((label) => ({ label, key: '', modifier: label.toLowerCase() as 'ctrl' | 'alt' | 'shift' })) },
   { name: 'Navigation', keys: [['↑', 'ArrowUp'], ['↓', 'ArrowDown'], ['←', 'ArrowLeft'], ['→', 'ArrowRight'], ['Home', 'Home'], ['End', 'End'], ['Page Up', 'PageUp'], ['Page Down', 'PageDown']].map(([label, key]) => ({ label: label!, key: key! })) },
   { name: 'Editing', keys: [['Escape', 'Escape'], ['Tab', 'Tab'], ['Shift+Tab', 'Tab'], ['Enter', 'Enter'], ['Backspace', 'Backspace'], ['Insert', 'Insert'], ['Delete', 'Delete']].map(([label, key]) => ({ label: label!, key: key!, ...(label === 'Shift+Tab' ? { modifiers: { shift: true } } : {}) })) },
   { name: 'Function keys', keys: Array.from({ length: 12 }, (_, i) => ({ label: `F${i + 1}`, key: `F${i + 1}` })) },
   { name: 'Common shortcuts', keys: [...['C', 'D', 'Z', 'L', 'R', 'A', 'E', 'B'].map((key) => ({ label: `Ctrl+${key}`, key, modifiers: { ctrl: true } })), { label: 'Shift+Tab', key: 'Tab', modifiers: { shift: true } }] },
 ];
 
-export default function MobileTerminalUtilities({ panel, currentTerminalId, targetTerminalId, onClose, onKey, onPaste }: MobileTerminalUtilitiesProps) {
+export default function MobileTerminalUtilities({ panel, currentTerminalId, targetTerminalId, onClose, onKey, onPaste, onModifier }: MobileTerminalUtilitiesProps) {
   const [draft, setDraft] = useState('');
   const [snippets, setSnippets] = useState<Snippet[]>(loadSnippets);
   const [query, setQuery] = useState('');
@@ -64,7 +65,7 @@ export default function MobileTerminalUtilities({ panel, currentTerminalId, targ
       {!allowed && <p className="mt-utilities-warning" role="status">Select the terminal this panel was opened for before sending input.</p>}
       {panel === 'composer' && <>
         <textarea ref={textarea} aria-label="Composed terminal text" value={draft} onChange={(event) => setDraft(event.target.value)} disabled={!allowed} placeholder="Write or paste a prompt…" />
-        <p className="mt-utilities-note">Shell behavior can vary by active application and paste mode. Insert does not press Enter.</p>
+        <p className="mt-utilities-note">Shell behavior can vary by active application and paste mode. Insert does not press Enter. If clipboard access is unavailable, paste manually here using your device’s text-field paste menu.</p>
         <div className="mt-utilities-actions"><button type="button" disabled={!allowed || !draft} onClick={() => paste(draft)}>Insert</button><button type="button" className="primary" disabled={!allowed || !draft} onClick={() => { if (paste(draft)) onKey('Enter'); }}>Send + Enter</button><button type="button" disabled={!draft} onClick={() => setDraft('')}>Clear</button><button type="button" onClick={onClose}>Cancel</button></div>
       </>}
       {panel === 'snippets' && <>
@@ -78,7 +79,7 @@ export default function MobileTerminalUtilities({ panel, currentTerminalId, targ
         </article>)}</div>
         <div className="mt-snippet-form"><input aria-label="Snippet name" placeholder="Snippet name" value={name} onChange={(event) => setName(event.target.value)} /><textarea aria-label="Snippet content" placeholder="Snippet content" value={content} onChange={(event) => setContent(event.target.value)} /><button type="button" disabled={!name.trim()} onClick={saveSnippet}>{editing ? 'Save snippet' : 'Create snippet'}</button>{editing && <button type="button" onClick={() => { setEditing(null); setName(''); setContent(''); }}>Cancel edit</button>}</div>
       </>}
-      {panel === 'more' && <div className="mt-key-groups">{keyGroups.map((group) => <section key={group.name} aria-label={group.name}><h3>{group.name}</h3><div>{group.keys.map((item, index) => <button key={`${item.label}-${index}`} type="button" aria-label={item.label} disabled={!allowed} onClick={() => onKey(item.key, item.modifiers)}>{item.label}</button>)}</div></section>)}</div>}
+      {panel === 'more' && <div className="mt-key-groups">{keyGroups.map((group) => <section key={group.name} aria-label={group.name}><h3>{group.name}</h3><div>{group.keys.map((item, index) => <button key={`${item.label}-${index}`} type="button" aria-label={item.label} disabled={!allowed} onClick={() => item.modifier ? onModifier(item.modifier) : onKey(item.key, item.modifiers)}>{item.label}</button>)}</div></section>)}</div>}
     </section>
   );
 }

@@ -8,9 +8,10 @@ let host: HTMLDivElement;
 let root: Root;
 let onPaste: (text: string) => boolean;
 let onKey: (key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }) => boolean;
+let onModifier: (kind: 'ctrl' | 'alt' | 'shift') => void;
 let pasteSpy: ReturnType<typeof vi.fn>;
 let keySpy: ReturnType<typeof vi.fn>;
-const renderPanel = (panel: 'composer' | 'snippets' | 'more' | null, current = 't1', target = 't1') => act(() => root.render(<MobileTerminalUtilities panel={panel} currentTerminalId={current} targetTerminalId={target} onClose={vi.fn()} onKey={onKey} onPaste={onPaste} />));
+const renderPanel = (panel: 'composer' | 'snippets' | 'more' | null, current = 't1', target = 't1') => act(() => root.render(<MobileTerminalUtilities panel={panel} currentTerminalId={current} targetTerminalId={target} onClose={vi.fn()} onKey={onKey} onPaste={onPaste} onModifier={onModifier} />));
 const click = (selector: string) => act(() => (host.querySelector<HTMLButtonElement>(selector) ?? fail(selector)).click());
 const fail = (selector: string): HTMLButtonElement => { throw new Error(`Missing ${selector}`); };
 const input = (selector: string, value: string) => act(() => {
@@ -26,6 +27,7 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   pasteSpy = vi.fn<(text: string) => boolean>(() => true);
   keySpy = vi.fn<(key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }) => boolean>(() => true);
+  onModifier = vi.fn();
   onPaste = pasteSpy as unknown as (text: string) => boolean;
   onKey = keySpy as unknown as (key: string, modifiers?: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean }) => boolean;
   localStorage.clear();
@@ -82,6 +84,9 @@ describe('MobileTerminalUtilities', () => {
     expect(keySpy).toHaveBeenCalledWith('C', { ctrl: true });
     click('.mt-key-groups button[aria-label="Shift+Tab"]');
     expect(keySpy).toHaveBeenCalledWith('Tab', { shift: true });
+    click('.mt-key-groups button[aria-label="Ctrl"]');
+    expect(onModifier).toHaveBeenCalledWith('ctrl');
+    expect(keySpy).not.toHaveBeenCalledWith('Ctrl', expect.anything());
     expect(host.querySelector('[aria-label="Function keys"]')?.textContent).toContain('F12');
   });
 });
